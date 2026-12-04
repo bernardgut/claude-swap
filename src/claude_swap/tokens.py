@@ -180,8 +180,11 @@ READ_CHUNK = 2 * 1024 * 1024
 # (``deadline_for``), and the least it reads once started.
 SCAN_BUDGET_S = 3.0
 MIN_SCAN_S = 0.3
-# Reserved at the end of the budget for folding and saving the ledger.
-SAVE_RESERVE_S = 0.5
+# Reserved at the end of the budget for folding and saving the ledger: a
+# floor plus a share per raw request, since the save is a JSON dump whose
+# time grows with the rows (measured 0.19 s for 88k rows, 0.7 s for 200k).
+SAVE_RESERVE_S = 0.4
+SAVE_RESERVE_PER_REQUEST_S = 3e-6
 
 # The longest gap between a request's trigger and its reply that is trusted
 # as "this is when the request was sent". A real request, long output
@@ -737,9 +740,9 @@ class Ledger:
     ) -> None:
         """Read transcript lines written since the last refresh, within budget.
 
-        ``deadline`` is a ``time.monotonic`` instant; reading stops
-        :data:`SAVE_RESERVE_S` before it (but runs at least
-        :data:`MIN_SCAN_S`), and the ledger is saved. ``cancel`` stops the
+        ``deadline`` is a ``time.monotonic`` instant; reading stops a save
+        reserve before it (:data:`SAVE_RESERVE_S` plus a share per raw row,
+        but runs at least :data:`MIN_SCAN_S`), and the ledger is saved. ``cancel`` stops the
         read at the next piece and skips the save. Throttled to one scan per
         :data:`REFRESH_MIN_S` across processes unless ``force`` or files are
         still unread. If another thread or process is already scanning,
@@ -784,7 +787,7 @@ class Ledger:
             self._ingest_from = _floor_hour(now - HISTORY_S)  # a cold build
         stop_at = None
         if deadline is not None:
-            stop_at = max(deadline - SAVE_RESERVE_S, time.monotonic() + MIN_SCAN_S)
+            stop_at = max(deadline - self._save_reserve_s(), time.monotonic() + MIN_SCAN_S)
 
         walked, cut = self._walk(stop_at)
         if self._history_from is None and not cut:
@@ -840,6 +843,10 @@ class Ledger:
         if pending_until is None and not cut:
             self._fold(now, roster)
         self._save_cache()
+
+    def _save_reserve_s(self) -> float:
+        """Seconds to keep for the fold and the save, by the rows to write."""
+        return SAVE_RESERVE_S + SAVE_RESERVE_PER_REQUEST_S * len(self._requests)
 
     def _walk(self, stop_at: float | None):
         """Every transcript worth reading: ``(path, key, ino, size, mtime,

@@ -668,6 +668,7 @@ def test_a_deadline_stops_the_read_and_the_next_refresh_resumes_it(env, monkeypa
     monkeypatch.setattr(tokens, "READ_CHUNK", 400)
     monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
     monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
     _ticking_monotonic(monkeypatch)
     ledger = tokens.Ledger(backup, config_dir=config)
     ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
@@ -736,6 +737,7 @@ def test_the_throttle_does_not_apply_while_files_are_unread(env, monkeypatch):
     monkeypatch.setattr(tokens, "READ_CHUNK", 400)
     monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
     monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
     _ticking_monotonic(monkeypatch)
     ledger = tokens.Ledger(backup, config_dir=config)
     ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
@@ -812,6 +814,7 @@ def test_the_fold_waits_for_a_complete_scan(env, monkeypatch):
     monkeypatch.setattr(tokens, "READ_CHUNK", 400)
     monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
     monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
     _ticking_monotonic(monkeypatch)
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
@@ -857,6 +860,7 @@ def test_resumed_pieces_equal_one_pass_with_the_fold(env, monkeypatch):
     monkeypatch.setattr(tokens, "READ_CHUNK", 400)
     monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
     monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
     _ticking_monotonic(monkeypatch)
     pieces = tokens.Ledger(backup / "pieces", config_dir=config, clock=_clock(now))
     for _ in range(100):
@@ -923,6 +927,14 @@ def test_a_cache_from_an_older_version_is_rebuilt(env):
     cache.parent.mkdir()
     cache.write_text(json.dumps({"version": 2, "files": {}, "requests": [[1, 2]], "prompts": {}}))
     assert _ledger(backup, config).prompts()[0].sent == 42
+
+
+def test_the_save_reserve_grows_with_the_rows_to_write(env):
+    backup, config, project = env
+    ledger = tokens.Ledger(backup, config_dir=config)
+    empty = ledger._save_reserve_s()
+    ledger._requests = [tokens._Request(0, 0, "s", None, "m", str(i), 1, 0, 0, 1) for i in range(100_000)]
+    assert ledger._save_reserve_s() == pytest.approx(empty + 100_000 * tokens.SAVE_RESERVE_PER_REQUEST_S)
 
 
 @pytest.mark.parametrize("n, text", [
