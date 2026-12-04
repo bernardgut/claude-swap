@@ -144,12 +144,31 @@ class UsageSettings:
     request_log: bool = False
 
 
+@dataclass(frozen=True)
+class TokenSettings:
+    """Token figures in ``cswap list`` and ``cswap status`` (``tokens``
+    section), read from this computer's Claude Code transcripts.
+
+    ``show``: draw the tokens sent and received beside each usage window and
+    the billing-period total on the account header. Off leaves the views as
+    they were and reads no transcript.
+
+    ``billing_day``: the day of the month a billing period starts, for an
+    account whose profile carries no subscription date. Unset means the
+    calendar month.
+    """
+
+    show: bool = True
+    billing_day: int | None = None
+
+
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
     "ui": UiSettings,
     "run": RunSettings,
     "updates": UpdateSettings,
     "usage": UsageSettings,
+    "tokens": TokenSettings,
 }
 
 
@@ -162,7 +181,7 @@ class SettingSpec:
     (`parse_setting_value`) read from here, so the two can't drift.
     """
 
-    section: str  # top-level JSON section ("autoswitch", "ui", "updates", "usage")
+    section: str  # top-level JSON section ("autoswitch", "ui", "updates", "usage", "tokens")
     json_key: str  # camelCase key inside the section
     field: str  # snake_case AutoSwitchSettings field
     kind: str  # "float" | "int" | "bool" | "choice"
@@ -249,6 +268,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "usage", "requestLog", "request_log", "bool",
             help="Log one line per usage request (slot, token tag, request id, cf-ray) to trace a 429 (opt-in)",
+        ),
+        SettingSpec(
+            "tokens", "show", "show", "bool",
+            help="Show tokens sent and received per window and billing period in list and status, from this computer's Claude Code logs",
+        ),
+        SettingSpec(
+            "tokens", "billingDay", "billing_day", "int", 1, 31,
+            help="Day of the month a billing period starts, for accounts whose profile carries no subscription date (unset: the 1st)",
         ),
     )
 }
@@ -590,6 +617,33 @@ def load_usage_settings(backup_root: Path) -> UsageSettings:
     return UsageSettings(**values)
 
 
+def load_token_settings(backup_root: Path) -> TokenSettings:
+    """Load the tokens section; missing/corrupt file or a bad value → its default."""
+    raw = _read_raw(settings_path(backup_root))
+    section = raw.get("tokens")
+    default = TokenSettings()
+    if not isinstance(section, dict):
+        return default
+    show = section.get("show", default.show)
+    if not isinstance(show, bool):
+        _logger.warning(
+            "settings.json: tokens.show must be true or false, got %r; using %r",
+            show, default.show,
+        )
+        show = default.show
+    spec = SETTING_SPECS["tokens.billingDay"]
+    day = section.get("billingDay", default.billing_day)
+    if day is not None and (
+        isinstance(day, bool) or not isinstance(day, int) or not spec.lo <= day <= spec.hi
+    ):
+        _logger.warning(
+            "settings.json: tokens.billingDay must be an integer from %d to %d, got %r; "
+            "using the calendar month", int(spec.lo), int(spec.hi), day,
+        )
+        day = default.billing_day
+    return TokenSettings(show=show, billing_day=day)
+
+
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
     path = settings_write_path(backup_root)
@@ -765,6 +819,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),
         "usage": load_usage_settings(backup_root),
+        "tokens": load_token_settings(backup_root),
     }
     rows = []
     for spec in SETTING_SPECS.values():

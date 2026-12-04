@@ -18,6 +18,7 @@ from claude_swap.settings import (
     atomic_write_json,
     AutoSwitchSettings,
     RunSettings,
+    TokenSettings,
     UiSettings,
     UnrecognizedKey,
     UpdateSettings,
@@ -27,6 +28,7 @@ from claude_swap.settings import (
     explicit_share_history,
     load_run_settings,
     load_settings,
+    load_token_settings,
     load_ui_settings,
     load_update_settings,
     load_usage_settings,
@@ -338,6 +340,9 @@ class TestSettingSpecs:
         assert by_section["usage"] == {
             f.name for f in UsageSettings.__dataclass_fields__.values()
         }
+        assert by_section["tokens"] == {
+            f.name for f in TokenSettings.__dataclass_fields__.values()
+        }
 
     def test_defaults_match_dataclass(self):
         sources = {
@@ -346,6 +351,7 @@ class TestSettingSpecs:
             "run": RunSettings(),
             "updates": UpdateSettings(),
             "usage": UsageSettings(),
+            "tokens": TokenSettings(),
         }
         for spec in SETTING_SPECS.values():
             assert spec.default == getattr(sources[spec.section], spec.field)
@@ -874,3 +880,43 @@ class TestLocalOverlay:
         with pytest.raises(ConfigError, match="not valid JSON"):
             set_setting(tmp_path, "autoswitch.cooldownSeconds", "600")
         assert _local(tmp_path).read_text() == "{not json"
+
+
+class TestTokenSettings:
+    def test_missing_file_shows_tokens_and_uses_the_calendar_month(self, tmp_path: Path):
+        assert load_token_settings(tmp_path) == TokenSettings(show=True, billing_day=None)
+
+    def test_reads_both_keys(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"tokens": {"show": False, "billingDay": 14}})
+        )
+        assert load_token_settings(tmp_path) == TokenSettings(show=False, billing_day=14)
+
+    @pytest.mark.parametrize("day", [0, 32, "14", 14.5, True, None])
+    def test_a_bad_billing_day_falls_back_to_the_calendar_month(self, tmp_path: Path, day, caplog):
+        settings_path(tmp_path).write_text(json.dumps({"tokens": {"billingDay": day}}))
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            assert load_token_settings(tmp_path).billing_day is None
+        assert (day is None) or "tokens.billingDay" in caplog.text
+
+    def test_a_non_boolean_show_keeps_the_default(self, tmp_path: Path, caplog):
+        settings_path(tmp_path).write_text(json.dumps({"tokens": {"show": "no"}}))
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            assert load_token_settings(tmp_path).show is True
+        assert "tokens.show" in caplog.text
+
+    def test_set_and_unset(self, tmp_path: Path):
+        assert set_setting(tmp_path, "tokens.show", "false") is False
+        assert set_setting(tmp_path, "tokens.billingDay", "14") == 14
+        assert load_token_settings(tmp_path) == TokenSettings(show=False, billing_day=14)
+        assert unset_setting(tmp_path, "tokens.billingDay") is True
+        assert load_token_settings(tmp_path).billing_day is None
+
+    @pytest.mark.parametrize("raw", ["0", "32", "x"])
+    def test_an_out_of_range_billing_day_is_refused(self, tmp_path: Path, raw):
+        with pytest.raises(ConfigError):
+            set_setting(tmp_path, "tokens.billingDay", raw)
+
+    def test_effective_settings_list_both_keys(self, tmp_path: Path):
+        keys = {spec.dotted for spec, _value, _set in effective_settings(tmp_path)}
+        assert {"tokens.show", "tokens.billingDay"} <= keys
