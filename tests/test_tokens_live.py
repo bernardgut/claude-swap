@@ -1,0 +1,324 @@
+"""Token figures checked against this computer's real Claude Code transcripts.
+
+Opt-in and never part of CI: run with
+
+    CSWAP_LIVE_TOKENS=1 CSWAP_LIVE_CLAUDE_DIR=~/.claude \\
+    CSWAP_LIVE_DATA_DIR=~/.local/share/claude-swap uv run pytest tests/test_tokens_live.py -n 0 -v -s
+
+The real paths come from the environment only; nothing here falls back to
+the home directory, so the suite's temporary-home isolation stays intact.
+They are read and never written: every ledger built here lives under the
+test's temporary directory, and the conftest guard refuses writes anywhere
+near the real store. Output names slots, counts and sums; never an email,
+a path or any transcript content. The roster comes from ``cache/usage.json``
+(the rows carry an email and organization id); ``sequence.json`` is not read.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import time
+from pathlib import Path
+
+import pytest
+
+from claude_swap import subscription, token_windows, tokens
+
+LIVE = os.environ.get("CSWAP_LIVE_TOKENS") == "1"
+CLAUDE_DIR = os.environ.get("CSWAP_LIVE_CLAUDE_DIR", "")
+DATA_DIR = os.environ.get("CSWAP_LIVE_DATA_DIR", "")
+
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        not (LIVE and CLAUDE_DIR and DATA_DIR),
+        reason="opt-in: CSWAP_LIVE_TOKENS=1 CSWAP_LIVE_CLAUDE_DIR CSWAP_LIVE_DATA_DIR",
+    ),
+]
+
+# Requests younger than this are left out of equality checks: Claude Code
+# may still be writing them while two ledgers read.
+SETTLE_S = 120.0
+ROSTER_MAX_AGE_S = 86400.0
+
+
+def _claude_dir() -> Path:
+    return Path(os.path.expanduser(CLAUDE_DIR))
+
+
+def _data_dir() -> Path:
+    return Path(os.path.expanduser(DATA_DIR))
+
+
+@pytest.fixture(scope="module")
+def t0() -> float:
+    return time.time()
+
+
+@pytest.fixture(scope="module")
+def usage_rows() -> dict[str, dict]:
+    """Slot -> usage.json row, for slots read within a day (stale rows name
+    slots that were renumbered or removed), the freshest slot per identity."""
+    raw = json.loads((_data_dir() / "cache" / "usage.json").read_text(encoding="utf-8"))
+    now = time.time()
+    by_identity: dict[str, tuple[float, str, dict]] = {}
+    for slot, row in (raw.get("accounts") or {}).items():
+        if not isinstance(row, dict) or not row.get("email"):
+            continue
+        read_at = row.get("lastAttemptAt") or row.get("fetchedAt") or 0
+        if now - read_at > ROSTER_MAX_AGE_S:
+            continue
+        key = subscription.identity_key(row["email"], row.get("organizationUuid") or "")
+        if key not in by_identity or read_at > by_identity[key][0]:
+            by_identity[key] = (read_at, slot, row)
+    return {slot: row for _at, slot, row in by_identity.values()}
+
+
+@pytest.fixture(scope="module")
+def roster(usage_rows) -> tokens.Roster:
+    slots = {
+        slot: subscription.identity_key(row["email"], row.get("organizationUuid") or "")
+        for slot, row in usage_rows.items()
+    }
+    assert slots, "no usage rows read within a day"
+    return tokens.Roster(slots, None)
+
+
+@pytest.fixture(scope="module")
+def ledger(tmp_path_factory, roster, t0) -> tokens.Ledger:
+    """One unbounded read of every transcript, with the clock frozen at ``t0``."""
+    backup = tmp_path_factory.mktemp("one-shot")
+    led = tokens.Ledger(
+        backup, config_dir=_claude_dir(), log_path=_data_dir() / "claude-swap.log", clock=lambda: t0
+    )
+    started = time.monotonic()
+    led.refresh(roster, force=True)
+    print(f"\none-shot read: {time.monotonic() - started:.1f}s, {len(led._requests)} raw requests, "
+          f"{sum(len(h) for h in led._hours.values())} hourly cells, {len(led._events)} events")
+    assert led.coverage().complete
+    return led
+
+
+def _settled(led: tokens.Ledger, t0: float) -> dict[str, tuple[float, int, int, str | None]]:
+    """msg id -> (sent_ts, sent, output, model) for requests old enough to be settled."""
+    return {
+        r.msg_id: (r.sent_ts, r.sent, r.output_tokens, r.model)
+        for r in led._requests
+        if r.msg_id and r.ts <= t0 - SETTLE_S
+    }
+
+
+# -- L1: an independent recount ---------------------------------------------
+
+
+def _oracle_requests(led: tokens.Ledger, t0: float) -> dict[str, list]:
+    """A second reading of the same bytes, with none of the ledger's code:
+    msg id -> [sent_ts, sent, output, model], by the documented rules (send
+    time from the previous record, retries, dedupe by earliest send time and
+    largest output). Each file is read up to the offset the ledger recorded."""
+    projects = Path(os.path.realpath(_claude_dir())) / "projects"
+    found: dict[str, list] = {}
+    for path in projects.rglob("*.jsonl"):
+        info = led._files.get(tokens._file_key(path))
+        if info is None or not info.get("off"):
+            continue
+        with open(path, "rb") as fh:
+            data = fh.read(info["off"])
+        prev = None
+        for raw in data.split(b"\n"):
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            try:
+                from datetime import datetime
+                ts = datetime.fromisoformat(str(rec.get("timestamp")).replace("Z", "+00:00")).timestamp()
+            except (ValueError, TypeError):
+                continue
+            kind = rec.get("type")
+            if kind == "system" and rec.get("subtype") == "api_error" and isinstance(rec.get("retryInMs"), (int, float)):
+                prev = ts + rec["retryInMs"] / 1000
+                continue
+            if kind not in ("user", "assistant"):
+                continue
+            if kind == "assistant":
+                msg = rec.get("message") or {}
+                usage, model, msg_id = msg.get("usage"), msg.get("model"), msg.get("id")
+                if isinstance(usage, dict) and model not in (None, "<synthetic>") and msg_id:
+                    sent_ts = prev if prev is not None and 0 <= ts - prev <= 15 * 60 else ts
+                    sent = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_input_tokens") or 0) + int(usage.get("cache_creation_input_tokens") or 0)
+                    out = int(usage.get("output_tokens") or 0)
+                    if sent_ts >= led._ingest_from:
+                        seen = found.get(msg_id)
+                        if seen is None:
+                            found[msg_id] = [sent_ts, sent, out, model, ts]
+                        else:
+                            if sent_ts < seen[0]:
+                                seen[0], seen[3] = sent_ts, model
+                            seen[2] = max(seen[2], out)
+                            seen[4] = min(seen[4], ts)
+            prev = ts
+    return {k: v for k, v in found.items() if v[4] <= t0 - SETTLE_S}
+
+
+def test_l1_the_ledger_matches_an_independent_recount(ledger, t0, roster):
+    oracle = _oracle_requests(ledger, t0)
+    mine = _settled(ledger, t0)
+    assert set(oracle) == set(mine), f"{len(set(oracle) ^ set(mine))} message ids differ"
+    differing = [k for k in oracle if (oracle[k][0], oracle[k][1], oracle[k][2], oracle[k][3]) != mine[k]]
+    assert not differing, f"{len(differing)} requests differ in send time, size or model"
+    # The per-span sums follow from the same requests through the timeline.
+    timeline = ledger._timeline(roster)
+    spans, keys = [], []
+    for slot, tag in roster.tags().items():
+        for name, start in (("7d", t0 - 7 * 86400), ("5h", t0 - 5 * 3600)):
+            spans.append(tokens.Span(tag, start)); keys.append((slot, name))
+    counts = ledger.span_totals(spans, roster)
+    for (slot, name), span, count in zip(keys, spans, counts):
+        expect_sent = sum(v[1] for k, v in oracle.items() if v[0] >= span.start and timeline.at(v[0]) == span.tag)
+        settled_sent = sum(r.sent for r in ledger._requests if r.msg_id in oracle and r.sent_ts >= span.start and timeline.at(r.sent_ts) == span.tag)
+        assert expect_sent == settled_sent, f"slot {slot} {name}: oracle {expect_sent} vs ledger {settled_sent}"
+
+
+# -- L2: resumable pieces equal one pass -------------------------------------
+
+
+def test_l2_bounded_slices_equal_the_one_shot_read(tmp_path, ledger, roster, t0):
+    backup = tmp_path / "pieces"
+    log_path = _data_dir() / "claude-swap.log"
+    slices, longest = 0, 0.0
+    for _ in range(400):
+        piece = tokens.Ledger(backup, config_dir=_claude_dir(), log_path=log_path, clock=lambda: t0)
+        started = time.monotonic()
+        piece.refresh(roster, deadline=time.monotonic() + 1.0, force=True)
+        longest = max(longest, time.monotonic() - started)
+        slices += 1
+        if piece.coverage().complete:
+            break
+    print(f"\n{slices} slices of 1 s, longest {longest:.2f}s")
+    assert piece.coverage().complete
+    assert longest <= 1.0 + 1.0, "a 1 s slice ran more than a second over"
+    # Claude Code keeps writing while both read, so only settled requests
+    # and the folded hours (all older than that) are compared.
+    assert _settled(piece, t0) == _settled(ledger, t0)
+    assert piece._hours == ledger._hours
+    timeline = ledger._timeline(roster)
+    since = t0 - 7 * 86400
+    for tag in roster.tags().values():
+        sums = [
+            sum(v[1] for v in _settled(led, t0).values() if v[0] >= since and timeline.at(v[0]) == tag)
+            for led in (piece, ledger)
+        ]
+        assert sums[0] == sums[1]
+
+
+# -- L3: latency -------------------------------------------------------------
+
+
+def _all_spans(roster, usage_rows, t0):
+    spans = []
+    for slot, tag in roster.tags().items():
+        row = usage_rows[slot]
+        slot_spans, _anchor = token_windows.account_spans(
+            tag, row.get("lastGood"), row.get("fetchedAt"), None, None, t0
+        )
+        spans.extend(slot_spans.values())
+    return spans
+
+
+def test_l3_a_warm_refresh_and_all_figures_fit_the_budget(ledger, roster, usage_rows, t0):
+    log_path = _data_dir() / "claude-swap.log"
+    spans = _all_spans(roster, usage_rows, t0)
+    timings = []
+    for _ in range(5):
+        started = time.monotonic()
+        warm = tokens.Ledger(ledger.cache_path.parent.parent, config_dir=_claude_dir(), log_path=log_path)
+        warm.refresh(roster, deadline=time.monotonic() + tokens.SCAN_BUDGET_S, force=True)
+        warm.span_totals(spans, roster)
+        timings.append(time.monotonic() - started)
+    print(f"\nwarm load + forced refresh + {len(spans)} spans: p50 {statistics.median(timings):.2f}s max {max(timings):.2f}s")
+    assert statistics.median(timings) < 0.8
+    assert max(timings) < 1.5
+    started = time.monotonic()
+    warm.refresh(roster)  # throttled: nothing to read
+    assert time.monotonic() - started < 0.5
+
+
+# -- L4: attribution against the server (report only) -------------------------
+
+
+@pytest.mark.xfail(strict=False, reason="measures the switch-adoption gap; see docs/tokens.md")
+def test_l4_credited_requests_agree_with_the_servers_windows(ledger, roster, usage_rows, t0):
+    timeline = ledger._timeline(roster)
+    tags = roster.tags()
+    violations = []
+    for slot, row in usage_rows.items():
+        reading, fetched_at = row.get("lastGood"), row.get("fetchedAt")
+        if not isinstance(reading, dict) or fetched_at is None or t0 - fetched_at > 600:
+            continue
+        five = reading.get("five_hour")
+        if not isinstance(five, dict):
+            continue
+        credited = sorted(r.sent_ts for r in ledger._requests if timeline.at(r.sent_ts) == tags[slot])
+        start = token_windows.window_start(five, token_windows.FIVE_HOUR_S, fetched_at, t0)
+        if five.get("pct") == 0 and not five.get("resets_at"):
+            inside = [ts for ts in credited if fetched_at - 5 * 3600 + 600 < ts <= fetched_at - 60]
+            if inside:
+                violations.append((slot, "closed 5h window", len(inside)))
+        elif start is not None and five.get("resets_at"):
+            first = next((ts for ts in credited if ts >= start), None)
+            if first is not None and first >= start + 600:
+                violations.append((slot, "first request after the window opened", round(first - start)))
+    print("\nL4 violations (slot, kind, count or seconds):", violations or "none")
+    assert not violations
+
+
+# -- L5: nesting and partition ------------------------------------------------
+
+
+def test_l5_windows_nest_and_every_token_lands_on_one_tag(ledger, roster, usage_rows, t0):
+    for slot, tag in roster.tags().items():
+        row = usage_rows[slot]
+        spans, _anchor = token_windows.account_spans(tag, row.get("lastGood"), row.get("fetchedAt"), None, None, t0)
+        counts = dict(zip(spans, ledger.span_totals(list(spans.values()), roster)))
+        five, seven = counts.get("five_hour"), counts.get("seven_day")
+        if five and seven and spans["five_hour"].start >= spans["seven_day"].start:
+            assert five.sent <= seven.sent, f"slot {slot}: 5h exceeds 7d"
+        for key, count in counts.items():
+            if key.startswith("scoped:") and seven and spans[key].start >= spans["seven_day"].start:
+                assert count.sent <= seven.sent, f"slot {slot}: {key} exceeds 7d"
+        if seven and spans["period"].start <= spans["seven_day"].start:
+            assert counts["period"].sent >= seven.sent, f"slot {slot}: period below 7d"
+    since = t0 - 7 * 86400
+    timeline = ledger._timeline(roster)
+    seen_tags = {timeline.at(r.sent_ts) for r in ledger._requests if r.sent_ts >= since}
+    partition = sum(c.sent for c in ledger.span_totals([tokens.Span(tag, since) for tag in seen_tags], roster))
+    assert partition == sum(r.sent for r in ledger._requests if r.sent_ts >= since)
+
+
+# -- L6: anchors (report) -------------------------------------------------------
+
+
+def test_l6_report_which_slots_have_a_subscription_anchor(roster):
+    plans_path = _data_dir() / "cache" / "subscription_plans.json"
+    if not plans_path.exists():
+        pytest.skip("no plan store")
+    records = json.loads(plans_path.read_text(encoding="utf-8"))
+    with_anchor = sum(1 for key in roster.slots.values() if subscription.billing_anchor(records.get(key)) is not None)
+    print(f"\nslots with a subscription anchor: {with_anchor} of {len(roster.slots)}")
+
+
+# -- L7: privacy ----------------------------------------------------------------
+
+
+def test_l7_the_live_cache_holds_no_email_or_path(ledger, usage_rows):
+    cached = ledger.cache_path.read_text(encoding="utf-8")
+    for row in usage_rows.values():
+        assert row["email"] not in cached
+    assert str(Path.home()) not in cached and "/home/" not in cached and "@" not in cached
