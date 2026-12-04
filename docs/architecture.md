@@ -28,6 +28,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
+- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.
 
 **Storage and platform.** Leaf modules that the core calls.
 
@@ -51,6 +52,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |
 | What dashboards read | `accounts_snapshot` |
 | `cswap list` and `cswap status` | `list_accounts`, `status` |
+| Token figures beside the usage rows | `token_roster`, `_token_counts`, `token_report` |
 | Switching | `switch`, `switch_to`, `_classify_outgoing_credential`, `_perform_switch` |
 
 ## State on disk
@@ -62,6 +64,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
+| `cache/tokens_ledger.json` | `tokens.py` | Read offsets per transcript, eight days of per-request token counts, a month of hourly per-account sums, and the account changes read from the log |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
@@ -79,6 +82,14 @@ A caller only nominates accounts. Whether a request is actually sent is decided 
 The fetch runs with no store lock held. `UsageStore.record` then merges the result: a success replaces the last good reading and stores the next poll time from `poll_policy.py`; a failure only updates the backoff fields, so the last good reading keeps being shown.
 
 Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snapshot_source.py`.
+
+### Token figures
+
+`list_accounts` and `status` start one `tokens.Refresh` thread right after the account list is built, so the transcripts are read while usage is collected over the network. The thread stops reading at a deadline counted from the command's start (`tokens.deadline_for`), saves where it got to, and the next command continues; `_token_counts` waits a moment past that deadline, then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`.
+
+The ledger's lock (`cache/tokens_ledger.lock`) is a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the cache holds.
+
+Read next: the module docstrings of `tokens.py` and `token_windows.py`. The rules as users see them are in [tokens.md](tokens.md).
 
 ### A switch
 
