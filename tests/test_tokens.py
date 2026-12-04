@@ -1,16 +1,25 @@
-"""Per-prompt token counts read from Claude Code transcripts (tokens.py).
+"""Token counts read from Claude Code transcripts (tokens.py).
 
 Transcripts are written to a temporary directory in the shape Claude Code
-2.1.331 writes them. Nothing here reads a real ~/.claude.
+2.1.287 writes them. Nothing here reads a real ~/.claude.
 """
 
+import itertools
 import json
+import os
+import sys
+import threading
 import time
 from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import tokens
+from claude_swap import subscription, tokens
+from claude_swap.locking import FileLock
+
+DAY = 86400
+# Today's roster for most tests: three slots, slot 1 live.
+ROSTER = tokens.Roster({"1": "one@x\n", "2": "two@x\n", "3": "three@x\n"}, active="1")
 
 
 def _iso(ts: float) -> str:
@@ -39,17 +48,33 @@ def _tool_result(ts):
             "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}}
 
 
+def _retry(ts, retry_in_ms):
+    """The ``system`` record Claude Code writes before it retries a request."""
+    return {"type": "system", "subtype": "api_error", "timestamp": _iso(ts),
+            "retryInMs": retry_in_ms, "retryAttempt": 1, "maxRetries": 10}
+
+
+def _stamp(ts):
+    stamp = datetime.fromtimestamp(ts)
+    return f"{stamp:%Y-%m-%d %H:%M:%S},{stamp.microsecond // 1000:03d} - INFO - "
+
+
 def _switch_line(ts, from_slot, to_slot):
     """One claude-swap.log line, stamped the way logging_config stamps it (local time, ms)."""
-    stamp = datetime.fromtimestamp(ts)
-    return (f"{stamp:%Y-%m-%d %H:%M:%S},{stamp.microsecond // 1000:03d} - INFO - "
-            f"Switched from account {from_slot} to {to_slot}\n")
+    return f"{_stamp(ts)}Switched from account {from_slot} to {to_slot}\n"
 
 
 def _log_switches(backup, *switches, name="claude-swap.log"):
     """Write ``(ts, from, to)`` switches to the log (or a rotated copy of it)."""
     (backup / name).write_text(
         "".join(_switch_line(*sw) for sw in switches), encoding="utf-8"
+    )
+
+
+def _log_lines(backup, *lines, name="claude-swap.log"):
+    """Write ``(ts, message)`` log lines of any kind."""
+    (backup / name).write_text(
+        "".join(f"{_stamp(ts)}{message}\n" for ts, message in lines), encoding="utf-8"
     )
 
 
@@ -69,9 +94,9 @@ def _write(path, records, mode="w"):
             fh.write(json.dumps(r, separators=(",", ":")) + "\n")
 
 
-def _ledger(backup, config):
-    ledger = tokens.Ledger(backup, config_dir=config)
-    ledger.refresh(force=True)
+def _ledger(backup, config, roster=ROSTER, **kwargs):
+    ledger = tokens.Ledger(backup, config_dir=config, **kwargs)
+    ledger.refresh(roster, force=True)
     return ledger
 
 
@@ -139,6 +164,21 @@ def test_subagent_requests_join_the_parent_prompt(env):
     assert prompts[0].calls == 2
 
 
+def test_workflow_agent_files_join_the_parent_prompt(env):
+    # Workflow runs write deeper: <session>/subagents/workflows/<run>/<agent>.jsonl.
+    # Any file below the session's directory is one of its subagents.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "sess1.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    run = project / "sess1" / "subagents" / "workflows" / "wf_1"
+    run.mkdir(parents=True)
+    _write(run / "agent-a.jsonl", [
+        _user(now - 98, "do a thing", isSidechain=True), _reply(now - 97, "s1"),
+    ])
+    [prompt] = _ledger(backup, config).prompts()
+    assert prompt.key == "sess1:1" and prompt.calls == 2
+
+
 def test_incremental_read_and_partial_line(env):
     backup, config, project = env
     now = time.time()
@@ -149,12 +189,30 @@ def test_incremental_read_and_partial_line(env):
     line = json.dumps(_reply(now - 8, "m2"), separators=(",", ":"))
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line[:20])
-    ledger.refresh(force=True)
+    ledger.refresh(ROSTER, force=True)
     assert ledger.prompts()[0].calls == 1
+    assert ledger.coverage().complete  # a tail being written is not "unread"
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line[20:] + "\n")
-    ledger.refresh(force=True)
+    ledger.refresh(ROSTER, force=True)
     assert ledger.prompts()[0].calls == 2
+
+
+def test_an_old_unterminated_tail_is_skipped(env):
+    # A crash can leave a file ending without a newline. Once it is older
+    # than a request could take, it is stepped over instead of re-read.
+    backup, config, project = env
+    now = time.time()
+    path = project / "s.jsonl"
+    _write(path, [_user(now - 10), _reply(now - 9, "m1")])
+    with open(path, "ab") as fh:
+        fh.write(b"\x00" * 50)
+    old = now - tokens._MAX_REQUEST_S - 60
+    os.utime(path, (old, old))
+    ledger = _ledger(backup, config)
+    [info] = ledger._files.values()
+    assert info["off"] == path.stat().st_size
+    assert ledger.prompts()[0].calls == 1
 
 
 def test_cache_survives_a_restart(env):
@@ -169,6 +227,8 @@ def test_cache_survives_a_restart(env):
 def test_no_text_or_path_is_stored(env):
     backup, config, project = env
     now = time.time()
+    _log_lines(backup, (now - 20, "Removed account 3: zebra@removed.example"),
+               (now - 19, "Added account 3: zebra@added.example (org: personal)"))
     _write(project / "s.jsonl", [_user(now - 10, "zebra-prompt-text"), _reply(now - 9, "m1")])
     _ledger(backup, config)
     cached = (backup / "cache" / tokens.CACHE_FILENAME).read_text()
@@ -181,6 +241,8 @@ def test_no_text_or_path_is_stored(env):
     # Code's project folder, which spells out the cwd ("-home-x-myproject").
     assert str(config) not in cached
     assert project.name not in cached
+    # No email: not the roster's, not one from a log line.
+    assert "@" not in cached
 
 
 def test_a_session_started_in_the_home_directory_shows_as_tilde(env, monkeypatch):
@@ -211,10 +273,19 @@ def test_requests_are_credited_to_the_account_active_at_the_time(env):
     assert set(ledger.totals(0)) == {"1", "2"}
 
 
+def test_without_any_switch_the_live_slot_pays(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    roster = tokens.Roster({"1": "one@x\n", "2": "two@x\n"}, active="2")
+    assert set(_ledger(backup, config, roster).totals(0, roster)) == {"2"}
+
+
 def test_missing_projects_dir_is_harmless(tmp_path):
     ledger = tokens.Ledger(tmp_path, config_dir=tmp_path / "nothing")
-    ledger.refresh(force=True)
+    ledger.refresh(ROSTER, force=True)
     assert ledger.prompts() == []
+    assert not (tmp_path / "cache").exists()  # no cache file and no lock file
 
 
 # -- Edge cases raised in review of #612 (zyuzka) ----------------------------
@@ -330,13 +401,24 @@ def test_subagent_requests_after_a_switch_go_to_the_new_account(env):
     }
 
 
-def test_main_transcripts_are_read_before_subagent_transcripts():
+def test_newest_sessions_are_read_first_and_main_transcripts_before_their_subagents(env):
     # A subagent request finds its prompt in the parent's file, so the parent
-    # must be read first on a fresh scan, whatever order the directory lists.
-    from pathlib import Path
-    paths = [Path("p/sess1/subagents/a.jsonl"), Path("p/sess1.jsonl"), Path("p/zz.jsonl")]
-    ordered = sorted(paths, key=tokens._transcript_order)
-    assert ordered[-1].parent.name == "subagents"
+    # is read first; the newest session comes first, so a bounded read
+    # completes the recent windows before the old ones.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "old.jsonl", [_user(now - 500), _reply(now - 499, "o1")])
+    _write(project / "new.jsonl", [_user(now - 100), _reply(now - 99, "n1")])
+    sub = project / "new" / "subagents"
+    sub.mkdir(parents=True)
+    _write(sub / "agent-a.jsonl", [_user(now - 98, isSidechain=True), _reply(now - 97, "s1")])
+    os.utime(project / "old.jsonl", (now - 499, now - 499))
+    os.utime(project / "new.jsonl", (now - 99, now - 99))
+    os.utime(sub / "agent-a.jsonl", (now - 97, now - 97))
+    ledger = tokens.Ledger(backup, config_dir=config)
+    walked, _cut = ledger._walk(None)
+    ordered = [item[0].name for item in ledger._scan_order(walked)]
+    assert ordered == ["new.jsonl", "agent-a.jsonl", "old.jsonl"]
 
 
 def test_a_response_copied_into_a_resumed_session_is_counted_once(env):
@@ -362,6 +444,24 @@ def test_a_response_copied_into_a_later_scan_is_still_counted_once(env):
     _write(project / "resumed.jsonl", [_user(now - 100), _reply(now - 99, "m1", inp=100)])
     restarted = _ledger(backup, config)  # loads the cache, then reads the copy
     assert sum(p.calls for p in restarted.prompts()) == 1
+
+
+def test_a_copy_keeps_the_earliest_send_time_whatever_the_read_order(env):
+    # A copy that Claude Code re-stamped later must not move the request
+    # across a switch, whichever file is read first.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 150, "1", "2"))
+    _write(project / "first.jsonl", [_user(base + 100), _reply(base + 101, "m1", out=5)])
+    _write(project / "copy.jsonl", [_user(base + 200), _reply(base + 201, "m1", out=9)])
+    for order in ((base + 101, base + 201), (base + 201, base + 101)):
+        os.utime(project / "first.jsonl", (order[0], order[0]))
+        os.utime(project / "copy.jsonl", (order[1], order[1]))
+        for stale in (backup / "cache").glob("*"):
+            stale.unlink()
+        totals = _ledger(backup, config).totals(0)
+        assert set(totals) == {"1"}
+        assert (totals["1"]["calls"], totals["1"]["received"]) == (1, 9)
 
 
 def test_a_block_after_a_tool_result_is_not_a_new_request(env):
@@ -395,6 +495,30 @@ def test_a_long_gap_before_a_reply_falls_back_to_the_reply_time(env):
     assert set(_ledger(backup, config).totals(0)) == {"2"}
 
 
+def test_a_retried_request_is_sent_when_the_retry_goes_out(env):
+    # The prompt was typed on account 1, the first attempt failed, and the
+    # retry Claude Code announced went out after the switch: account 2 paid.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 150, "1", "2"))
+    _write(project / "s.jsonl", [
+        _user(base + 100), _retry(base + 120, 60_000), _reply(base + 185, "m1"),
+    ])
+    assert set(_ledger(backup, config).totals(0)) == {"2"}
+
+
+def test_hours_filter_uses_the_send_time(env):
+    # Sent before the cut-off, written after it: outside the window, like
+    # the list's figures (one notion of time).
+    backup, config, project = env
+    base = time.time() - 1000
+    _write(project / "s.jsonl", [_user(base + 90), _reply(base + 110, "m1")])
+    ledger = _ledger(backup, config)
+    assert ledger.totals(base + 100) == {}
+    assert ledger.prompts(base + 100) == []
+    assert set(ledger.totals(base + 80)) == {"1"}
+
+
 def test_switches_in_rotated_logs_are_read(env):
     # The log rotates at 1 MB. A switch only in claude-swap.log.1 must still
     # count, or older requests land on the wrong account.
@@ -410,6 +534,19 @@ def test_switches_in_rotated_logs_are_read(env):
     assert [p.account for p in _ledger(backup, config).prompts()] == ["1", "2", "3"]
 
 
+def test_switches_survive_log_rotation(env):
+    # Once read, a switch stays in the ledger even after the log that held
+    # it is gone.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 100, "1", "2"))
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1")])
+    _ledger(backup, config)
+    (backup / "claude-swap.log").unlink()
+    _write(project / "s.jsonl", [_user(base + 300), _reply(base + 301, "m2")], mode="a")
+    assert set(_ledger(backup, config).totals(0)) == {"2"}
+
+
 def test_switch_times_keep_their_milliseconds(env):
     # Sent 0.3 s before a switch logged at ...,800 ms. Dropping the
     # milliseconds would move the switch earlier than the request.
@@ -420,17 +557,377 @@ def test_switch_times_keep_their_milliseconds(env):
     assert set(_ledger(backup, config).totals(0)) == {"1"}
 
 
+def test_activations_and_a_switch_from_nowhere_count_as_switches(env):
+    # A forced activation and a switch with no prior live account are logged
+    # with other words than a plain switch.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup,
+               (base + 100, "Switched from account None to 2"),
+               (base + 300, "Activated account 3 (forced, backup of current login skipped)"),
+               (base + 500, "Activated account 1 (no prior live account)"))
+    _write(project / "s.jsonl", [
+        _user(base + 50), _reply(base + 51, "m0"),
+        _user(base + 200), _reply(base + 201, "m1"),
+        _user(base + 400), _reply(base + 401, "m2"),
+        _user(base + 600), _reply(base + 601, "m3"),
+    ])
+    assert [p.account for p in _ledger(backup, config).prompts()] == ["?", "2", "3", "1"]
+
+
+def test_a_line_read_again_under_another_time_zone_is_the_same_event(env, monkeypatch):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 100, "1", "2"))
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1")])
+    ledger = _ledger(backup, config)
+    assert len(ledger._events) == 1
+    if sys.platform == "win32":
+        return  # no tzset
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+    time.tzset()
+    try:
+        ledger.refresh(ROSTER, force=True)
+        assert len(ledger._events) == 1
+        assert set(ledger.totals(0)) == {"2"}
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()
+
+
+# -- Identity: history follows the account through renumbering ---------------
+
+
+def test_history_follows_an_account_through_a_swap(env):
+    # Slot 2 was active when the request was sent; the two slots were then
+    # swapped, so that account is slot 1 today.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup, (base + 100, "Switched from account 1 to 2"),
+               (base + 500, "Swapped slots: 1 (a@x) <-> 2 (b@x)"))
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1"),
+                                 _user(base + 600), _reply(base + 601, "m2")])
+    assert [p.account for p in _ledger(backup, config).prompts()] == ["1", "1"]
+
+
+def test_history_follows_an_account_through_a_move(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup, (base + 100, "Switched from account 1 to 2"),
+               (base + 500, "Moved slot: 2 (a@x) -> 5"))
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1")])
+    roster = tokens.Roster({"1": "one@x\n", "5": "five@x\n"}, active="5")
+    assert [p.account for p in _ledger(backup, config, roster).prompts(roster=roster)] == ["5"]
+
+
+def test_a_removed_account_resolves_through_the_line_that_re_added_it(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup, (base + 100, "Switched from account 1 to 2"),
+               (base + 500, "Removed account 2: two@x"),
+               (base + 600, "Added account 2: two@x (org: personal)"))
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1")])
+    assert [p.account for p in _ledger(backup, config).prompts()] == ["2"]
+
+
+def test_a_removed_account_never_resolves_to_a_live_one_by_email_alone(env):
+    # The slot was re-used by another account: the old one's tokens stay
+    # under a tag of their own ("?" in the slot views).
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup, (base + 100, "Switched from account 1 to 2"),
+               (base + 500, "Removed account 2: old@x"),
+               (base + 600, "Added account 2 from file: two@x"))
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1")])
+    assert [p.account for p in _ledger(backup, config).prompts()] == ["?"]
+
+
+def test_identity_tag_matches_the_plan_store_key():
+    assert tokens.identity_tag("a@x", "org-1") == tokens.tag_for_key(
+        subscription.identity_key("a@x", "org-1")
+    )
+    assert tokens.identity_tag("a@x", None) == tokens.tag_for_key(
+        subscription.identity_key("a@x", "")
+    )
+
+
+# -- Reading within a time budget --------------------------------------------
+
+
+def _ticking_monotonic(monkeypatch, step=1.0):
+    """``time.monotonic`` that advances ``step`` on every call."""
+    counter = itertools.count()
+    monkeypatch.setattr(tokens.time, "monotonic", lambda: next(counter) * step)
+
+
+def test_a_deadline_stops_the_read_and_the_next_refresh_resumes_it(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100 + i, f"p{i}") if i % 2 == 0 else _reply(now - 100 + i, f"m{i}")
+                                 for i in range(40)])
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    cut = ledger.coverage()
+    assert not cut.complete and cut.pending_bytes > 0
+    read_so_far = sum(p.calls for p in ledger.prompts())
+    assert 0 < read_so_far < 20
+    assert not cut.covers(now - 100)
+    [info] = ledger._files.values()
+    assert info["off"] > 0
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().complete
+    assert sum(p.calls for p in ledger.prompts()) == 20
+    one_shot = tokens.Ledger(backup / "other", config_dir=config)
+    one_shot.refresh(ROSTER, force=True)
+    assert ledger.totals(0) == one_shot.totals(0)
+
+
+def test_a_line_longer_than_a_piece_is_read_whole(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    monkeypatch.setattr(tokens, "READ_CHUNK", 64)
+    _write(project / "s.jsonl", [_user(now - 10, "x" * 500), _reply(now - 9, "m1", inp=42)])
+    assert _ledger(backup, config).prompts()[0].sent == 42
+
+
+def test_a_cancelled_refresh_saves_nothing(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    cancel = threading.Event()
+    cancel.set()
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER, cancel=cancel, force=True)
+    assert not (backup / "cache" / tokens.CACHE_FILENAME).exists()
+
+
+def test_the_refresh_thread_finishes_and_can_be_waited_for(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = tokens.Ledger(backup, config_dir=config)
+    refresh = tokens.start_refresh(ledger, ROSTER, None, force=True)
+    assert refresh.wait(10.0)
+    assert ledger.prompts()[0].calls == 1
+
+
+def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config)
+    _write(project / "s.jsonl", [_tool_result(now - 5), _reply(now - 4, "m2")], mode="a")
+    again = tokens.Ledger(backup, config_dir=config)  # another process
+    again.refresh(ROSTER)
+    assert again.prompts()[0].calls == 1
+    again.refresh(ROSTER, force=True)
+    assert again.prompts()[0].calls == 2
+
+
+def test_the_throttle_does_not_apply_while_files_are_unread(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100 + i, f"p{i}") if i % 2 == 0 else _reply(now - 100 + i, f"m{i}")
+                                 for i in range(40)])
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    assert not ledger.coverage().complete
+    ledger.refresh(ROSTER)  # inside REFRESH_MIN_S, but files are pending
+    assert ledger.coverage().complete
+
+
+def test_a_scan_held_by_another_process_is_skipped(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = tokens.Ledger(backup, config_dir=config)
+    lock = FileLock(ledger.lock_path)
+    assert lock.acquire(timeout=1)
+    try:
+        ledger.refresh(ROSTER, force=True)
+        assert ledger.prompts() == []
+    finally:
+        lock.release()
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.prompts()[0].calls == 1
+
+
+def test_another_process_saves_are_taken_before_scanning(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "a.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    first = _ledger(backup, config)
+    _write(project / "b.jsonl", [_user(now - 8), _reply(now - 7, "m2")])
+    _ledger(backup, config)  # another process reads b and saves
+    first.refresh(ROSTER, force=True)
+    assert sum(p.calls for p in first.prompts()) == 2
+
+
+def test_a_never_scanned_ledger_covers_nothing(env):
+    backup, config, project = env
+    ledger = tokens.Ledger(backup, config_dir=config)
+    assert not ledger.coverage().covers(0)
+    [count] = ledger.span_totals([tokens.Span("x", 0)], ROSTER)
+    assert not count.complete
+
+
+# -- History beyond eight days -----------------------------------------------
+
+
+def _clock(ts):
+    return lambda: ts
+
+
+def test_old_requests_are_folded_into_hourly_sums_and_the_period_sum_is_unchanged(env):
+    backup, config, project = env
+    now = time.time()
+    old, recent = now - 20 * DAY, now - 2 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100, out=3),
+                                 _user(recent), _reply(recent + 1, "m2", inp=7, out=1)])
+    tag = ROSTER.tags()["1"]
+    span = tokens.Span(tag, now - 30 * DAY)
+    ledger = _ledger(backup, config, clock=_clock(now))
+    [before] = ledger.span_totals([span], ROSTER)
+    assert (before.sent, before.received, before.complete) == (107, 4, True)
+    assert len(ledger._requests) == 1 and ledger._hours[tag]
+    assert ledger.totals(0)["1"]["calls"] == 1  # the per-prompt views keep 8 days
+    [after] = tokens.Ledger(backup, config_dir=config).span_totals([span], ROSTER)
+    assert (after.sent, after.received) == (107, 4)
+
+
+def test_the_fold_waits_for_a_complete_scan(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(old + i, f"p{i}") if i % 2 == 0 else _reply(old + i, f"m{i}")
+                                 for i in range(40)])
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    assert not ledger.coverage().complete
+    assert ledger._hours == {} and ledger._requests
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().complete and not ledger._requests
+
+
+def test_a_copy_older_than_the_fold_line_is_not_counted_again(env):
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "first.jsonl", [_user(old), _reply(old + 1, "m1", inp=100)])
+    _ledger(backup, config, clock=_clock(now))
+    _write(project / "resumed.jsonl", [_user(old), _reply(old + 1, "m1", inp=100)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], now - 30 * DAY)], ROSTER)
+    assert count.sent == 100
+
+
+def test_hours_older_than_the_history_floor_are_dropped(env):
+    backup, config, project = env
+    now = time.time()
+    ancient = now - (tokens.HISTORY_DAYS + 2) * DAY
+    _write(project / "s.jsonl", [_user(ancient), _reply(ancient + 1, "m1", inp=100),
+                                 _user(now - 10), _reply(now - 9, "m2", inp=1)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger._hours == {}
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0)], ROSTER)
+    assert (count.sent, count.complete) == (1, False)  # before the history floor
+
+
+def test_resumed_pieces_equal_one_pass_with_the_fold(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    records = []
+    for i in range(30):
+        at = now - 20 * DAY + i * 3600 * 20
+        records += [_user(at, f"p{i}"), _reply(at + 1, f"m{i}", inp=i + 1, out=1)]
+    _write(project / "s.jsonl", records)
+    one_shot = _ledger(backup / "one", config, clock=_clock(now))
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    pieces = tokens.Ledger(backup / "pieces", config_dir=config, clock=_clock(now))
+    for _ in range(100):
+        pieces.refresh(ROSTER, deadline=tokens.time.monotonic() + 6, force=True)
+        if pieces.coverage().complete:
+            break
+    assert pieces.coverage().complete
+    span = tokens.Span(ROSTER.tags()["1"], now - 30 * DAY)
+    assert pieces.span_totals([span], ROSTER) == one_shot.span_totals([span], ROSTER)
+    assert pieces._hours == one_shot._hours
+    assert pieces.totals(0) == one_shot.totals(0)
+
+
+def test_history_starts_where_claude_code_stops_deleting_sessions(env):
+    # Claude Code deletes sessions older than cleanupPeriodDays, so a first
+    # scan can account for nothing older than that.
+    backup, config, project = env
+    now = time.time()
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 10}))
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == tokens._floor_hour(now - 10 * DAY)
+    assert not ledger.coverage().covers(now - 11 * DAY)
+    assert ledger.coverage().covers(now - 9 * DAY)
+
+
+def test_history_reaches_the_floor_when_claude_code_keeps_sessions_longer(env):
+    backup, config, project = env
+    now = time.time()
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 90}))
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == tokens._floor_hour(now - tokens.HISTORY_S)
+
+
+def test_span_totals_by_window_and_model(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 150, "1", "2"))
+    _write(project / "s.jsonl", [
+        _user(base + 100), _reply(base + 101, "m1", inp=10, out=1, model="claude-opus-5-5"),
+        _tool_result(base + 200), _reply(base + 201, "m2", inp=20, out=2, model="claude-fable-5-1"),
+        _tool_result(base + 300), _reply(base + 301, "m3", inp=40, out=4, model="claude-opus-5-5"),
+    ])
+    ledger = _ledger(backup, config)
+    tags = ROSTER.tags()
+    counts = ledger.span_totals([
+        tokens.Span(tags["1"], base),
+        tokens.Span(tags["2"], base),
+        tokens.Span(tags["2"], base + 250),
+        tokens.Span(tags["2"], base, "fable"),
+        tokens.Span(tags["3"], base),
+    ], ROSTER)
+    assert [(c.sent, c.received, c.complete) for c in counts] == [
+        (10, 1, True), (60, 6, True), (40, 4, True), (20, 2, True), (0, 0, True),
+    ]
+
+
 def test_a_cache_from_an_older_version_is_rebuilt(env):
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
     cache = backup / "cache" / tokens.CACHE_FILENAME
     cache.parent.mkdir()
-    cache.write_text(json.dumps({"version": 1, "files": {}, "requests": [[1, 2]], "prompts": {}}))
+    cache.write_text(json.dumps({"version": 2, "files": {}, "requests": [[1, 2]], "prompts": {}}))
     assert _ledger(backup, config).prompts()[0].sent == 42
 
 
-@pytest.mark.parametrize("n, text", [(812, "812"), (45_200, "45.2k"), (1_234_567, "1.2M")])
+@pytest.mark.parametrize("n, text", [
+    (812, "812"), (45_200, "45.2k"), (1_234_567, "1.2M"), (2_940_000_000, "2.9G"),
+])
 def test_human(n, text):
     assert tokens.human(n) == text
 
