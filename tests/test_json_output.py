@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_swap import json_output
 from claude_swap import oauth
 from claude_swap.exceptions import ConfigError, SwitchError
 from claude_swap.json_output import (
@@ -891,3 +892,53 @@ class TestUsageFromJson:
 
         with pytest.raises(ValueError):
             usage_from_json(usage)
+
+
+class TestTokenFields:
+    def _account_tokens(self):
+        from claude_swap.token_windows import AccountTokens, Figure
+
+        return AccountTokens(
+            period=Figure(1_764_000_000.0, 10, 1, True),
+            anchor="subscription",
+            five_hour=None,
+            seven_day=Figure(1_764_100_000.0, 5, 2, False),
+            scoped={"Fable": Figure(1_764_100_000.0, 3, 1, True)},
+        )
+
+    def test_tokens_to_json_omits_windows_without_a_figure(self):
+        out = json_output.tokens_to_json(self._account_tokens())
+        assert out == {
+            "anchor": "subscription",
+            "period": {"start": "2025-11-24T16:00:00Z", "sent": 10, "received": 1, "complete": True},
+            "sevenDay": {"start": "2025-11-25T19:46:40Z", "sent": 5, "received": 2, "complete": False},
+            "scoped": [{"name": "Fable", "start": "2025-11-25T19:46:40Z", "sent": 3, "received": 1, "complete": True}],
+        }
+
+    def test_account_row_carries_tokens_only_when_given(self):
+        base = dict(number=1, email="a@x", org_name="", org_uuid="", active=False, usage_entry=None)
+        assert "tokens" not in json_output.account_row(**base)
+        row = json_output.account_row(**base, tokens=self._account_tokens())
+        assert row["tokens"]["anchor"] == "subscription"
+        assert "usage" in row  # the usage object is untouched
+
+    def test_token_scan_to_json(self):
+        from claude_swap.tokens import Coverage
+
+        done = json_output.token_scan_to_json(Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0))
+        assert done == {
+            "scannedAt": "2025-11-24T16:00:00Z", "complete": True,
+            "pendingUntil": None, "historyFrom": "2025-10-20T22:40:00Z",
+        }
+        never = json_output.token_scan_to_json(Coverage(None, None, 0, None, 0.0))
+        assert never == {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
+
+    def test_tokens_report_to_json_adds_the_scan_state(self):
+        from claude_swap.tokens import Coverage, Prompt
+
+        prompt = Prompt(key="s:1", session="s", ts=1.0, project="p", account="1", calls=1, sent=2, received=3)
+        doc = json_output.tokens_report_to_json(24.0, {"1": {"sent": 2}}, [prompt], Coverage(5.0, 4.0, 10, 1.0, 0.0))
+        assert doc["schemaVersion"] == 1 and doc["totals"] == {"1": {"sent": 2}}
+        assert doc["prompts"][0]["cacheRead"] == 0 and doc["prompts"][0]["account"] == "1"
+        assert doc["tokenScan"]["complete"] is False
+        assert "tokenScan" not in json_output.tokens_report_to_json(24.0, {}, [])

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import textwrap
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -3095,3 +3096,40 @@ class TestPersonAtTerminal:
         args = cli.argparse.Namespace(json=False, menubar=False)
         with patch.object(sys.stdin, "isatty", side_effect=ValueError("closed")):
             assert cli._person_at_terminal(args) is False
+
+
+class TestTokensCommand:
+    """`cswap tokens` prints what the switcher's bounded report returns."""
+
+    def _report(self):
+        from claude_swap.tokens import Coverage, Prompt
+
+        prompt = Prompt(key="s:1", session="s", ts=1_764_000_000.0, project="proj",
+                        account="1", calls=2, sent=300, received=40, cache_read=100,
+                        peak_context=200, models={"claude-opus-5-5": 2},
+                        accounts={"1": {"calls": 2, "sent": 300, "received": 40}})
+        totals = {"1": {"sent": 300, "received": 40, "calls": 2, "prompts": 1, "cache_read": 100,
+                        "uncertain_calls": 0, "uncertain_sent": 0}}
+        return totals, [prompt], Coverage(1_764_000_100.0, 1_763_990_000.0, 5_000_000, 1_761_000_000.0, 0.0)
+
+    def test_json_carries_the_report_and_the_scan_state(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json", "--hours", "12"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["hours"] == 12.0
+        assert doc["totals"]["1"]["sent"] == 300
+        assert doc["prompts"][0]["project"] == "proj"
+        assert doc["tokenScan"]["complete"] is False
+        since = switcher_cls.return_value.token_report.call_args.args[0]
+        assert abs((time.time() - 12 * 3600) - since) < 60
+
+    def test_human_report_says_when_the_read_is_not_complete(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        out = capsys.readouterr().out
+        assert "#1" in out and "300" in out
+        assert "Still reading this computer's Claude Code logs" in out

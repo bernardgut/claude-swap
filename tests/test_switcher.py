@@ -16223,3 +16223,201 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
+
+
+class TestTokenFigures:
+    """Token figures beside the usage rows (tokens.py, token_windows.py)."""
+
+    def _iso(self, ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _transcript(self, temp_home: Path, now: float) -> None:
+        project = temp_home / ".claude" / "projects" / "-home-x-proj"
+        project.mkdir(parents=True)
+        records = [
+            {"type": "user", "timestamp": self._iso(now - 100), "cwd": "/home/x/proj",
+             "message": {"role": "user", "content": "hello"}},
+            {"type": "assistant", "timestamp": self._iso(now - 99), "message": {
+                "id": "m1", "model": "claude-opus-5-5", "content": [],
+                "usage": {"input_tokens": 100, "cache_read_input_tokens": 900,
+                          "cache_creation_input_tokens": 0, "output_tokens": 10}}},
+            {"type": "assistant", "timestamp": self._iso(now - 98), "message": {
+                "id": "m2", "model": "claude-fable-5-1", "content": [],
+                "usage": {"input_tokens": 50, "cache_read_input_tokens": 1000,
+                          "cache_creation_input_tokens": 50, "output_tokens": 20}}},
+        ]
+        with open(project / "s.jsonl", "w", encoding="utf-8") as fh:
+            for record in records:
+                fh.write(json.dumps(record) + "\n")
+
+    def _usage_response(self, now: float):
+        response = {
+            "five_hour": {"utilization": 10.0, "resets_at": self._iso(now + 3 * 3600)},
+            "seven_day": {"utilization": 50.0, "resets_at": self._iso(now + 2 * 86400)},
+        }
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(response).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+        return mock_response
+
+    def _switcher(
+        self, sample_sequence_data: dict, now: float, switched: bool = True
+    ) -> ClaudeAccountSwitcher:
+        """Two slots; the live login is slot 1, whose credential these tests
+        leave unreadable (its rows say "no credentials"), while slot 2 has a
+        backup and usage rows. With ``switched`` the log says slot 2 was
+        active before the transcript's requests, so they are credited to the
+        slot that draws rows."""
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        # The period starts today, so the figure is complete whatever the date.
+        set_setting(switcher.backup_dir, "tokens.billingDay", str(datetime.fromtimestamp(now).day))
+        if switched:
+            stamp = datetime.fromtimestamp(now - 200)
+            (switcher.backup_dir / "claude-swap.log").write_text(
+                f"{stamp:%Y-%m-%d %H:%M:%S},000 - INFO - Switched from account 1 to 2\n",
+                encoding="utf-8",
+            )
+        return switcher
+
+    def _patched(self, switcher: ClaudeAccountSwitcher, now: float):
+        """The live and backup credentials and the usage endpoint, stood in
+        for, as ``test_list_shows_usage`` does."""
+        from contextlib import ExitStack
+
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
+        stack = ExitStack()
+        stack.enter_context(patch.object(switcher, "_read_credentials", return_value=active_creds))
+        stack.enter_context(
+            patch.object(switcher, "_read_account_credentials", return_value=backup_creds)
+        )
+        stack.enter_context(
+            patch("claude_swap.oauth.urllib.request.urlopen", return_value=self._usage_response(now))
+        )
+        return stack
+
+    def test_list_shows_the_cells_and_the_period_marker(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now):
+            switcher.list_accounts()
+        out = capsys.readouterr().out
+        # 1000 + 1100 sent, 10 + 20 received, all on slot 2 (active since the switch).
+        first, second = out.split("\n\n")[:2]
+        assert "· ↑0 ↓0 since" in first and "no credentials" in first
+        assert "· ↑2.1k ↓30 since" in second
+        assert second.count("↑   2.1k ↓     30") == 2  # the 5h and 7d rows
+        assert "still reading" not in out and "skipped" not in out
+
+    def test_the_setting_turns_the_figures_off_and_reads_nothing(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        set_setting(switcher.backup_dir, "tokens.show", "false")
+        with self._patched(switcher, now), \
+             patch("claude_swap.tokens.start_refresh", side_effect=AssertionError("read")):
+            switcher.list_accounts()
+        out = capsys.readouterr().out
+        assert "↑" not in out and "├ 5h:" in out and "since" not in out
+
+    def test_without_transcripts_nothing_changes(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now):
+            switcher.list_accounts()
+        out = capsys.readouterr().out
+        assert "↑" not in out and "since" not in out
+        assert not (switcher.backup_dir / "cache" / "tokens_ledger.json").exists()
+
+    def test_a_refresh_that_runs_late_is_skipped_and_said_so(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        late = MagicMock()
+        late.deadline = time.monotonic()
+        late.wait.return_value = False
+        with self._patched(switcher, now), \
+             patch("claude_swap.tokens.start_refresh", return_value=late):
+            switcher._started_at = time.monotonic() - 10  # the budget is spent
+            switcher.list_accounts()
+        out = capsys.readouterr().out
+        assert "Token counts skipped" in out and "↑" not in out
+        late.cancel.assert_called()
+
+    def test_list_json_carries_tokens_and_the_scan_state(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now):
+            payload = switcher.list_accounts(json_output=True)
+        second = payload["accounts"][1]["tokens"]
+        assert (second["sevenDay"]["sent"], second["sevenDay"]["received"]) == (2100, 30)
+        assert second["fiveHour"]["complete"] is True
+        assert second["period"]["sent"] == 2100 and second["anchor"] == "setting"
+        first = payload["accounts"][0]["tokens"]
+        assert first["period"]["sent"] == 0 and "sevenDay" not in first  # no reading: period only
+        assert payload["tokenScan"]["complete"] is True
+        assert "tokens" not in payload["accounts"][1]["usage"]
+
+    def test_status_shows_the_active_account_figures(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now, switched=False)
+        with self._patched(switcher, now):
+            switcher.status()
+            out = capsys.readouterr().out
+            payload = switcher.status(json_output=True)
+        # The live slot pays with no switch logged; its credential is
+        # unreadable here, so only the period figure shows.
+        assert "Status: Account-1 (test@example.com) · ↑2.1k ↓30 since" in out
+        assert payload["active"]["tokens"]["period"]["sent"] == 2100
+        assert "sevenDay" not in payload["active"]["tokens"]
+        assert payload["tokenScan"]["complete"] is True
+
+    def test_the_login_row_keeps_the_clock_column_beside_a_cell(self):
+        from claude_swap.switcher import _login_row, _usage_rows
+        from claude_swap.usage_rows import TOKEN_CELL_WIDTH, TokenCell
+
+        now = time.time()
+        usage = {"seven_day": {"pct": 50.0, "resets_at": self._iso(now + 2 * 86400)}}
+        [(_label, window)] = _usage_rows(usage, None, {"7d": TokenCell(1, 1)})
+        _label, login = _login_row(now + 3 * 86400, False, TOKEN_CELL_WIDTH)
+        assert window.index("resets ") + len("resets ") == login.index("expires ") + len("expires ")
+        [(_label, plain_window)] = _usage_rows(usage, None)
+        _label, plain_login = _login_row(now + 3 * 86400, False)
+        assert plain_window.index("resets ") + len("resets ") == plain_login.index("expires ") + len("expires ")
+
+    def test_token_notes(self):
+        from claude_swap.switcher import TokenView, _token_notes
+        from claude_swap.token_windows import AccountTokens, Figure
+        from claude_swap.tokens import Coverage
+
+        assert _token_notes(None) == []
+        assert _token_notes(TokenView({}, None, skipped=True)) == [
+            "Token counts skipped: reading Claude Code's logs took too long this run"
+        ]
+        now = time.time()
+        done = Coverage(now, None, 0, now - 86400, 0.0)
+        early = AccountTokens(Figure(now - 2 * 86400, 1, 1, False), "calendar", None, None, {})
+        notes = _token_notes(TokenView({"1": early}, done))
+        assert len(notes) == 1 and "logs on this computer start" in notes[0]
+        reading = Coverage(now, now - 3600, 10, now - 86400, 0.0)
+        notes = _token_notes(TokenView({}, reading))
+        assert len(notes) == 1 and "still reading" in notes[0]

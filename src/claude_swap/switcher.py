@@ -12,6 +12,8 @@ import shutil
 import threading
 import sys
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +34,8 @@ from claude_swap.exceptions import (
 from claude_swap import oauth, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
+    token_scan_to_json,
+    tokens_to_json,
     SCHEMA_VERSION,
     USAGE_API_KEY,
     USAGE_FOREIGN_CREDENTIAL,
@@ -88,7 +92,16 @@ from claude_swap.printer import (
     warning,
     yellowed,
 )
-from claude_swap.usage_rows import build_usage_rows, row_body
+from claude_swap import token_windows
+from claude_swap import tokens as token_ledger
+from claude_swap.usage_rows import (
+    LOWER_BOUND_MARK,
+    TOKEN_CELL_WIDTH,
+    TokenCell,
+    build_usage_rows,
+    row_body,
+    with_token_cells,
+)
 from claude_swap.paths import (
     get_backup_root,
     get_credentials_path,
@@ -103,6 +116,7 @@ from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
     load_settings,
+    load_token_settings,
     load_ui_settings,
     load_usage_settings,
     parse_model_names,
@@ -110,6 +124,7 @@ from claude_swap.settings import (
 )
 if TYPE_CHECKING:
     from claude_swap.list_view import BarLayout
+    from claude_swap.token_windows import AccountTokens
 
 from claude_swap.usage_store import (
     STALE_OK_S,
@@ -161,15 +176,23 @@ _LOCKSTEP_RESET_TOLERANCE_S = 5.0
 _USAGE_AGE_NOTE_S = poll_policy.SERVE_TTL_S
 
 
-def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str, str]]:
+def _usage_rows(
+    usage: dict,
+    fetched_at: float | None = None,
+    cells: dict[str, TokenCell] | None = None,
+) -> list[tuple[str, str]]:
     """(label, body) rows for one usage measurement, unpadded.
 
     Shared by ``_format_usage_lines`` (pads and joins these alone) and
     ``_usage_entry_lines`` (pads them together with the login-expiry row so
     both share one label column). The walk itself is
-    ``usage_rows.build_usage_rows``.
+    ``usage_rows.build_usage_rows``. ``cells`` are the token figures by row
+    label when the view shows them (``_token_cells``).
     """
-    return [(row.label, row_body(row)) for row in build_usage_rows(usage, fetched_at)]
+    rows = build_usage_rows(usage, fetched_at)
+    if cells is not None:
+        rows = with_token_cells(rows, cells)
+    return [(row.label, row_body(row)) for row in rows]
 
 
 def _pad_row(label: str, body: str, width: int) -> str:
@@ -181,6 +204,7 @@ def _format_usage_lines(
     usage: dict,
     fetched_at: float | None = None,
     extra_rows: tuple[tuple[str, str], ...] = (),
+    cells: dict[str, TokenCell] | None = None,
 ) -> list[str]:
     """Padded "label: body" lines for one usage measurement.
 
@@ -188,26 +212,32 @@ def _format_usage_lines(
     join the width computation and the output, appended after the usage
     rows, so a wider label there still lines every column up.
     """
-    rows = [*_usage_rows(usage, fetched_at), *extra_rows]
+    rows = [*_usage_rows(usage, fetched_at, cells), *extra_rows]
     width = max((len(label) for label, _ in rows), default=0) + 1  # label + ':'
     return [_pad_row(label, body, width) for label, body in rows]
 
 
-def _login_row(login_expires_at: float | None, quarantined: bool) -> tuple[str, str] | None:
+def _login_row(
+    login_expires_at: float | None, quarantined: bool, cell_width: int = 0
+) -> tuple[str, str] | None:
     """(label, body) for the login-expiry row, or None while there is nothing
     to say (``oauth.login_time_left``). Shaped like a window row, with the
     stamp where their reset clock is and the countdown in the same column::
 
         ├ 7d:     18%   resets Nov 10 16:26  in 2d 23h
         └ login:        expires Nov 14 03:00  in 5d 12h
+
+    ``cell_width`` is the token cell's width when the rows above carry one,
+    so the clocks keep their column.
     """
     left = oauth.login_time_left(login_expires_at, quarantined)
     if left is None:
         return None
     clock = oauth.login_expiry_clock(login_expires_at)
+    pad = " " * (cell_width + 3) if cell_width else ""
     if left <= 0:
-        return ("login", f"{'':4}  expired {clock:<12}  re-login needed")
-    return ("login", f"{'':4}  expires {clock:<12}  in {oauth.format_countdown(left)}")
+        return ("login", f"{'':4}  {pad}expired {clock:<12}  re-login needed")
+    return ("login", f"{'':4}  {pad}expires {clock:<12}  in {oauth.format_countdown(left)}")
 
 
 # Human notes for sentinel usage states (fallback: the raw sentinel string).
@@ -329,11 +359,100 @@ def _plan_marker(record: dict | None, now: float) -> str:
     return marker
 
 
+# How long after the token refresh's deadline a view still waits for its
+# figures, and how long after a command started a late refresh may still
+# save its progress before it is cancelled. Both keep every command inside
+# the five seconds the token work is allowed to add.
+_TOKEN_WAIT_SLACK_S = 1.0
+_TOKEN_SAVE_WAIT_S = 4.5
+
+
+@dataclass
+class TokenView:
+    """The token figures of one view: per slot, with how far the transcripts
+    have been read. ``skipped`` means the refresh did not finish in time and
+    nothing is shown this run."""
+
+    accounts: dict[str, AccountTokens]
+    coverage: token_ledger.Coverage | None
+    skipped: bool = False
+
+
+def _token_cells(account_tokens: AccountTokens | None) -> dict[str, TokenCell] | None:
+    """The token cell of each usage row, by label; None when the view shows
+    no tokens."""
+    if account_tokens is None:
+        return None
+    cells: dict[str, TokenCell] = {}
+    for label, figure in (
+        (oauth.FIVE_HOUR_LABEL, account_tokens.five_hour),
+        ("7d", account_tokens.seven_day),
+        *account_tokens.scoped.items(),
+    ):
+        if figure is not None:
+            cells[label] = TokenCell(figure.sent, figure.received, figure.complete)
+    return cells
+
+
+def _period_figures(account_tokens: AccountTokens | None) -> tuple[str, str] | None:
+    """``("↑9.8G ↓41.2M", "Nov 14")`` for the header: the billing period's
+    tokens and the day it began; None when there is no figure."""
+    if account_tokens is None or account_tokens.period is None:
+        return None
+    period = account_tokens.period
+    mark = "" if period.complete else LOWER_BOUND_MARK
+    started = datetime.fromtimestamp(period.start)
+    return (
+        f"↑{mark}{token_ledger.human(period.sent)} ↓{mark}{token_ledger.human(period.received)}",
+        f"{started:%b} {started.day}",
+    )
+
+
+def _tokens_marker(account_tokens: AccountTokens | None) -> str:
+    """`` · ↑9.8G ↓41.2M since Nov 14`` after a slot's plain header."""
+    figures = _period_figures(account_tokens)
+    if figures is None:
+        return ""
+    return f" {muted('·')} {muted(figures[0])} {dimmed('since ' + figures[1])}"
+
+
+def _token_notes(view: TokenView | None) -> list[str]:
+    """The lines under a view that explain a lower bound or a skipped read."""
+    if view is None:
+        return []
+    if view.skipped:
+        return ["Token counts skipped: reading Claude Code's logs took too long this run"]
+    coverage = view.coverage
+    if coverage is None:
+        return []
+    notes = []
+    if not coverage.complete:
+        back_to = (
+            oauth.login_expiry_clock(coverage.pending_until)
+            if coverage.pending_until is not None
+            else "the start"
+        )
+        notes.append(
+            f"{LOWER_BOUND_MARK} still reading this computer's Claude Code logs "
+            f"(complete back to {back_to}); later runs add the rest"
+        )
+    if coverage.history_from is not None and any(
+        acct.period is not None and acct.period.start < coverage.history_from
+        for acct in view.accounts.values()
+    ):
+        notes.append(
+            f"{LOWER_BOUND_MARK} Claude Code's logs on this computer start "
+            f"{oauth.login_expiry_clock(coverage.history_from)}"
+        )
+    return notes
+
+
 def _usage_entry_lines(
     entry: UsageEntry,
     login_expires_at: float | None = None,
     account_num: str | int | None = None,
     layout: BarLayout | None = None,
+    tokens: AccountTokens | None = None,
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -358,10 +477,12 @@ def _usage_entry_lines(
     sentinel or a missing measurement too.
 
     With a ``layout`` (stdout is a terminal) the same block is drawn with
-    usage bars by ``_bar_entry_lines``.
+    usage bars by ``_bar_entry_lines``. With ``tokens`` each window row
+    carries its token cell and the login row keeps the clock column.
     """
+    cells = _token_cells(tokens)
     if layout is not None:
-        return _bar_entry_lines(entry, login_expires_at, account_num, layout)
+        return _bar_entry_lines(entry, login_expires_at, account_num, layout, cells)
     login_row = _login_row(login_expires_at, entry.sentinel == USAGE_RELOGIN_REQUIRED)
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
     if entry.sentinel is not None:
@@ -378,8 +499,12 @@ def _usage_entry_lines(
         )
         return out
     if entry.last_good is not None:
+        if cells is not None:
+            login_row = _login_row(login_expires_at, False, TOKEN_CELL_WIDTH)
         extra = (login_row,) if login_row is not None else ()
-        lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra)
+        lines = _format_usage_lines(
+            entry.last_good, entry.fetched_at, extra_rows=extra, cells=cells
+        )
         usage_count = len(lines) - len(extra)
         head, suffix = _usage_age_head(entry, bool(usage_count))
         out = [dimmed(head)] if head else []
@@ -425,6 +550,7 @@ def _bar_entry_lines(
     login_expires_at: float | None,
     account_num: str | int | None,
     layout: BarLayout,
+    cells: dict[str, TokenCell] | None = None,
 ) -> list[str]:
     """``_usage_entry_lines`` in the bar layout (``list_view``): the same
     branches and wording, with a bar per window and the states coloured:
@@ -467,6 +593,9 @@ def _bar_entry_lines(
 
     if entry.last_good is not None:
         rows = build_usage_rows(entry.last_good, entry.fetched_at)
+        if cells is not None:
+            rows = with_token_cells(rows, cells)
+            login_row = _login_row(login_expires_at, quarantined, TOKEN_CELL_WIDTH)
         stale = entry.age_s is not None and entry.age_s > STALE_OK_S
         lines = [list_view.usage_row_text(r, layout, stale=stale) for r in rows]
         head, suffix = _usage_age_head(entry, bool(rows))
@@ -488,7 +617,9 @@ def _bar_entry_lines(
 
 
 def _bar_row_widths(
-    entry: UsageEntry, login_expires_at: float | None
+    entry: UsageEntry,
+    login_expires_at: float | None,
+    tokens: AccountTokens | None = None,
 ) -> tuple[list[str], list[int]]:
     """Labels and tail widths of the bar rows ``_bar_entry_lines`` draws for
     one entry, for ``list_view.make_layout``. A sentinel or a missing measurement
@@ -498,12 +629,15 @@ def _bar_row_widths(
     if entry.sentinel is not None or entry.last_good is None:
         return [], []
     rows = build_usage_rows(entry.last_good, entry.fetched_at)
+    cells = _token_cells(tokens)
+    if cells is not None:
+        rows = with_token_cells(rows, cells)
     labels = [row.label for row in rows]
     tails = [list_view.tail_width(row) for row in rows]
     _head, suffix = _usage_age_head(entry, bool(rows))
     if suffix is not None:
         tails[-1] += len(suffix)
-    login_row = _login_row(login_expires_at, False)
+    login_row = _login_row(login_expires_at, False, TOKEN_CELL_WIDTH if cells is not None else 0)
     if login_row is not None:
         labels.append(login_row[0])
         tails.append(len(login_row[1]))
@@ -552,6 +686,9 @@ class ClaudeAccountSwitcher:
         self.home = Path.home()
         self.platform = Platform.detect()
         self.backup_dir = get_backup_root()
+        # When the command that owns this switcher started: the origin of the
+        # token refresh's budget, so a switch and its post-switch list share one.
+        self._started_at = time.monotonic()
         # A person is running this command at a terminal and can answer a system
         # prompt. Only the macOS Keychain migration reads it, to wait for the
         # permission window instead of timing out under it.
@@ -7328,11 +7465,131 @@ class ClaudeAccountSwitcher:
                     break
         return out
 
+    # -- token figures (tokens.py, token_windows.py) -------------------------
+
+    def token_roster(
+        self,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]] | None = None,
+        data: dict | None = None,
+        active: str | None = None,
+    ) -> token_ledger.Roster:
+        """Today's slots for crediting tokens: slot -> identity key, and the
+        live slot. From ``accounts_info`` when a pass has built it, else from
+        the sequence data (``data``, read if not given) with ``active`` or the
+        live login's slot. Touches no credential.
+        """
+        if accounts_info is not None:
+            slots = {
+                str(num): subscription.identity_key(email, org_uuid or "")
+                for num, email, _org_name, org_uuid, _active, _creds, _alias in accounts_info
+            }
+            live = next(
+                (str(info[0]) for info in accounts_info if info[4]), None
+            )
+            return token_ledger.Roster(slots, live)
+        if data is None:
+            data = self._get_sequence_data_migrated() or {}
+        slots = {
+            str(num): subscription.identity_key(acct.get("email", ""), acct.get("organizationUuid") or "")
+            for num, acct in (data.get("accounts") or {}).items()
+            if isinstance(acct, dict) and acct.get("email")
+        }
+        if active is None:
+            active = self.current_account_number()
+        return token_ledger.Roster(slots, str(active) if active is not None else None)
+
+    def _start_token_scan(self, roster: token_ledger.Roster) -> token_ledger.Refresh | None:
+        """Start reading the transcripts in a thread while usage is collected.
+        None when the figures are off (``tokens.show``) or Claude Code has no
+        transcripts here, so such a run pays nothing. The ledger's paths are
+        resolved here, on the calling thread."""
+        if not load_token_settings(self.backup_dir).show:
+            return None
+        if not token_ledger.transcripts_present():
+            return None
+        ledger = token_ledger.ledger_for(self.backup_dir)
+        return token_ledger.start_refresh(
+            ledger, roster, token_ledger.deadline_for(self._started_at)
+        )
+
+    def _token_counts(
+        self,
+        refresh: token_ledger.Refresh | None,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+        entries: dict[str, UsageEntry],
+        plans: dict[str, dict] | None,
+    ) -> TokenView | None:
+        """The token figures of this pass: wait for the refresh (up to
+        ``_TOKEN_WAIT_SLACK_S`` past its deadline), join each slot's usage
+        reading and plan into spans, and sum them in one pass over the
+        ledger. Never raises: a failure shows no figures."""
+        if refresh is None:
+            return None
+        try:
+            if not refresh.wait(refresh.deadline + _TOKEN_WAIT_SLACK_S - time.monotonic()):
+                refresh.cancel()
+                return TokenView({}, None, skipped=True)
+            roster = self.token_roster(accounts_info)
+            tags = roster.tags()
+            billing_day = load_token_settings(self.backup_dir).billing_day
+            now = self._usage_store.clock()
+            spans: list[token_ledger.Span] = []
+            keys: list[tuple[str, str]] = []
+            per_slot: dict[str, tuple[dict[str, token_ledger.Span], str]] = {}
+            for num, _email, _org_name, _org_uuid, _active, _creds, _alias in accounts_info:
+                slot = str(num)
+                entry = entries.get(slot)
+                usage = entry.last_good if entry is not None and entry.sentinel is None else None
+                slot_spans, anchor = token_windows.account_spans(
+                    tags[slot],
+                    usage,
+                    entry.fetched_at if entry is not None else None,
+                    subscription.billing_anchor((plans or {}).get(slot)),
+                    billing_day,
+                    now,
+                )
+                per_slot[slot] = (slot_spans, anchor)
+                for key, span in slot_spans.items():
+                    spans.append(span)
+                    keys.append((slot, key))
+            counts = refresh.ledger.span_totals(spans, roster)
+            by_slot: dict[str, dict[str, token_ledger.Count]] = {}
+            for (slot, key), count in zip(keys, counts):
+                by_slot.setdefault(slot, {})[key] = count
+            accounts = {
+                slot: token_windows.assemble(slot_spans, by_slot.get(slot, {}), anchor)
+                for slot, (slot_spans, anchor) in per_slot.items()
+            }
+            return TokenView(accounts, refresh.ledger.coverage())
+        except Exception:
+            self._logger.debug("Token figures failed", exc_info=True)
+            return None
+
+    def _finish_token_scan(self, refresh: token_ledger.Refresh | None) -> None:
+        """Let a refresh that is still reading save its progress, until
+        ``_TOKEN_SAVE_WAIT_S`` after the command started; then cancel it."""
+        if refresh is None:
+            return
+        if not refresh.wait(self._started_at + _TOKEN_SAVE_WAIT_S - time.monotonic()):
+            refresh.cancel()
+
+    def token_report(self, since: float) -> tuple[dict, list, token_ledger.Coverage]:
+        """Per-slot totals, prompts and coverage for ``cswap tokens``: one
+        bounded refresh (the budget counted from this command's start), then
+        the ledger's own views. Credits by the sequence data's roster."""
+        roster = self.token_roster()
+        ledger = token_ledger.ledger_for(self.backup_dir)
+        ledger.refresh(
+            roster, deadline=token_ledger.deadline_for(self._started_at), force=True
+        )
+        return ledger.totals(since, roster), ledger.prompts(since, roster), ledger.coverage()
+
     def _build_list_payload(
         self,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None = None,
+        tokens: TokenView | None = None,
     ) -> dict:
         """Build the ``--list --json`` payload from gathered account + usage data."""
         active_num: int | None = None
@@ -7363,6 +7620,7 @@ class ClaudeAccountSwitcher:
                     policy=self._policy_from_data(seq_data, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
+                    tokens=tokens.accounts.get(str(num)) if tokens is not None else None,
                 )
             )
         payload = {
@@ -7370,6 +7628,8 @@ class ClaudeAccountSwitcher:
             "activeAccountNumber": active_num,
             "accounts": accounts,
         }
+        if tokens is not None and tokens.coverage is not None:
+            payload["tokenScan"] = token_scan_to_json(tokens.coverage)
         # Additive fields (absent when clean) — never printed warnings; the
         # JSON contract keeps stdout a single machine-readable object.
         dup_warnings = self._duplicate_account_warnings(accounts_info)
@@ -7412,19 +7672,28 @@ class ClaudeAccountSwitcher:
             return None
 
         accounts_info = self._build_accounts_info()
+        refresh = self._start_token_scan(self.token_roster(accounts_info))
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
+        tokens = self._token_counts(refresh, accounts_info, entries, plans)
 
         if json_output:
-            return self._build_list_payload(accounts_info, entries, plans)
+            payload = self._build_list_payload(accounts_info, entries, plans, tokens)
+            self._finish_token_scan(refresh)
+            return payload
 
         seq_data = self._get_sequence_data() or {}
         tag_mode = load_ui_settings(self.backup_dir).org_tag
         emails = [info[1] for info in accounts_info]
+        figures = tokens.accounts if tokens is not None else {}
         layout = self._bar_layout(
             indent=5,
             blocks=[
-                (entries[str(info[0])], oauth.login_expires_at_epoch(info[5]))
+                (
+                    entries[str(info[0])],
+                    oauth.login_expires_at_epoch(info[5]),
+                    figures.get(str(info[0])),
+                )
                 for info in accounts_info
             ],
         )
@@ -7432,6 +7701,7 @@ class ClaudeAccountSwitcher:
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
             disabled = self._disabled_from_data(seq_data, str(num))
             plan = plans.get(str(num))
+            account_tokens = figures.get(str(num))
             if layout is not None:
                 from claude_swap import list_view
 
@@ -7448,6 +7718,7 @@ class ClaudeAccountSwitcher:
                     disabled=disabled,
                     plan=plan["plan"] if plan else None,
                     plan_age=plan_age,
+                    tokens=_period_figures(account_tokens),
                 )
                 print(list_view.to_ansi(header))
             else:
@@ -7459,9 +7730,12 @@ class ClaudeAccountSwitcher:
                 if disabled:
                     markers += f" {muted('(disabled)')}"
                 markers += _plan_marker(plan, self._usage_store.clock())
+                markers += _tokens_marker(account_tokens)
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
+            for line in _usage_entry_lines(
+                entries[str(num)], login_expires_at, num, layout, account_tokens
+            ):
                 print(f"     {line}")
 
             if show_token_status:
@@ -7469,6 +7743,12 @@ class ClaudeAccountSwitcher:
                     print(f"     {dimmed('•')} {muted(line)}")
             if i < len(accounts_info) - 1:
                 print()
+
+        notes = _token_notes(tokens)
+        if notes:
+            print()
+            for note in notes:
+                print(dimmed(note))
 
         # Safety copies (unclaimed credentials) are deliberately NOT surfaced
         # here: users can't act on them (recovery is always /login + cswap
@@ -7523,13 +7803,14 @@ class ClaudeAccountSwitcher:
                         print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
         except Exception:
             self._logger.debug("Failed to detect running instances", exc_info=True)
+        self._finish_token_scan(refresh)
 
     def _bar_layout(
-        self, indent: int, blocks: list[tuple[UsageEntry, float | None]]
+        self, indent: int, blocks: list[tuple[UsageEntry, float | None, AccountTokens | None]]
     ) -> BarLayout | None:
         """The bar layout for an account view whose rows start ``indent``
-        columns in, fitted to the rows of ``blocks`` (each account's entry and
-        login expiry). None, for the plain layout, when stdout is not a
+        columns in, fitted to the rows of ``blocks`` (each account's entry,
+        login expiry and token figures). None, for the plain layout, when stdout is not a
         terminal (``list_view``) or when the widest row would not fit the
         window even with the shortest bar. The ticks mark the switch lines
         poll planning uses."""
@@ -7546,8 +7827,8 @@ class ClaudeAccountSwitcher:
             threshold, weekly_threshold = None, None
         labels: list[str] = []
         tails: list[int] = []
-        for entry, login_expires_at in blocks:
-            block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
+        for entry, login_expires_at, account_tokens in blocks:
+            block_labels, block_tails = _bar_row_widths(entry, login_expires_at, account_tokens)
             labels.extend(block_labels)
             tails.extend(block_tails)
         layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
@@ -7606,8 +7887,13 @@ class ClaudeAccountSwitcher:
         org_name = acct.get("organizationName", "") or ""
         org_uuid = acct.get("organizationUuid", "") or ""
         alias = acct.get("alias", "") or ""
+        refresh = self._start_token_scan(self.token_roster(data=data, active=account_num))
         entry, _login_expires_at = self._active_account_usage(
             account_num, email, org_uuid, live
+        )
+        info = (int(account_num), email, org_name, org_uuid, True, "", alias)
+        tokens = self._token_counts(
+            refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
         )
         # Decision-grade projection, same rule as the --list payload: stale
         # beyond STALE_OK_S reports unavailable, not "ok" with old numbers.
@@ -7637,11 +7923,18 @@ class ClaudeAccountSwitcher:
                 status, entry.last_error,
                 entry.backoff_until if entry.in_backoff(now) else None,
             ))
-        return {
+        account_tokens = tokens.accounts.get(account_num) if tokens is not None else None
+        if account_tokens is not None:
+            active["tokens"] = tokens_to_json(account_tokens)
+        payload = {
             "schemaVersion": SCHEMA_VERSION,
             "active": active,
             "totalManagedAccounts": len(data.get("accounts", {})),
         }
+        if tokens is not None and tokens.coverage is not None:
+            payload["tokenScan"] = token_scan_to_json(tokens.coverage)
+        self._finish_token_scan(refresh)
+        return payload
 
     def status(self, json_output: bool = False) -> dict | None:
         """Display current account status (or return the schema-v1 payload)."""
@@ -7673,17 +7966,31 @@ class ClaudeAccountSwitcher:
                 emails, email, org_name, org_uuid,
             )
             total = len(data.get("accounts", {}))
-            print(
-                f"{bolded('Status:')} {accent(f'Account-{account_num}')} "
-                f"({email}{tag})"
-            )
-            print(f"  {dimmed(f'Total managed accounts: {total}')}")
+            refresh = self._start_token_scan(self.token_roster(data=data, active=account_num))
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )
-            layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
-            for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
+            alias = acct.get("alias", "") or ""
+            info = (int(account_num), email, org_name, org_uuid, True, "", alias)
+            tokens = self._token_counts(
+                refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
+            )
+            account_tokens = tokens.accounts.get(account_num) if tokens is not None else None
+            print(
+                f"{bolded('Status:')} {accent(f'Account-{account_num}')} "
+                f"({email}{tag}){_tokens_marker(account_tokens)}"
+            )
+            print(f"  {dimmed(f'Total managed accounts: {total}')}")
+            layout = self._bar_layout(
+                indent=2, blocks=[(entry, login_expires_at, account_tokens)]
+            )
+            for line in _usage_entry_lines(
+                entry, login_expires_at, account_num, layout, account_tokens
+            ):
                 print(f"  {line}")
+            for note in _token_notes(tokens):
+                print(f"  {dimmed(note)}")
+            self._finish_token_scan(refresh)
         elif self._find_account_slot(data, current_email, current_org_uuid):
             # The config names a managed account, and the login is not its.
             print(

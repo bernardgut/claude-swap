@@ -36,7 +36,7 @@ from claude_swap.usage_bars import (
     bar_cells,
     switch_line,
 )
-from claude_swap.usage_rows import UsageRow, pct_text
+from claude_swap.usage_rows import UsageRow, pct_text, token_cell_text
 
 # How close a reset must be before its countdown reads as relief in sight
 # (``countdown_style``): an hour for the 5h window, a day for the others.
@@ -188,6 +188,9 @@ def _append_tail(text: Text, row: UsageRow, palette: Palette, stale: bool) -> No
     text.append(
         pct_text(row), style=pct_style if row.pct is not None else palette.muted
     )
+    if row.tokens is not None:
+        text.append("   ")
+        text.append(token_cell_text(row.tokens), style="dim" if stale else "")
     if row.kind == "passed":
         clock = row.reset[1] if row.reset else ""
         text.append(f"   {'reset':<6} {clock}", style=palette.muted)
@@ -279,10 +282,13 @@ def account_header(
     disabled: bool,
     plan: dict | None,
     plan_age: str | None,
+    tokens: tuple[str, str] | None = None,
 ) -> Text:
-    """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
-    dim, the alias bold in the accent, the email muted (bold when there is
-    no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour)."""
+    """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra  · ↑9.8G ↓41.2M since Nov 14``:
+    the number dim, the alias bold in the accent, the email muted (bold when
+    there is no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without
+    colour), then the plan and, when the view shows them, the tokens of the
+    billing period as ``(figures, since)``."""
     text = Text()
     text.append(f"{num:>3}  ", style="dim")
     if alias:
@@ -307,6 +313,11 @@ def account_header(
         text.append(subscription.plan_label(plan) or "", style=plan_style(plan, palette))
         if plan_age:
             text.append(f" ({plan_age})", style="dim")
+    if tokens:
+        figures, since = tokens
+        text.append("  · ", style=palette.muted)
+        text.append(figures)
+        text.append(f" since {since}", style="dim")
     return text
 
 

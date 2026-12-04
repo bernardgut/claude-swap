@@ -9,9 +9,9 @@ import math
 import os
 import sys
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, SessionError
-from claude_swap.json_output import error_envelope
+from claude_swap.json_output import error_envelope, tokens_report_to_json
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
@@ -533,8 +533,6 @@ def _tokens_command(argv: list[str]) -> None:
     """
     import time
 
-    from claude_swap import tokens
-
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} tokens",
         description="Tokens sent and received per prompt, from this computer's Claude Code logs.",
@@ -555,53 +553,19 @@ def _tokens_command(argv: list[str]) -> None:
     since = time.time() - hours * 3600
 
     switcher = ClaudeAccountSwitcher()
-    ledger = tokens.ledger_for(switcher.backup_dir)
-    ledger.refresh(force=True)  # a one-off command: always read the latest
-    current = switcher.current_account_number()
-
-    prompts = ledger.prompts(since, current)
-    totals = ledger.totals(since, current)
+    # A one-off command reads the latest lines, within the same budget as
+    # `cswap list` (tokens.SCAN_BUDGET_S from the command's start).
+    totals, prompts, coverage = switcher.token_report(since)
     # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
     listed = prompts[-args.limit:] if args.limit > 0 else []
 
     if args.json:
-        print(json.dumps(_tokens_json(hours, totals, listed), indent=2))
+        print(json.dumps(tokens_report_to_json(hours, totals, listed, coverage), indent=2))
     else:
-        _print_tokens_report(hours, totals, listed)
+        _print_tokens_report(hours, totals, listed, coverage)
 
 
-def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
-    """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
-    return {
-        "schemaVersion": 1,
-        "hours": hours,
-        # {slot: {sent, received, calls, prompts, cache_read, uncertain_calls,
-        # uncertain_sent}}; "?" = unknown. "uncertain_*" = sent within a
-        # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).
-        "totals": totals,
-        "prompts": [
-            {
-                "ts": p.ts,
-                # The account that served the first request. A switch while
-                # the prompt was being answered splits it: see "accounts".
-                "account": p.account,
-                # {slot: {calls, sent, received}}, one entry per account that
-                # paid for any of this prompt's requests (added in schema 1).
-                "accounts": p.accounts,
-                "project": p.project,
-                "calls": p.calls,
-                "sent": p.sent,
-                "received": p.received,
-                "cacheRead": p.cache_read,
-                "peakContext": p.peak_context,
-                "models": p.models,
-            }
-            for p in prompts
-        ],
-    }
-
-
-def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
+def _print_tokens_report(hours: float, totals: dict, prompts: list, coverage=None) -> None:
     """Print `cswap tokens` as two tables: totals per account, then recent prompts."""
     import time
 
@@ -658,6 +622,15 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
         print(dimmed(
             "acct \"1>2\": a switch happened while that prompt was being answered; "
             "each request is credited to the account it was sent on."
+        ))
+    if coverage is not None and not coverage.complete:
+        back_to = (
+            oauth.login_expiry_clock(coverage.pending_until)
+            if coverage.pending_until is not None else "the start"
+        )
+        print(dimmed(
+            f"Still reading this computer's Claude Code logs (complete back to {back_to}); "
+            "later runs add the rest."
         ))
     print(dimmed(
         "Only this computer is visible; claude.ai or other machines on the "
