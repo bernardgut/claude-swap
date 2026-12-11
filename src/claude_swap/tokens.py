@@ -573,7 +573,8 @@ class _Timeline:
 
 def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
     """Replay the slot changes backwards from today's roster (module docstring)."""
-    owners = roster.tags()
+    today = roster.tags()
+    owners = dict(today)
     later_adds: dict[str, str] = {}  # email tag -> identity tag of the nearest later add
     switches: list[tuple[float, str]] = []
     band: list[float] = []
@@ -620,7 +621,9 @@ def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
     switches.reverse()
     band.reverse()
     if not saw_switch:
-        before = owners.get(roster.active) if roster.active else None
+        # No account change is logged, so the account live today was live
+        # throughout; renumbering lines move slot numbers, not the login.
+        before = today.get(roster.active) if roster.active else None
     return _Timeline(switches, before or "?", band)
 
 

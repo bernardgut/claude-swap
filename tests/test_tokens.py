@@ -281,6 +281,45 @@ def test_without_any_switch_the_live_slot_pays(env):
     assert set(_ledger(backup, config, roster).totals(0, roster)) == {"2"}
 
 
+@pytest.mark.parametrize("line, roster, paid", [
+    ("Moved slot: 1 (a@x) -> 4", tokens.Roster({"4": "one@x\n", "2": "two@x\n"}, active="4"), "4"),
+    ("Swapped slots: 1 (a@x) <-> 2 (b@x)", tokens.Roster({"1": "one@x\n", "2": "two@x\n"}, active="1"), "1"),
+], ids=["move", "swap"])
+def test_with_no_switch_logged_a_renumbering_keeps_the_live_account_paying(env, line, roster, paid):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup, (base + 500, line))
+    _write(project / "s.jsonl", [_user(base + 100), _reply(base + 101, "m1"),
+                                 _user(base + 600), _reply(base + 601, "m2")])
+    ledger = _ledger(backup, config, roster)
+    assert [p.account for p in ledger.prompts(roster=roster)] == [paid, paid]
+
+
+def test_a_switch_after_a_move_is_read_in_the_slot_numbers_of_its_day(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup, (base + 100, "Switched from account 2 to 1"),
+               (base + 200, "Moved slot: 1 (a@example.com) -> 4"),
+               (base + 500, "Switched from account 4 to 2"))
+    _write(project / "s.jsonl", [_user(base + 300), _reply(base + 301, "m1"),
+                                 _user(base + 600), _reply(base + 601, "m2")])
+    roster = tokens.Roster({"4": "a@example.com\norg-1", "2": "b@example.com\norg-1"}, active="2")
+    ledger = _ledger(backup, config, roster)
+    assert [p.account for p in ledger.prompts(roster=roster)] == ["4", "2"]
+
+
+def test_a_request_before_a_switch_keeps_its_account_through_a_later_swap(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_lines(backup, (base + 500, "Switched from account 1 to 2"),
+               (base + 800, "Swapped slots: 1 (a@example.com) <-> 2 (b@example.com)"))
+    _write(project / "s.jsonl", [_user(base + 100), _reply(base + 101, "m1"),
+                                 _user(base + 700), _reply(base + 701, "m2")])
+    roster = tokens.Roster({"2": "a@example.com\norg-1", "1": "b@example.com\norg-1"}, active="1")
+    ledger = _ledger(backup, config, roster)
+    assert [p.account for p in ledger.prompts(roster=roster)] == ["2", "1"]
+
+
 def test_missing_projects_dir_is_harmless(tmp_path):
     ledger = tokens.Ledger(tmp_path, config_dir=tmp_path / "nothing")
     ledger.refresh(ROSTER, force=True)
