@@ -152,6 +152,63 @@ def test_synthetic_records_are_skipped(env):
     assert _ledger(backup, config).prompts() == []
 
 
+def _reply_with(ts, **message):
+    """A reply whose ``message`` has some fields replaced."""
+    record = _reply(ts, "m0")
+    record["message"].update(message)
+    return record
+
+
+@pytest.mark.parametrize("make", [
+    lambda ts: {**_reply(ts, "m0"), "message": "not an object"},
+    lambda ts: _reply_with(ts, id=["m0"]),
+    lambda ts: _reply_with(ts, model={"name": "opus"}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": "many", "output_tokens": 5}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": 10, "output_tokens": [5]}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": -3, "output_tokens": 5}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": 10**400, "output_tokens": 5}),
+    lambda ts: {**_user(ts), "message": "not an object"},
+    lambda ts: {**_user(ts), "message": {"content": [{"type": ["text"]}]}},
+], ids=["message", "id", "model", "count-text", "count-list", "count-negative", "count-huge",
+        "user-message", "block-type"])
+def test_a_record_of_an_unexpected_shape_is_skipped_and_later_refreshes_go_on(env, make):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [make(now - 20), _user(now - 10), _reply(now - 9, "m1", inp=7)])
+    ledger = _ledger(backup, config)
+    assert [(p.calls, p.sent) for p in ledger.prompts()] == [(1, 7)]
+    assert ledger.coverage().complete
+    _write(project / "s.jsonl", [_user(now - 5), _reply(now - 4, "m2", inp=3)], mode="a")
+    ledger.refresh(ROSTER, force=True)
+    again = tokens.Ledger(backup, config_dir=config)
+    assert [(p.calls, p.sent) for p in again.prompts(roster=ROSTER)] == [(1, 7), (1, 3)]
+
+
+def test_a_line_nested_deeper_than_the_parser_goes_is_skipped(env):
+    backup, config, project = env
+    now = time.time()
+    deep = '{"type":"user","x":' + "[" * 100_000 + "]" * 100_000 + "}\n"
+    assert len(deep) < 250_000  # sized before it is written
+    (project / "s.jsonl").write_text(deep, encoding="utf-8")
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)], mode="a")
+    assert [(p.calls, p.sent) for p in _ledger(backup, config).prompts()] == [(1, 7)]
+
+
+def test_a_time_the_platform_cannot_convert_is_no_time(monkeypatch):
+    # datetime.timestamp() may raise OverflowError or OSError far from now on
+    # platforms with a narrow mktime; Linux converts these, hence the stand-in.
+    class _Unconvertible(datetime):
+        def timestamp(self):
+            raise OverflowError("date value out of range")
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return cls(1, 1, 1)
+
+    monkeypatch.setattr(tokens, "datetime", _Unconvertible)
+    assert tokens._parse_iso_timestamp("0001-01-01T00:00:00Z") is None
+
+
 def test_subagent_requests_join_the_parent_prompt(env):
     backup, config, project = env
     now = time.time()
@@ -544,6 +601,15 @@ def test_a_retried_request_is_sent_when_the_retry_goes_out(env):
         _user(base + 100), _retry(base + 120, 60_000), _reply(base + 185, "m1"),
     ])
     assert set(_ledger(backup, config).totals(0)) == {"2"}
+
+
+@pytest.mark.parametrize("delay", [10**400, -5, 2 * 3600 * 1000])
+def test_a_retry_announced_out_of_reach_moves_no_send_time(env, delay):
+    backup, config, project = env
+    base = time.time() - 1000
+    _write(project / "s.jsonl", [_user(base + 100), _retry(base + 120, delay), _reply(base + 185, "m1")])
+    [request] = _ledger(backup, config)._requests
+    assert request.sent_ts == pytest.approx(base + 100, abs=0.01)  # the prompt stays the trigger
 
 
 def test_hours_filter_uses_the_send_time(env):
@@ -1087,6 +1153,16 @@ def test_history_starts_where_claude_code_stops_deleting_sessions(env):
     assert ledger.coverage().history_from == tokens._floor_hour(now - 10 * DAY)
     assert not ledger.coverage().covers(now - 11 * DAY)
     assert ledger.coverage().covers(now - 9 * DAY)
+
+
+
+def test_a_cleanup_period_past_any_number_reads_as_unset(env):
+    backup, config, project = env
+    now = time.time()
+    (config / "settings.json").write_text('{"cleanupPeriodDays": 1e400}')
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == tokens._floor_hour(now - 30 * DAY)
 
 
 def test_history_reaches_the_floor_when_claude_code_keeps_sessions_longer(env):

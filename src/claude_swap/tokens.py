@@ -138,6 +138,7 @@ import bisect
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -211,6 +212,15 @@ UNCERTAIN_AFTER_SWITCH_S = 60.0
 # The model id Claude Code writes on records it made up locally (for example
 # an interruption notice). These made no API request, so they are skipped.
 _SYNTHETIC_MODEL = "<synthetic>"
+
+# The ``usage`` fields read from a reply, in the order _Request stores them:
+# uncached input, cache read, cache write, output.
+_USAGE_FIELDS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "output_tokens",
+)
 
 # How many rotated copies of claude-swap.log logging_config keeps
 # (RotatingFileHandler backupCount).
@@ -431,7 +441,7 @@ def _parse_iso_timestamp(value) -> float | None:
         return None
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -451,11 +461,14 @@ def _is_user_prompt(record: dict) -> bool:
     """
     if record.get("isMeta") or record.get("isSidechain"):
         return False
-    content = (record.get("message") or {}).get("content")
+    content = _dict_or_empty(record.get("message")).get("content")
     if isinstance(content, str):
         return bool(content.strip())
     if isinstance(content, list):
-        block_types = {block.get("type") for block in content if isinstance(block, dict)}
+        block_types = {
+            block["type"] for block in content
+            if isinstance(block, dict) and isinstance(block.get("type"), str)
+        }
         if "tool_result" in block_types:
             return False
         return bool(block_types & {"text", "image"})
@@ -477,6 +490,31 @@ def _project_name(cwd: object) -> str:
     ):
         return "~"
     return os.path.basename(cwd)
+
+
+def _dict_or_empty(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# The largest count a float holds exactly; a larger one is not a token count.
+_MAX_COUNT = 2**53
+
+
+def _token_count(value: object) -> int | None:
+    """A ``usage`` field as a token count, or None when it is not one.
+
+    A missing or null field counts as zero. Anything else has to be a whole
+    number that is not negative and not past :data:`_MAX_COUNT`.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_COUNT:
+        return value
+    return None
 
 
 def _file_key(path: Path) -> str:
@@ -508,9 +546,9 @@ def _cleanup_period_s(config_home: Path) -> float:
     try:
         raw = json.loads((config_home / "settings.json").read_bytes())
         days = raw.get("cleanupPeriodDays") if isinstance(raw, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         days = None
-    if isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0:
+    if isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0 and math.isfinite(days):
         return float(days) * 86400
     return 30 * 86400.0
 
@@ -1049,7 +1087,7 @@ class Ledger:
                 continue
             try:
                 record = json.loads(raw_line)
-            except ValueError:
+            except (ValueError, RecursionError):  # not JSON, or nested past the parser's depth
                 continue
             if not isinstance(record, dict):
                 continue
@@ -1061,7 +1099,11 @@ class Ledger:
                 # A retry notice: the request goes out again ``retryInMs``
                 # later, and that attempt is the one the reply answers.
                 retry_ms = record.get("retryInMs")
-                if record.get("subtype") == "api_error" and isinstance(retry_ms, (int, float)):
+                if (
+                    record.get("subtype") == "api_error"
+                    and _is_number(retry_ms)
+                    and 0 <= retry_ms <= _MAX_REQUEST_S * 1000
+                ):
                     info["prev"] = ts + retry_ms / 1000
                 continue
             if record_type not in ("user", "assistant"):
@@ -1098,17 +1140,27 @@ class Ledger:
         info: dict,
         is_subagent: bool,
     ) -> None:
-        """Add the API request behind this assistant record to the ledger."""
-        message = record.get("message") or {}
+        """Add the API request behind this assistant record to the ledger.
+
+        A record whose model, message id or token counts are not of the type
+        read here is left out, so one odd record cannot stop the scan.
+        """
+        message = _dict_or_empty(record.get("message"))
         usage = message.get("usage")
         model = message.get("model")
-        if not isinstance(usage, dict) or model in (None, _SYNTHETIC_MODEL):
+        message_id = message.get("id")
+        if (
+            not isinstance(usage, dict)
+            or not isinstance(model, str)
+            or model == _SYNTHETIC_MODEL
+            or not (message_id is None or isinstance(message_id, str))
+        ):
             return
 
-        input_tokens = int(usage.get("input_tokens") or 0)
-        cache_read = int(usage.get("cache_read_input_tokens") or 0)
-        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
-        output_tokens = int(usage.get("output_tokens") or 0)
+        counts = [_token_count(usage.get(name)) for name in _USAGE_FIELDS]
+        if None in counts:
+            return
+        input_tokens, cache_read, cache_write, output_tokens = counts
 
         # When was this request sent? See the module docstring and
         # _MAX_REQUEST_S. The send time decides which account paid.
@@ -1127,7 +1179,6 @@ class Ledger:
         else:
             prompt_key = info.get("last")
 
-        message_id = message.get("id")
         if message_id and message_id in self._by_msg_id:
             # Seen before: a later content block of the same response, or a
             # copy in a resumed or forked session's file. Count it once, by
