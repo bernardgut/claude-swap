@@ -161,9 +161,10 @@ CACHE_VERSION = 3
 # slack for a window that reset late.
 RETENTION_S = 8 * 86400
 
-# How long the hourly per-account sums are kept: the longest monthly billing
-# period plus a day of slack.
-HISTORY_DAYS = 32
+# How long the hourly per-account sums are kept: a year of billing periods
+# plus a month of slack. Claude Code deletes the transcripts behind them, so
+# a dropped sum cannot be rebuilt.
+HISTORY_DAYS = 400
 HISTORY_S = HISTORY_DAYS * 86400
 
 # Minimum seconds between two transcript scans, across processes (the stamp
@@ -784,7 +785,10 @@ class Ledger:
         self._scanned_at = now
         self._ingest_events()
         if self._history_from is None and not self._files and not self._requests:
-            self._ingest_from = _floor_hour(now - HISTORY_S)  # a cold build
+            # A cold build: nothing older than Claude Code's cleanup is left to read.
+            self._ingest_from = _floor_hour(
+                now - min(HISTORY_S, _cleanup_period_s(self.projects_dir.parent))
+            )
         stop_at = None
         if deadline is not None:
             stop_at = max(deadline - self._save_reserve_s(), time.monotonic() + MIN_SCAN_S)

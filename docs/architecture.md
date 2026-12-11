@@ -64,7 +64,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
-| `cache/tokens_ledger.json` | `tokens.py` | Read offsets per transcript, eight days of per-request token counts, a month of hourly per-account sums, and the account changes read from the log |
+| `cache/tokens_ledger.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly per-account sums (`tokens.HISTORY_DAYS`), and the account changes read from the log |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |

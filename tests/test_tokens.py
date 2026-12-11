@@ -890,10 +890,47 @@ def test_history_starts_where_claude_code_stops_deleting_sessions(env):
 def test_history_reaches_the_floor_when_claude_code_keeps_sessions_longer(env):
     backup, config, project = env
     now = time.time()
-    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 90}))
+    days = tokens.HISTORY_DAYS + 10
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": days}))
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     ledger = _ledger(backup, config, clock=_clock(now))
     assert ledger.coverage().history_from == tokens._floor_hour(now - tokens.HISTORY_S)
+
+
+def test_a_cold_build_reads_back_only_as_far_as_claude_code_keeps_sessions(env):
+    # The hourly sums reach back further than Claude Code keeps sessions, so
+    # a first scan neither opens older files nor counts older requests.
+    backup, config, project = env
+    now = time.time()
+    stale = now - 35 * DAY
+    _write(project / "stale.jsonl", [_user(stale), _reply(stale + 1, "m1", inp=100)])
+    os.utime(project / "stale.jsonl", (stale + 1, stale + 1))
+    long_ago = now - 31 * DAY
+    _write(project / "long.jsonl", [_user(long_ago), _reply(long_ago + 1, "m2", inp=10),
+                                    _user(now - 10), _reply(now - 9, "m3", inp=1)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger._hours == {}
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0)], ROSTER)
+    assert count.sent == 1
+
+
+def test_a_scan_weeks_later_keeps_the_hourly_sums_and_the_history_start(env):
+    # Claude Code deletes the transcripts behind an hourly sum, so a later
+    # complete scan keeps the sum and the history start as they were.
+    backup, config, project = env
+    now = time.time()
+    old = now - 25 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100, out=3)])
+    history_from = _ledger(backup, config, clock=_clock(now)).coverage().history_from
+    later = _ledger(backup, config, clock=_clock(now + 40 * DAY))
+    assert later.coverage().complete
+    assert later.coverage().history_from == history_from
+    [count] = later.span_totals([tokens.Span(ROSTER.tags()["1"], history_from)], ROSTER)
+    assert (count.sent, count.received, count.complete) == (100, 3, True)
+
+
+def test_the_hourly_sums_are_kept_for_a_year_of_billing_periods():
+    assert tokens.HISTORY_DAYS >= 400
 
 
 def test_span_totals_by_window_and_model(env):
