@@ -52,9 +52,16 @@ Which account paid
 Each request is credited to the account that was active when it was sent.
 Account changes are read from the lines cswap writes to ``claude-swap.log``:
 a switch (``Switched from account A to B``), a forced or first activation
-(``Activated account N (...)``), and the slot changes that renumber accounts
-(``Swapped slots``, ``Moved slot``, ``Removed account``, ``Added account``).
-Every line is kept in the ledger once seen, so log rotation cannot lose it.
+(``Activated account N (...)``), a plain ``Added account N: ...`` or
+``Updated credentials for account N: ...`` (``cswap add`` stored the login
+Claude Code is using and made N the active account), and the slot changes
+that renumber accounts (``Swapped slots``, ``Moved slot``, ``Removed account``,
+``Added account``). An add ``from`` a token or API key (``cswap add-token``)
+or ``by sign-in`` only renumbers, and ``Updated credentials ... by sign-in``
+changes no account (when it rewrites the live login, cswap also logs an
+activation). Claude Code signs in before ``cswap add`` records the login, so
+requests sent in between stay with the account that was active before. Every
+line is kept in the ledger once seen, so log rotation cannot lose it.
 
 Slots are numbers that ``swap``, ``move`` and ``remove`` reassign, so the
 ledger credits *identities* (email and organization, hashed), not slots. The
@@ -86,7 +93,7 @@ another machine on the same account), Claude Code processes that run with
 their own ``CLAUDE_CONFIG_DIR`` (``cswap run`` sessions among them), requests
 that leave no usage block (compaction, title generation, away summaries),
 transcripts Claude Code deleted before the first scan, and a login changed
-outside cswap.
+outside cswap until ``cswap add`` records it.
 
 Duplicate records
 -----------------
@@ -101,14 +108,15 @@ Every response is therefore counted once per *ledger*, by message id, however
 many files it appears in. A repeat keeps the earliest send time and the
 largest output, so the result does not depend on the order files are read.
 
-History beyond eight days
--------------------------
+Older history
+-------------
 Requests are kept one by one for :data:`RETENTION_S`. Older ones are folded
-into per-account hourly sums (``hours``) kept for :data:`HISTORY_DAYS`, which
-is what the billing-period figure of ``cswap list`` sums. The fold runs only
-after a scan that read every transcript to its end, so a copy of a response
-read later is still recognised; a request older than the fold line
-(``ingestFrom``) is dropped at ingest as a copy of one already counted.
+into per-account hourly sums (``hours``) kept for :data:`HISTORY_DAYS`; a span
+that starts before the fold line (``ingestFrom``) adds them
+(:meth:`Ledger.span_totals`). The fold runs only after a scan that read every
+transcript to its end, so a copy of a response read later is still
+recognised; a request older than the fold line is dropped at ingest as a copy
+of one already counted.
 
 Reading within a time budget
 ----------------------------
@@ -117,9 +125,11 @@ run (18 s for 3.3 GB measured, CPU-bound), so a refresh reads newest files
 first in :data:`READ_CHUNK` pieces and stops at its deadline. Each file's
 read offset is remembered, so the next refresh continues where this one
 stopped; a figure whose span starts before the newest unread file's
-modification time is reported as incomplete (a lower bound) until then.
-Refreshes are throttled to one per :data:`REFRESH_MIN_S` across processes,
-and a refresh that finds another process scanning returns at once.
+modification time is reported as incomplete (a lower bound) until then, and
+when the deadline cut the listing of the files itself, so is every figure
+whose span began before the scan. Once a scan has listed and read every file,
+refreshes are throttled to one per :data:`REFRESH_MIN_S` across processes, and
+a refresh that finds another process scanning returns at once.
 """
 
 from __future__ import annotations
@@ -157,9 +167,8 @@ LOCK_FILENAME = "tokens_ledger.lock"
 #       deadline; scan state (scannedAt, ingestFrom, historyFrom, pending)
 CACHE_VERSION = 3
 
-# How long requests are kept one by one: a full weekly window plus a day of
-# slack for a window that reset late.
-RETENTION_S = 8 * 86400
+# Requests kept one by one: recredit_window's 30 days plus a day, and two weeks' margin.
+RETENTION_S = 45 * 86400
 
 # How long the hourly per-account sums are kept: a year of billing periods
 # plus a month of slack. Claude Code deletes the transcripts behind them, so
@@ -216,20 +225,22 @@ _STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) - \w+ - "
 _EVENT_LINES = (
     ("switch", re.compile(_STAMP + r"Switched from account (\S+) to (\d+)\s*$")),
     ("activate", re.compile(_STAMP + r"Activated account (\d+) \(")),
+    ("update", re.compile(_STAMP + r"Updated credentials for account (\d+): ")),
     ("swap", re.compile(_STAMP + r"Swapped slots: (\d+) \(.*\) <-> (\d+) \(")),
     ("move", re.compile(_STAMP + r"Moved slot: (\d+) \(.*\) -> (\d+)\s*$")),
     ("remove", re.compile(_STAMP + r"Removed account (\d+): (\S+)\s*$")),
+    ("addlive", re.compile(_STAMP + r"Added account (\d+): (\S+)(?: \(org: ([^)]*)\))?")),
     (
         "add",
         re.compile(
-            _STAMP + r"Added account (\d+)(?: from [^:]*| by sign-in)?: (\S+)"
+            _STAMP + r"Added account (\d+)(?: from [^:]*| by sign-in): (\S+)"
             r"(?: \(org: ([^)]*)\))?"
         ),
     ),
 )
 # Byte prefilter for the lines above: every one carries one of these words.
-_EVENT_WORDS = (b"Switched from", b"Activated account", b"Swapped slots",
-                b"Moved slot", b"Removed account", b"Added account")
+_EVENT_WORDS = (b"Switched from", b"Activated account", b"Updated credentials",
+                b"Swapped slots", b"Moved slot", b"Removed account", b"Added account")
 
 
 class _Request(NamedTuple):
@@ -263,10 +274,18 @@ class _Event(NamedTuple):
     ``stamp`` is the line's own text ("2026-11-24 09:15:02,123"), the key a
     line is recognised by on every scan; ``ts`` is the epoch it was given the
     first time it was read, so a later read under another time zone cannot
-    turn one line into two events. ``a``/``b`` are slots: from/to for a
-    switch (``a`` None for an activation), the pair for a swap, source/target
-    for a move, the slot for a remove or add. ``tag`` is the removed email's
-    tag, or the added identity's tag when the line carried its organization.
+    turn one line into two events. Per ``kind``:
+
+    * ``switch``: from slot ``a`` to slot ``b`` (``a`` None for an activation);
+    * ``update``: slot ``b``'s stored login was taken from the one Claude Code
+      is using, which makes ``b`` the active slot;
+    * ``swap``: slots ``a`` and ``b`` traded accounts; ``move``: the account in
+      slot ``a`` moved to slot ``b``;
+    * ``remove``: slot ``a``, with ``tag`` the removed email's tag;
+    * ``addlive``: a plain add into slot ``a``, which also makes it the active
+      slot; ``add``: one from a token or API key, or by sign-in, which does
+      not. For both, ``b`` is the added identity's tag when the line carried
+      its organization, and ``tag`` the email's tag.
     """
 
     stamp: str
@@ -322,10 +341,12 @@ class Count:
 @dataclass(frozen=True)
 class Coverage:
     """How far the ledger has read. ``pending_until`` is the newest
-    modification time among files with unread bytes (None when every file
-    was read to its end); ``history_from`` is the earliest time the ledger
-    can account for (None until the first full walk); ``scanned_at`` is
-    when the last scan started (None when there has been none)."""
+    modification time among files with unread bytes, and at least the last
+    scan's start when its walk was cut before listing every file (None when
+    every file was listed and read to its end); ``history_from`` is the
+    earliest time the ledger can account for (None until the first full
+    walk); ``scanned_at`` is when the last scan started (None when there has
+    been none)."""
 
     scanned_at: float | None
     pending_until: float | None
@@ -341,9 +362,12 @@ class Coverage:
         """Whether every request sent at or after ``start`` has been read.
 
         A record is never newer than its file's modification time, so a span
-        that starts after every unread file's mtime cannot be missing one. On
-        Windows the modification time of a file still open for writing can
-        lag, so any unread file makes every span incomplete there.
+        that starts after every unread file's mtime cannot be missing one. A
+        walk cut by the deadline leaves files unlisted, so ``pending_until`` is
+        then at least the scan's start and no span that began before the scan
+        counts as covered. On Windows the modification time of a file still
+        open for writing can lag, so any unread file makes every span
+        incomplete there.
         """
         if self.scanned_at is None or self.history_from is None:
             return False
@@ -508,6 +532,8 @@ def _parse_event(line: str) -> _Event | None:
             return _Event(stamp, "switch", None if frm == "None" else frm, match.group(3), None, ts)
         if kind == "activate":
             return _Event(stamp, "switch", None, match.group(2), None, ts)
+        if kind == "update":
+            return _Event(stamp, "update", None, match.group(2), None, ts)
         if kind in ("swap", "move"):
             return _Event(stamp, kind, match.group(2), match.group(3), None, ts)
         if kind == "remove":
@@ -516,7 +542,7 @@ def _parse_event(line: str) -> _Event | None:
         tag = None
         if org is not None:
             tag = identity_tag(email, "" if org == "personal" else org)
-        return _Event(stamp, "add", match.group(2), tag, _email_tag(email), ts)
+        return _Event(stamp, kind, match.group(2), tag, _email_tag(email), ts)
     return None
 
 
@@ -524,10 +550,11 @@ class _Timeline:
     """Which identity was active when, from the replayed events (module
     docstring, "Which account paid")."""
 
-    def __init__(self, switches: list[tuple[float, str]], before: str):
+    def __init__(self, switches: list[tuple[float, str]], before: str, band: list[float]):
         self._ts = [ts for ts, _tag in switches]
         self._tags = [tag for _ts, tag in switches]
         self._before = before
+        self._band = band  # times of the switches that moved Claude Code's login
 
     def at(self, ts: float) -> str:
         """The identity tag active at ``ts``; a switch at exactly ``ts`` counts."""
@@ -535,9 +562,13 @@ class _Timeline:
         return self._tags[i - 1] if i else self._before
 
     def just_after_switch(self, ts: float) -> bool:
-        """Was ``ts`` within :data:`UNCERTAIN_AFTER_SWITCH_S` after a switch?"""
-        i = bisect.bisect_right(self._ts, ts)
-        return i > 0 and ts - self._ts[i - 1] < UNCERTAIN_AFTER_SWITCH_S
+        """Was ``ts`` within :data:`UNCERTAIN_AFTER_SWITCH_S` after a switch?
+
+        A plain add or update records the login Claude Code already uses, so
+        it opens no such band.
+        """
+        i = bisect.bisect_right(self._band, ts)
+        return i > 0 and ts - self._band[i - 1] < UNCERTAIN_AFTER_SWITCH_S
 
 
 def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
@@ -545,13 +576,26 @@ def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
     owners = roster.tags()
     later_adds: dict[str, str] = {}  # email tag -> identity tag of the nearest later add
     switches: list[tuple[float, str]] = []
+    band: list[float] = []
     before: str | None = None
     saw_switch = False
+    # A ledger written before plain adds counted stored them as ``add``; the
+    # same line read again as ``addlive`` replaces that event.
+    live_adds = {(ev.stamp, ev.a) for ev in events if ev.kind == "addlive"}
     for ev in sorted(events, key=lambda e: e.ts, reverse=True):
+        if ev.kind == "add" and (ev.stamp, ev.a) in live_adds:
+            continue
         if ev.kind == "switch":
             saw_switch = True
             switches.append((ev.ts, owners.get(ev.b, "?") if ev.b else "?"))
+            band.append(ev.ts)
             before = owners.get(ev.a) if ev.a else None
+        elif ev.kind == "update":
+            # Claude Code was already signed in to slot b's account, so b is
+            # also the best guess for the time before the line.
+            saw_switch = True
+            before = owners.get(ev.b) if ev.b else None
+            switches.append((ev.ts, before or "?"))
         elif ev.kind == "swap":
             oa, ob = owners.pop(ev.a, None), owners.pop(ev.b, None)
             if ob is not None:
@@ -564,14 +608,20 @@ def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
                 owners[ev.a] = moved
         elif ev.kind == "remove":
             owners[ev.a] = later_adds.get(ev.tag or "", "removed:" + (ev.tag or ""))
-        elif ev.kind == "add":
+        elif ev.kind in ("add", "addlive"):
+            if ev.kind == "addlive":
+                # As for an update: the account cswap stored is the live one.
+                saw_switch = True
+                before = ev.b or owners.get(ev.a)
+                switches.append((ev.ts, before or "?"))
             if ev.b and ev.tag:
                 later_adds[ev.tag] = ev.b
             owners.pop(ev.a, None)
     switches.reverse()
+    band.reverse()
     if not saw_switch:
         before = owners.get(roster.active) if roster.active else None
-    return _Timeline(switches, before or "?")
+    return _Timeline(switches, before or "?", band)
 
 
 class Ledger:
@@ -613,6 +663,8 @@ class Ledger:
         self._pending_until: float | None = None
         self._pending_bytes: int = 0
         self._cache_mtime_ns: int | None = None
+        # Transcripts and folders the last scan could not read (recredit_window).
+        self._read_errors = 0
         # The roster of the last refresh: what queries credit by unless given one.
         self._roster: Roster | None = None
 
@@ -683,8 +735,11 @@ class Ledger:
         self._event_keys = {(e.stamp, e.kind, e.a, e.b) for e in self._events}
         self._reindex()
 
-    def _save_cache(self) -> None:
-        """Write the ledger atomically, readable by this user only."""
+    def _save_cache(self) -> bool:
+        """Write the ledger atomically, readable by this user only.
+
+        Returns False when the write failed.
+        """
         data = {
             "version": CACHE_VERSION,
             "scannedAt": self._scanned_at,
@@ -707,6 +762,8 @@ class Ledger:
         except OSError as e:
             # The ledger is a cache. Losing it means a rescan next time.
             _logger.debug("token ledger save failed: %s", e)
+            return False
+        return True
 
     def _reload_if_changed(self) -> None:
         """Take another process's save before scanning on top of it."""
@@ -745,10 +802,10 @@ class Ledger:
         reserve before it (:data:`SAVE_RESERVE_S` plus a share per raw row,
         but runs at least :data:`MIN_SCAN_S`), and the ledger is saved. ``cancel`` stops the
         read at the next piece and skips the save. Throttled to one scan per
-        :data:`REFRESH_MIN_S` across processes unless ``force`` or files are
-        still unread. If another thread or process is already scanning,
-        returns at once. Never raises: the counts are informational, so a
-        failure is logged and the previous data is kept.
+        :data:`REFRESH_MIN_S` across processes unless ``force`` or the last
+        scan left files unread or unlisted. If another thread or process is
+        already scanning, returns at once. Never raises: the counts are
+        informational, so a failure is logged and the previous data is kept.
         """
         self._roster = roster
         if not self.projects_dir.is_dir():
@@ -762,6 +819,7 @@ class Ledger:
                 not force
                 and self._scanned_at is not None
                 and self._pending_bytes == 0
+                and self._pending_until is None
                 and now - self._scanned_at < REFRESH_MIN_S
             ):
                 self._ingest_events()
@@ -770,6 +828,9 @@ class Ledger:
             if not lock.acquire(timeout=0):
                 return
             try:
+                # Another process may have saved between the reload above
+                # and the lock; scanning on the older state would drop that.
+                self._reload_if_changed()
                 self._scan_all(now, roster, deadline, cancel)
             finally:
                 lock.release()
@@ -779,10 +840,20 @@ class Ledger:
             self._scan_lock.release()
 
     def _scan_all(
-        self, now: float, roster: Roster, deadline: float | None, cancel: threading.Event | None
+        self,
+        now: float,
+        roster: Roster,
+        deadline: float | None,
+        cancel: threading.Event | None,
+        *,
+        save: bool = True,
     ) -> None:
-        """One scan: events, walk, read in order until the deadline, fold, save."""
+        """One scan: events, walk, read in order until the deadline, fold, save.
+
+        With ``save`` False the result stays in memory only.
+        """
         self._scanned_at = now
+        self._read_errors = 0
         self._ingest_events()
         if self._history_from is None and not self._files and not self._requests:
             # A cold build: nothing older than Claude Code's cleanup is left to read.
@@ -828,6 +899,7 @@ class Ledger:
             try:
                 finished = self._scan_file(path, info, session, is_subagent, stop_at, cancel, mtime)
             except OSError as e:
+                self._read_errors += 1
                 _logger.debug("token ledger skipped %s: %s", key, e)
                 continue
             if not finished:
@@ -837,7 +909,11 @@ class Ledger:
         if cancel is not None and cancel.is_set():
             return  # the caller gave up on this slice: leave the file as it was
 
-        if not cut:
+        if cut:
+            # Files the walk never listed may hold anything, so no span that
+            # began before this scan is complete.
+            pending_until = max(pending_until or 0.0, now)
+        else:
             # Forget files that were deleted or have aged out. Their requests
             # stay counted or folded.
             for gone in set(self._files) - {key for _p, key, *_rest in walked}:
@@ -846,7 +922,8 @@ class Ledger:
         self._pending_bytes = pending_bytes
         if pending_until is None and not cut:
             self._fold(now, roster)
-        self._save_cache()
+        if save:
+            self._save_cache()
 
     def _save_reserve_s(self) -> float:
         """Seconds to keep for the fold and the save, by the rows to write."""
@@ -870,6 +947,7 @@ class Ledger:
                     with os.scandir(directory) as it:
                         entries = list(it)
                 except OSError:
+                    self._read_errors += 1
                     continue
                 for entry in entries:
                     count += 1
@@ -884,6 +962,7 @@ class Ledger:
                             continue
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
+                        self._read_errors += 1
                         continue
                     path = Path(entry.path)
                     is_subagent = depth >= 2
@@ -893,7 +972,7 @@ class Ledger:
                     file_session = session if is_subagent else path.stem
                     walked.append((path, key, entry.inode(), st.st_size, st.st_mtime, file_session, is_subagent))
         except OSError:
-            pass
+            self._read_errors += 1
         return walked, cut
 
     def _scan_order(self, walked):
@@ -1125,7 +1204,7 @@ class Ledger:
     def _fold(self, now: float, roster: Roster) -> None:
         """Move requests older than :data:`RETENTION_S` into the hourly sums
         and drop what is older than :data:`HISTORY_DAYS` (module docstring,
-        "History beyond eight days"). Runs only after a complete scan."""
+        "Older history"). Runs only after a complete scan."""
         raw_from = _floor_hour(now - RETENTION_S)
         floor = _floor_hour(now - HISTORY_S)
         if raw_from > self._ingest_from:
@@ -1167,6 +1246,141 @@ class Ledger:
         if self._history_from is not None:
             self._history_from = max(self._history_from, floor)
         self._reindex()
+
+    def recredit_window(self, *, lock_timeout: float = 120.0) -> dict:
+        """Re-read the transcript window and credit it again, or change nothing.
+
+        For a change to which log lines count as account changes: the hourly
+        sums were credited by the events known when they were folded, and
+        cannot be split again. Everything sent from the first whole hour after
+        Claude Code's cleanup line (``cleanupPeriodDays``, at most 30 days
+        back) is dropped and read again, so Claude Code does not delete a file
+        this read still needs; the hourly sums before that hour stay. Every
+        file entry is forgotten and each transcript read from byte 0, which
+        leaves the window exactly as a first read of it, prompt numbers
+        included. The account events are read again from the log, because a
+        stored add cannot tell a plain add from one ``from`` a token or API
+        key or ``by sign-in``. The read has no deadline; the ledger lock is
+        awaited up to ``lock_timeout`` seconds and held.
+
+        It refuses, and leaves the cache as it was, when a transcript or a
+        folder cannot be read, when a stored event's line is gone from the
+        log or reads as another time (another time zone), or when the re-read
+        finds fewer sent tokens than the ledger held between the window start
+        and its last scan: a re-read only finds more, and the old sums exist
+        nowhere else. Returns counts only, never an identity, path or email:
+        ``windowStart``, ``files``, ``rows``, ``prompts``, ``cellsKept``,
+        ``events`` (per kind), ``oldSent`` and ``newSent`` (that same
+        stretch), ``daysFell`` (UTC days of it whose sum fell), ``seconds``,
+        ``saved`` and ``reason``.
+        """
+        started = time.monotonic()
+        report: dict = {"saved": False}
+
+        def done(reason: str | None) -> dict:
+            report["reason"] = reason
+            report["seconds"] = round(time.monotonic() - started, 1)
+            return report
+
+        window_s = min(30 * 86400.0, _cleanup_period_s(self.projects_dir.parent))
+        if RETENTION_S < window_s + 86400:
+            return done("rows are kept for less than the window plus a day")
+        if not self._scan_lock.acquire(timeout=lock_timeout):
+            return done("ledger busy")
+        try:
+            lock = FileLock(self.lock_path, timeout=lock_timeout)
+            if not lock.acquire(timeout=lock_timeout):
+                return done("ledger busy")
+            try:
+                reason = self._recredit(window_s, report)
+                if reason is None and not self._save_cache():
+                    reason = "save failed"
+                if reason is not None:
+                    self._load_cache()
+                    return done(reason)
+                report["saved"] = True
+                return done(None)
+            finally:
+                lock.release()
+        finally:
+            self._scan_lock.release()
+
+    def _recredit(self, window_s: float, report: dict) -> str | None:
+        """The re-read of :meth:`recredit_window`, under both locks: why it
+        refuses, or None. Fills ``report``; saves nothing."""
+        try:
+            self._load_cache()
+            if self._history_from is None:
+                return "never scanned"
+            now = self.clock()
+            start = _floor_hour(now - window_s) + _HOUR_S
+            start_key = _hour_key(start)
+            old_scanned = self._scanned_at if self._scanned_at is not None else now
+            stored = {e.stamp: e.ts for e in self._events}
+            old_days = self._sent_by_day(start, start_key, old_scanned)
+            # New containers rather than edits in place: readers hold the
+            # current ones without the scan lock.
+            hours = {}
+            for tag, cells in self._hours.items():
+                kept = {key: cell for key, cell in cells.items() if key < start_key}
+                if kept:
+                    hours[tag] = kept
+            self._hours = hours
+            self._requests = [r for r in self._requests if r.sent_ts < start]
+            referenced = {r.prompt_key for r in self._requests}
+            self._prompts = {key: meta for key, meta in self._prompts.items() if key in referenced}
+            self._files = {}
+            self._events = []
+            self._event_keys = set()
+            self._ingest_from = min(self._ingest_from, start)
+            report["windowStart"] = datetime.fromtimestamp(
+                self._ingest_from, tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            report["cellsKept"] = sum(len(cells) for cells in self._hours.values())
+            if _floor_hour(now - RETENTION_S) > self._ingest_from:
+                return "rows older than the fold line"  # the empty roster below would fold them
+            self._reindex()
+            self._scan_all(now, Roster({}), None, None, save=False)
+            new_days = self._sent_by_day(start, start_key, old_scanned)
+            kinds: dict[str, int] = defaultdict(int)
+            for event in self._events:
+                kinds[event.kind] += 1
+            report.update(
+                files=len(self._files),
+                rows=len(self._requests),
+                prompts=len(self._prompts),
+                events=dict(kinds),
+                oldSent=sum(old_days.values()),
+                newSent=sum(new_days.values()),
+                daysFell=sum(1 for day, sent in old_days.items() if new_days.get(day, 0) < sent),
+            )
+            if self._read_errors:
+                return f"{self._read_errors} transcripts or folders could not be read"
+            if self._pending_until is not None:
+                return "read incomplete"
+            read = {e.stamp: e.ts for e in self._events}
+            if stored.keys() - read.keys():
+                return "stored account changes are missing from the log"
+            if any(abs(read[stamp] - ts) > 1.0 for stamp, ts in stored.items()):
+                return "stored account changes read as other times (another time zone)"
+            if report["newSent"] < report["oldSent"]:
+                return "the re-read found less than the ledger held"
+            return None
+        except Exception as e:  # noqa: BLE001 - the caller restores the cache
+            return f"failed: {type(e).__name__}"
+
+    def _sent_by_day(self, start: float, start_key: str, until: float) -> dict[str, int]:
+        """Sent tokens per UTC day from ``start`` up to ``until``: the hourly
+        sums from ``start``'s hour on, and the requests sent in between."""
+        days: dict[str, int] = defaultdict(int)
+        for cells in self._hours.values():
+            for key, cell in cells.items():
+                if key >= start_key:
+                    days[key[:10]] += cell[0]
+        for request in self._requests:
+            if start <= request.sent_ts < until:
+                days[_hour_key(request.sent_ts)[:10]] += request.sent
+        return dict(days)
 
     # -- queries ----------------------------------------------------------
 

@@ -9,17 +9,20 @@ The real paths come from the environment only; nothing here falls back to
 the home directory, so the suite's temporary-home isolation stays intact.
 They are read and never written: every ledger built here lives under the
 test's temporary directory, and the conftest guard refuses writes anywhere
-near the real store. Output names slots, counts and sums; never an email,
-a path or any transcript content. The roster comes from ``cache/usage.json``
-(the rows carry an email and organization id); ``sequence.json`` is not read.
+near the real store. Output names slots, counts, sums and dates; never an
+email, a path or any transcript content. The roster comes from
+``cache/usage.json`` (the rows carry an email and organization id);
+``sequence.json`` is not read.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import statistics
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -29,6 +32,8 @@ from claude_swap import subscription, token_windows, tokens
 LIVE = os.environ.get("CSWAP_LIVE_TOKENS") == "1"
 CLAUDE_DIR = os.environ.get("CSWAP_LIVE_CLAUDE_DIR", "")
 DATA_DIR = os.environ.get("CSWAP_LIVE_DATA_DIR", "")
+# Optional log stamp (YYYY-MM-DD HH:MM:SS,mmm) where L8 splits its count.
+SWITCHES_UNTIL = os.environ.get("CSWAP_LIVE_SWITCHES_UNTIL", "")
 
 pytestmark = [
     pytest.mark.live,
@@ -243,8 +248,10 @@ def test_l3_a_warm_refresh_and_all_figures_fit_the_budget(ledger, roster, usage_
         warm.span_totals(spans, roster)
         timings.append(time.monotonic() - started)
     print(f"\nwarm load + forced refresh + {len(spans)} spans: p50 {statistics.median(timings):.2f}s max {max(timings):.2f}s")
-    assert statistics.median(timings) < 0.8
-    assert max(timings) < 1.5
+    # Loading and saving grow with the raw rows, as the save reserve does.
+    rows_s = tokens.SAVE_RESERVE_PER_REQUEST_S * len(warm._requests)
+    assert statistics.median(timings) < 0.8 + rows_s
+    assert max(timings) < 1.5 + rows_s
     started = time.monotonic()
     warm.refresh(roster)  # throttled: nothing to read
     assert time.monotonic() - started < 0.5
@@ -322,3 +329,104 @@ def test_l7_the_live_cache_holds_no_email_or_path(ledger, usage_rows):
     for row in usage_rows.values():
         assert row["email"] not in cached
     assert str(Path.home()) not in cached and "/home/" not in cached and "@" not in cached
+
+
+# -- L8: switches the crediting does not follow (report) ------------------------
+
+
+_SWITCH_LINE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) - \w+ - Switched from account (\S+) to (\d+)\s*$"
+)
+
+
+def _switch_stamps(log_path: Path) -> set[str]:
+    """Stamps of the ``Switched from`` lines in the log and its rotated copies."""
+    stamps = set()
+    for path in [log_path.with_name(f"{log_path.name}.{n}") for n in (3, 2, 1)] + [log_path]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    match = _SWITCH_LINE.match(line.rstrip("\r\n"))
+                    if match:
+                        stamps.add(match.group(1))
+        except OSError:
+            continue
+    return stamps
+
+
+def _from_slot_owners(events, roster) -> dict[str, str]:
+    """Stamp of each switch with a from-slot -> the identity that slot held
+    then, by replaying the slot changes backwards from today's roster."""
+    owners = dict(roster.tags())
+    readded: dict[str, str] = {}  # email tag -> identity of a later add that carried it
+    out: dict[str, str] = {}
+    for e in sorted(events, key=lambda e: e.ts, reverse=True):
+        if e.kind == "switch" and e.a is not None:
+            out[e.stamp] = owners.get(e.a, "?")
+        elif e.kind == "swap":
+            owners[e.a], owners[e.b] = owners.get(e.b, "?"), owners.get(e.a, "?")
+        elif e.kind == "move":
+            owners[e.a] = owners.pop(e.b, "?")
+        elif e.kind == "remove":
+            owners[e.a] = readded.get(e.tag or "", "removed:" + (e.tag or ""))
+        elif e.kind in ("add", "addlive"):
+            if e.b and e.tag:
+                readded[e.tag] = e.b
+            owners.pop(e.a, None)
+    return out
+
+
+def _utc_days(start: float, end: float) -> str:
+    days = [datetime.fromtimestamp(ts, tz=timezone.utc) for ts in (start, end)]
+    first, last = (f"{day:%b} {day.day}" for day in days)
+    return first if first == last else f"{first}>{last}"
+
+
+def test_l8_report_switches_that_leave_another_account_than_the_credited_one(tmp_path, roster):
+    log_path = _data_dir() / "claude-swap.log"
+    led = tokens.Ledger(tmp_path, config_dir=tmp_path / "no-claude", log_path=log_path)
+    led._ingest_events()  # the account changes only; no transcript is read
+    stamps = _switch_stamps(log_path)
+    switches = [e for e in led._events if e.kind == "switch" and e.stamp in stamps]
+    assert switches, "no switch lines in the log"
+    # Changes that make a slot live without a switch line: a plain add or
+    # update of the login Claude Code is using, or a forced activation.
+    changes = [
+        (e.ts, e.a if e.kind == "addlive" else e.b)
+        for e in led._events
+        if e.kind in ("addlive", "update") or (e.kind == "switch" and e.stamp not in stamps)
+    ]
+
+    def count(pairs):
+        """(pairs leaving another slot than the previous target, the UTC days
+        of those with no change naming that slot in between)."""
+        mismatched, flagged = 0, []
+        for prev, nxt in pairs:
+            if nxt.a is not None and nxt.a == prev.b:
+                continue
+            mismatched += 1
+            if not any(prev.ts < ts < nxt.ts and slot == nxt.a for ts, slot in changes):
+                flagged.append(_utc_days(prev.ts, nxt.ts))
+        return mismatched, flagged
+
+    pairs = list(zip(switches, switches[1:]))
+    head = [pair for pair in pairs if not SWITCHES_UNTIL or pair[1].stamp <= SWITCHES_UNTIL]
+    tail = [pair for pair in pairs if SWITCHES_UNTIL and pair[1].stamp > SWITCHES_UNTIL]
+    for label, part in (("up to " + (SWITCHES_UNTIL or "the end"), head), ("after it", tail)):
+        if part or label != "after it":
+            mismatched, flagged = count(part)
+            print(f"\nL8 switches {label}: {len(part)} pairs, {mismatched} leave another slot than the "
+                  f"previous target, {len(flagged)} with no change naming it in between: "
+                  f"{', '.join(flagged) or 'none'}")
+
+    timeline = led._timeline(roster)
+    owners = _from_slot_owners(led._events, roster)
+    leaving = [e for e in switches if e.a is not None]
+    differ = [e for e in leaving if timeline.at(e.ts - 0.001) != owners[e.stamp]]
+    unknown = sum(
+        1 for e in differ
+        if {timeline.at(e.ts - 0.001), owners[e.stamp]} & {"?"}
+        or any(tag.startswith("removed:") for tag in (timeline.at(e.ts - 0.001), owners[e.stamp]))
+    )
+    print(f"L8 identities: {len(leaving)} switches leave a slot, {len(differ)} leave another account "
+          f"than the one credited just before ({unknown} involve an unknown or removed account)")

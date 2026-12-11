@@ -37,7 +37,7 @@ These apply to `list` rows and the managed active row from `status --json`. All 
 
 ## `tokenScan`
 
-Payloads that carry `tokens` rows also carry `tokenScan`: how far Claude Code's transcripts have been read. `scannedAt` is when the last read started, `complete` whether every transcript was read to its end, `pendingUntil` the newest modification time among files with unread bytes (figures whose span starts before it are lower bounds), and `historyFrom` the earliest time the figures can account for. Absent when the figures are off or there are no transcripts.
+Payloads that carry `tokens` rows also carry `tokenScan`: how far Claude Code's transcripts have been read. `scannedAt` is when the last read started, `complete` whether every transcript was read to its end, `pendingUntil` the newest modification time among files with unread bytes, raised to the read's start when it stopped before listing every file (figures whose span starts before it are lower bounds), and `historyFrom` the earliest time the figures can account for. Absent when the figures are off or there are no transcripts.
 
 ## Pace fields on weekly windows
 
