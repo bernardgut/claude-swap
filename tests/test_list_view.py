@@ -578,7 +578,7 @@ class TestTokenCells:
         )
         assert "↑   1.2M ↓   3.4k" in lines[0]
         assert "↑≥  2.9G ↓≥ 11.4M" in lines[1]
-        clocks = {line.index("Dec") if "Dec" in line else _month_column(line) for line in lines}
+        clocks = {_clock_column(line) for line in lines}
         assert len(clocks) == 1, lines
 
     def test_without_cells_the_rows_are_unchanged(self):
@@ -608,8 +608,9 @@ class TestTokenCells:
         assert header.endswith("· ↑9.8G ↓41.2M since Nov 14")
 
 
-def _month_column(line: str) -> int:
-    """Where the reset or expiry clock starts on a line whose clock is a time of day."""
+def _clock_column(line: str) -> int:
+    """Where the reset or expiry clock starts on a line, whether it shows a
+    time of day or a date."""
     for word in ("resets ", "expires ", "reset  "):
         if word in line:
             return line.index(word) + len(word)

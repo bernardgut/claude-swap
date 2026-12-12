@@ -16273,8 +16273,9 @@ class TestTokenFigures:
         switcher = ClaudeAccountSwitcher()
         switcher._setup_directories()
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
-        # The period starts today, so the figure is complete whatever the date.
-        set_setting(switcher.backup_dir, "tokens.billingDay", str(datetime.fromtimestamp(now).day))
+        # The period starts on the local day of five minutes ago, before every
+        # request here, so the figure is complete whatever the date and hour.
+        set_setting(switcher.backup_dir, "tokens.billingDay", str(datetime.fromtimestamp(now - 300).day))
         if switched:
             stamp = datetime.fromtimestamp(now - 200)
             (switcher.backup_dir / "claude-swap.log").write_text(

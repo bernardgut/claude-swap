@@ -78,6 +78,23 @@ def _log_lines(backup, *lines, name="claude-swap.log"):
     )
 
 
+@pytest.fixture(autouse=True)
+def _utc():
+    """Pin the local zone to UTC: log stamps are local times, and a stamp in
+    the hour a daylight-saving change repeats reads as its first occurrence."""
+    if not hasattr(time, "tzset"):
+        yield
+        return
+    with pytest.MonkeyPatch.context() as zone:
+        zone.setenv("TZ", "UTC0")
+        time.tzset()
+        try:
+            yield
+        finally:
+            zone.undo()
+            time.tzset()
+
+
 @pytest.fixture
 def env(tmp_path):
     backup = tmp_path / "cswap"

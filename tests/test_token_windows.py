@@ -18,6 +18,29 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+# Time zones as POSIX rules, so no tz database is needed: Zurich changes its
+# clocks, Kolkata does not.
+ZURICH = "CET-1CEST,M3.5.0,M10.5.0/3"
+KOLKATA = "IST-5:30"
+
+
+@pytest.fixture
+def local_zone():
+    """Pin the local time zone for one test (``pin(spec)``), restored after."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("no time.tzset")
+    with pytest.MonkeyPatch.context() as zone:
+        def pin(spec: str) -> None:
+            zone.setenv("TZ", spec)
+            time.tzset()
+
+        try:
+            yield pin
+        finally:
+            zone.undo()
+            time.tzset()
+
+
 class TestWindowStart:
     def test_an_open_window_starts_a_length_before_its_reset(self):
         now = 1_800_000_000.0
@@ -92,31 +115,17 @@ class TestPeriodStart:
         start, _label = token_windows.period_start(anchor, None, now)
         assert start == self._utc(year, month, last, 9, 0)
 
-    def test_the_setting_starts_at_local_midnight(self):
-        now = time.time()
-        local_now = datetime.fromtimestamp(now).astimezone()
-        day = min(local_now.day, 28)
-        start, label = token_windows.period_start(None, day, now)
-        started = datetime.fromtimestamp(start).astimezone()
-        assert label == "setting"
-        assert (started.day, started.hour, started.minute) == (day, 0, 0)
-        assert start <= now
-
-    def test_a_setting_day_still_ahead_uses_last_month(self):
-        now = time.time()
-        local_now = datetime.fromtimestamp(now).astimezone()
-        if local_now.day == 31:
-            return
-        start, _label = token_windows.period_start(None, local_now.day + 1 if local_now.day < 28 else 28, now)
-        assert 27 * DAY < now - start < 32 * DAY or now - start < DAY
-
-    def test_the_calendar_month_is_the_last_resort(self):
-        now = time.time()
-        start, label = token_windows.period_start(None, None, now)
-        started = datetime.fromtimestamp(start).astimezone()
-        assert label == "calendar"
-        assert (started.day, started.hour) == (1, 0)
-        assert 0 <= now - start < 32 * DAY
+    @pytest.mark.parametrize("zone, now, day, start", [
+        (ZURICH, (2026, 12, 11, 12), 11, (2026, 12, 11)),
+        (KOLKATA, (2026, 12, 11, 12), 20, (2026, 11, 20)),
+        (ZURICH, (2026, 12, 31, 12), None, (2026, 12, 1)),
+        (ZURICH, (2026, 4, 15, 12), 31, (2026, 3, 31)),
+    ], ids=["same-day", "still-ahead", "calendar-on-the-31st", "clamped"])
+    def test_a_setting_or_calendar_period_starts_at_local_midnight(self, local_zone, zone, now, day, start):
+        local_zone(zone)
+        begun, label = token_windows.period_start(None, day, datetime(*now).timestamp())
+        assert label == ("setting" if day is not None else "calendar")
+        assert begun == datetime(*start).timestamp()
 
     def test_the_subscription_anchor_wins_over_the_setting(self):
         anchor = self._utc(2026, 3, 14, 0, 0)
