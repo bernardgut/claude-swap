@@ -6,7 +6,9 @@ figures by severity, and set the account header and the running instances
 in columns. Output that is piped or captured keeps the plain text layout,
 byte for byte, because scripts and the TUI's captured actions read it. So
 does a window too narrow for the widest row with the shortest bar
-(``BarLayout.fits``), which would otherwise wrap.
+(``BarLayout.fits``), which would otherwise wrap. On a terminal, a header
+too wide with its ``previous:`` figure prints that figure on a line of its
+own, in either layout; piped output keeps it on the header line.
 
 The pieces here are built as Rich ``Text`` and turned into a string by
 ``to_ansi``, which goes through ``printer.colors_enabled`` like every other
@@ -283,12 +285,17 @@ def account_header(
     plan: dict | None,
     plan_age: str | None,
     tokens: tuple[str, str] | None = None,
+    previous: str | None = None,
 ) -> Text:
-    """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra  · ↑9.8G ↓41.2M since Nov 14``:
+    """Return one account's header in the bar layout.
+
+    `` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra  · ↑9.8G ↓41.2M since Nov 14``:
     the number dim, the alias bold in the accent, the email muted (bold when
     there is no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without
     colour), then the plan and, when the view shows them, the tokens of the
-    billing period as ``(figures, since)``."""
+    billing period as ``(figures, since)`` and those of the period before it
+    as ``  · previous: ↑2.3G ↓17.0M``.
+    """
     text = Text()
     text.append(f"{num:>3}  ", style="dim")
     if alias:
@@ -318,7 +325,27 @@ def account_header(
         text.append("  · ", style=palette.muted)
         text.append(figures)
         text.append(f" since {since}", style="dim")
+    if previous:
+        text.append("  · ", style=palette.muted)
+        _append_previous(text, previous)
     return text
+
+
+def previous_line(previous: str, indent: int) -> Text:
+    """A header's ``previous:`` figure on a line of its own, ``indent`` columns in."""
+    return _append_previous(Text(" " * indent), previous)
+
+
+def _append_previous(text: Text, previous: str) -> Text:
+    """Append ``previous: ↑2.3G ↓17.0M`` to ``text``: the label dim, the figures unstyled."""
+    text.append("previous: ", style="dim")
+    text.append(previous)
+    return text
+
+
+def visible_width(line: str) -> int:
+    """The columns ``line`` takes on a terminal: its colour codes take none."""
+    return cell_len(Text.from_ansi(line).plain)
 
 
 def _instance_tint(label: str, palette: Palette) -> str:

@@ -396,18 +396,39 @@ def _token_cells(account_tokens: AccountTokens | None) -> dict[str, TokenCell] |
     return cells
 
 
+def _local_day(ts: float) -> str:
+    """``"Nov 14"``: the local date of ``ts``, as ``since`` names a period's start."""
+    day = datetime.fromtimestamp(ts)
+    return f"{day:%b} {day.day}"
+
+
+def _figure_text(figure: token_windows.Figure) -> str:
+    """``"↑9.8G ↓41.2M"``, with ``≥`` on each number of a lower bound."""
+    mark = "" if figure.complete else LOWER_BOUND_MARK
+    return f"↑{mark}{token_ledger.human(figure.sent)} ↓{mark}{token_ledger.human(figure.received)}"
+
+
 def _period_figures(account_tokens: AccountTokens | None) -> tuple[str, str] | None:
     """``("↑9.8G ↓41.2M", "Nov 14")`` for the header: the billing period's
     tokens and the day it began; None when there is no figure."""
     if account_tokens is None or account_tokens.period is None:
         return None
-    period = account_tokens.period
-    mark = "" if period.complete else LOWER_BOUND_MARK
-    started = datetime.fromtimestamp(period.start)
-    return (
-        f"↑{mark}{token_ledger.human(period.sent)} ↓{mark}{token_ledger.human(period.received)}",
-        f"{started:%b} {started.day}",
-    )
+    return _figure_text(account_tokens.period), _local_day(account_tokens.period.start)
+
+
+def _previous_figures(
+    account_tokens: AccountTokens | None, coverage: token_ledger.Coverage | None
+) -> str | None:
+    """Return ``"↑≥3.1G ↓≥22.6M"`` for the header's ``previous:``.
+
+    None when the view does not show the previous billing period: too little
+    of it lies inside the history (``token_windows.shows_previous``).
+    """
+    if account_tokens is None or account_tokens.previous is None or coverage is None:
+        return None
+    if not token_windows.shows_previous(account_tokens.previous, coverage.history_from):
+        return None
+    return _figure_text(account_tokens.previous)
 
 
 def _tokens_marker(account_tokens: AccountTokens | None) -> str:
@@ -418,9 +439,41 @@ def _tokens_marker(account_tokens: AccountTokens | None) -> str:
     return f" {muted('·')} {muted(figures[0])} {dimmed('since ' + figures[1])}"
 
 
+def _previous_part(previous: str) -> str:
+    """``previous: ↑≥3.1G ↓≥22.6M``, the label dimmed and the figures muted."""
+    return f"{dimmed('previous:')} {muted(previous)}"
+
+
+def _previous_marker(previous: str) -> str:
+    """`` · previous: ↑≥3.1G ↓≥22.6M`` after a plain header's figure."""
+    return f" {muted('·')} {_previous_part(previous)}"
+
+
+def _with_previous(line: str, previous: str | None, indent: int, columns: int | None) -> list[str]:
+    """Return a plain header line with its ``previous:`` figure, as the lines to print.
+
+    The figure joins the line when the output is piped (``columns`` None) or
+    the line with it fits the terminal; otherwise it takes a line of its own,
+    ``indent`` columns in, and the header line stays as it is.
+    """
+    if previous is None:
+        return [line]
+    joined = line + _previous_marker(previous)
+    if columns is None:
+        return [joined]
+    from claude_swap import list_view
+
+    if list_view.visible_width(joined) <= columns:
+        return [joined]
+    return [line, f"{' ' * indent}{_previous_part(previous)}"]
+
+
 def _token_notes(view: TokenView | None) -> list[str]:
-    """The lines under a view that explain a lower bound, a skipped read or a
-    failed one."""
+    """Return the notes under a view.
+
+    They explain a lower bound, a hidden previous period, a skipped read or
+    a failed one.
+    """
     if view is None:
         return []
     if view.skipped:
@@ -441,14 +494,22 @@ def _token_notes(view: TokenView | None) -> list[str]:
             f"{LOWER_BOUND_MARK} still reading this computer's Claude Code logs "
             f"(complete back to {back_to}); later runs add the rest"
         )
-    if coverage.history_from is not None and any(
-        figure.start < coverage.history_from
-        for acct in view.accounts.values()
-        for figure in acct.figures()
+    history_from = coverage.history_from
+    previous = [acct.previous for acct in view.accounts.values() if acct.previous is not None]
+    shown = [figure for figure in previous if token_windows.shows_previous(figure, history_from)]
+    # A shown previous figure that starts before the history is a lower bound too.
+    if history_from is not None and any(
+        figure.start < history_from
+        for figure in (*(f for acct in view.accounts.values() for f in acct.figures()), *shown)
     ):
         notes.append(
             f"{LOWER_BOUND_MARK} Claude Code's logs on this computer start "
-            f"{oauth.login_expiry_clock(coverage.history_from)}"
+            f"{oauth.login_expiry_clock(history_from)}"
+        )
+    if history_from is not None and len(shown) < len(previous):
+        notes.append(
+            f"A previous period less than {token_windows.PREVIOUS_MIN_PERCENT} % covered is hidden; "
+            f"the logs here start {_local_day(history_from)}."
         )
     return notes
 
@@ -7736,6 +7797,10 @@ class ClaudeAccountSwitcher:
         tag_mode = load_ui_settings(self.backup_dir).org_tag
         emails = [info[1] for info in accounts_info]
         figures = tokens.accounts if tokens is not None else {}
+        coverage = tokens.coverage if tokens is not None else None
+        from claude_swap import printer
+
+        columns = printer.terminal_columns()
         layout = self._bar_layout(
             indent=5,
             blocks=[
@@ -7752,16 +7817,14 @@ class ClaudeAccountSwitcher:
             disabled = self._disabled_from_data(seq_data, str(num))
             plan = plans.get(str(num))
             account_tokens = figures.get(str(num))
+            previous = _previous_figures(account_tokens, coverage)
             if layout is not None:
                 from claude_swap import list_view
 
                 plan_age = None
                 if plan and self._usage_store.clock() - plan["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
                     plan_age = format_age(int(plan["fetchedAt"] * 1000))
-                header = list_view.account_header(
-                    layout.palette,
-                    num,
-                    email,
+                header_parts = dict(
                     alias=alias,
                     tag=self._tag_text(tag_mode, emails, email, org_name, org_uuid),
                     active=is_active,
@@ -7770,7 +7833,15 @@ class ClaudeAccountSwitcher:
                     plan_age=plan_age,
                     tokens=_period_figures(account_tokens),
                 )
-                print(list_view.to_ansi(header))
+                header = list_view.account_header(
+                    layout.palette, num, email, **header_parts, previous=previous
+                )
+                if previous is not None and header.cell_len > layout.columns:
+                    header = list_view.account_header(layout.palette, num, email, **header_parts)
+                    print(list_view.to_ansi(header))
+                    print(list_view.to_ansi(list_view.previous_line(previous, 5)))
+                else:
+                    print(list_view.to_ansi(header))
             else:
                 tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
                 label = f"{accent(alias)} ({email})" if alias else email
@@ -7781,7 +7852,8 @@ class ClaudeAccountSwitcher:
                     markers += f" {muted('(disabled)')}"
                 markers += _plan_marker(plan, self._usage_store.clock())
                 markers += _tokens_marker(account_tokens)
-                print(f"  {num}: {label}{tag}{markers}")
+                for line in _with_previous(f"  {num}: {label}{tag}{markers}", previous, 5, columns):
+                    print(line)
             login_expires_at = oauth.login_expires_at_epoch(creds)
             for line in _usage_entry_lines(
                 entries[str(num)], login_expires_at, num, layout, account_tokens
@@ -8028,10 +8100,15 @@ class ClaudeAccountSwitcher:
                 refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
             )
             account_tokens = tokens.accounts.get(account_num) if tokens is not None else None
-            print(
+            previous = _previous_figures(account_tokens, tokens.coverage if tokens is not None else None)
+            from claude_swap import printer
+
+            line = (
                 f"{bolded('Status:')} {accent(f'Account-{account_num}')} "
                 f"({email}{tag}){_tokens_marker(account_tokens)}"
             )
+            for out in _with_previous(line, previous, 2, printer.terminal_columns()):
+                print(out)
             print(f"  {dimmed(f'Total managed accounts: {total}')}")
             layout = self._bar_layout(
                 indent=2, blocks=[(entry, login_expires_at, account_tokens)]

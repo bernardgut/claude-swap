@@ -1,84 +1,84 @@
 # golden, sha256 of its text (12 hex), the build that first rendered it, then each change that moved it
-anchors--list.json ad2038bf18b2 a22bb18 period-rules accounts-estimated
-anchors--list.txt 063611b31d60 a22bb18 period-rules
-billing-day--list.json c328614519f0 a22bb18 accounts-estimated
-billing-day--list.txt 9773db82b62d a22bb18
-colour--list--100.txt f05e2007a953 a22bb18
-colour--list--60.txt 299b9c740cab a22bb18
-colour--list--80.txt 299b9c740cab a22bb18
-colour--list.txt 299b9c740cab a22bb18
-edges--list--140.txt 382f2515ef9f a22bb18 human-units
-edges--list.txt 7af3f7f9174e a22bb18 human-units
-fleet--list--102.txt 0da9883f9f46 a22bb18 no-trailing-blanks
-fleet--list--140.txt cdb05cfabe12 a22bb18 no-trailing-blanks
-fleet--list--80.txt 822f7f4b29ab a22bb18 no-trailing-blanks
-fleet--list--90.txt 822f7f4b29ab a22bb18 no-trailing-blanks
-fleet--list.json 68b320aa793e a22bb18 accounts-estimated
-fleet--list.txt 822f7f4b29ab a22bb18 no-trailing-blanks
-fleet--status--140.txt 38447a3d1618 a22bb18
-fleet--status--84.txt 5e04181c0b20 a22bb18
-fleet--status.json b33521625858 a22bb18 accounts-estimated
-fleet--status.txt 5e04181c0b20 a22bb18
-fleet--switch.txt b6f5a6991a08 a22bb18 no-trailing-blanks
+anchors--list.json 4e9870145ea8 a22bb18 period-rules accounts-estimated previous-period
+anchors--list.txt 9d06b1d7ba07 a22bb18 period-rules previous-period
+billing-day--list.json d8f9e4ae55b6 a22bb18 accounts-estimated previous-period
+billing-day--list.txt acbde3cb5543 a22bb18 previous-period
+colour--list--100.txt 29e154dbdc99 a22bb18 previous-period
+colour--list--60.txt 3387b93f4a30 a22bb18 previous-period
+colour--list--80.txt 3387b93f4a30 a22bb18 previous-period
+colour--list.txt 3387b93f4a30 a22bb18 previous-period
+edges--list--140.txt e26071740d3d a22bb18 human-units previous-period
+edges--list.txt b76d5273af3d a22bb18 human-units previous-period
+fleet--list--102.txt 2782cf8d887e a22bb18 no-trailing-blanks previous-period
+fleet--list--140.txt 177e4df1d9f8 a22bb18 no-trailing-blanks previous-period
+fleet--list--80.txt ac73c9f6b284 a22bb18 no-trailing-blanks previous-period
+fleet--list--90.txt ac73c9f6b284 a22bb18 no-trailing-blanks previous-period
+fleet--list.json a62d2fe0e47d a22bb18 accounts-estimated previous-period
+fleet--list.txt ac73c9f6b284 a22bb18 no-trailing-blanks previous-period
+fleet--status--140.txt b9c982191183 a22bb18 previous-period
+fleet--status--84.txt 984667725e75 a22bb18 previous-period
+fleet--status.json ace27b0b4f69 a22bb18 accounts-estimated previous-period
+fleet--status.txt 984667725e75 a22bb18 previous-period
+fleet--switch.txt 5f88b98108eb a22bb18 no-trailing-blanks previous-period
 fleet-off--list.txt fe92974af018 a22bb18
 fleet-off--status.txt 573d9a9c1f27 a22bb18
-notes-complete--list.json e56c8dd15fd6 a22bb18 accounts-estimated
-notes-complete--list.txt 6d2ea884450e a22bb18
-notes-complete--status.txt dccf805ee75f a22bb18
-notes-cut-walk--list.json 8a9a14def456 a22bb18 cut-walk-incomplete accounts-estimated
-notes-cut-walk--list.txt 94428cc63db9 a22bb18 cut-walk-incomplete
-notes-cut-walk--status.txt f39e66e59acf a22bb18 cut-walk-incomplete
+notes-complete--list.json 5f98a19c4fe1 a22bb18 accounts-estimated previous-period
+notes-complete--list.txt 502da462f8da a22bb18 previous-period
+notes-complete--status.txt da74105be773 a22bb18 previous-period
+notes-cut-walk--list.json b38ae0bab0b2 a22bb18 cut-walk-incomplete accounts-estimated previous-period
+notes-cut-walk--list.txt b044dfe6ec65 a22bb18 cut-walk-incomplete previous-period
+notes-cut-walk--status.txt b91ef0c80fab a22bb18 cut-walk-incomplete previous-period
 notes-failed--list.json 58b964b129ec a22bb18 count-failure-note
 notes-failed--list.txt 33012aecb218 a22bb18 count-failure-note
 notes-failed--status.json c68bd070e949 a22bb18 count-failure-note
 notes-failed--status.txt 2cb4e0bd2940 a22bb18 count-failure-note
 notes-long-lived--switch.txt f73c8cc6bf4a a22bb18 budget-origin
-notes-reading--list--120.txt 3b70a9b47038 a22bb18
-notes-reading--list.json 60c0b5836bc0 a22bb18 accounts-estimated
-notes-reading--list.txt 95dfc9daa76e a22bb18
-notes-reading--status.txt 876d18f0bf1d a22bb18
+notes-reading--list--120.txt b1ea1777c562 a22bb18 previous-period
+notes-reading--list.json 63e53d38edc1 a22bb18 accounts-estimated previous-period
+notes-reading--list.txt 5f69466247e8 a22bb18 previous-period
+notes-reading--status.txt 1b878bc019d6 a22bb18 previous-period
 notes-skipped--list.json 7e205be40950 a22bb18 count-failure-note
 notes-skipped--list.txt 97894d0cdffd a22bb18
 notes-skipped--status.json 03e9be7ed1d4 a22bb18 count-failure-note
 notes-skipped--status.txt ec6e05ea7b5f a22bb18
-older--list--140.txt d8174e7349c5 a22bb18
-older--list--60.txt 650fcb330777 a22bb18
-older--list--72.txt 650fcb330777 a22bb18
-older--list--80.txt 4a8f14aaf510 a22bb18
-older--list--colour.txt 098ebb562c48 a22bb18
-older--list.txt 650fcb330777 a22bb18
-older--status--60.txt 3d6c905b2846 a22bb18
-older--status--80.txt fd0e84fa94ce a22bb18
-older--status.txt 3d6c905b2846 a22bb18
-short-history--list.json acd3e8ce6ccf a22bb18 accounts-estimated
-short-history--list.txt fa3e0ba2a625 a22bb18 logs-start-every-span
-wire--list--140.txt 3f9cb9f53f05 a22bb18
-wire--list.json a5d85a31246b a22bb18 accounts-estimated
-wire--list.txt 2ab0f744c49b a22bb18
-wire--status.json b692fc821897 a22bb18 accounts-estimated
-wire--status.txt 6a8a90fb76a4 a22bb18
-wire--switch.txt cf2321cbdb1a a22bb18
+older--list--140.txt 70e0659fa3bb a22bb18 previous-period
+older--list--60.txt 5b6a90c1f130 a22bb18 previous-period
+older--list--72.txt 5b6a90c1f130 a22bb18 previous-period
+older--list--80.txt 64918ca122e7 a22bb18 previous-period
+older--list--colour.txt 6ecfaa20b812 a22bb18 previous-period
+older--list.txt 549c49d0e1a3 a22bb18 previous-period
+older--status--60.txt d7d42b22b081 a22bb18 previous-period
+older--status--80.txt 3dd3f08cb0cc a22bb18 previous-period
+older--status.txt 3f592f11d86e a22bb18 previous-period
+short-history--list.json 5de059fd9836 a22bb18 accounts-estimated previous-period
+short-history--list.txt ebce013cb2ca a22bb18 logs-start-every-span previous-period
+wire--list--140.txt 78b325bc22a1 a22bb18 previous-period
+wire--list.json cd009c0fc08e a22bb18 accounts-estimated previous-period
+wire--list.txt 641cb0855c43 a22bb18 previous-period
+wire--status.json 34737cfad1cd a22bb18 accounts-estimated previous-period
+wire--status.txt 570950b9398e a22bb18 previous-period
+wire--switch.txt b4e1eab0b99a a22bb18 previous-period
 wire-off--list--140.txt 53d97fe37779 a22bb18
 wire-off--list.json 312e0b417fa3 a22bb18
 wire-off--list.txt 6f2a0bb43efb a22bb18
 wire-off--status.json 1e7dc61fda4b a22bb18
 wire-off--status.txt 2f28d254df87 a22bb18
 wire-off--switch.txt ac7c00ce5f64 a22bb18
-worst--list--60.txt 2a019c4b051f a22bb18
-worst--list--78.txt 2a019c4b051f a22bb18
-worst--list--79.txt 2a019c4b051f a22bb18
-worst--list--80.txt 2a019c4b051f a22bb18
-worst--list--87.txt 2a019c4b051f a22bb18
-worst--list--99.txt 59d5dc778f01 a22bb18
-worst--list.txt 2a019c4b051f a22bb18
-worst--status--60.txt b636b34fbe5f a22bb18
-worst--status--80.txt b636b34fbe5f a22bb18
-worst--status--84.txt b636b34fbe5f a22bb18
-worst--status--96.txt 7fcc9b6c1eb8 a22bb18
-worst--status.txt b636b34fbe5f a22bb18
-worst-aged--list--108.txt eebc1dfeac86 a22bb18
-worst-aged--list--96.txt 411cf5cbb001 a22bb18
-worst-aged--list.txt 411cf5cbb001 a22bb18
-worst-aged--status--105.txt 05b3cac1de65 a22bb18
-worst-aged--status--93.txt bcbc364ff72e a22bb18
-worst-aged--status.txt bcbc364ff72e a22bb18
+worst--list--60.txt 0f8feb94df8a a22bb18 previous-period
+worst--list--78.txt 0f8feb94df8a a22bb18 previous-period
+worst--list--79.txt 0f8feb94df8a a22bb18 previous-period
+worst--list--80.txt 0f8feb94df8a a22bb18 previous-period
+worst--list--87.txt 0f8feb94df8a a22bb18 previous-period
+worst--list--99.txt 6e47ebd09f59 a22bb18 previous-period
+worst--list.txt 0f8feb94df8a a22bb18 previous-period
+worst--status--60.txt 913d3383d6fd a22bb18 previous-period
+worst--status--80.txt 913d3383d6fd a22bb18 previous-period
+worst--status--84.txt 913d3383d6fd a22bb18 previous-period
+worst--status--96.txt c73ed45511e2 a22bb18 previous-period
+worst--status.txt 913d3383d6fd a22bb18 previous-period
+worst-aged--list--108.txt 8f455f7045dc a22bb18 previous-period
+worst-aged--list--96.txt a82e20979de0 a22bb18 previous-period
+worst-aged--list.txt a82e20979de0 a22bb18 previous-period
+worst-aged--status--105.txt 14f3063da60d a22bb18 previous-period
+worst-aged--status--93.txt eb67370663d5 a22bb18 previous-period
+worst-aged--status.txt eb67370663d5 a22bb18 previous-period

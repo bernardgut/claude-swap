@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import subscription, tokens, usage_readings
+from claude_swap import subscription, token_windows, tokens, usage_readings
 from claude_swap.locking import FileLock
 
 DAY = 86400
@@ -1264,6 +1264,74 @@ def test_a_pause_longer_than_claude_codes_cleanup_moves_the_history_start(env, p
     else:
         assert coverage.history_from == first
         assert coverage.covers(now)
+
+
+def _when(*args) -> float:
+    return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+
+# A subscription that renews on the 3rd at 06:00 UTC.
+_RENEWS_ON_THE_3RD = _when(2025, 6, 3, 6)
+
+
+def _append(path, sent, msg_id, **usage):
+    """One prompt and its reply at ``sent``, the file's mtime just after them."""
+    _write(path, [_user(sent), _reply(sent + 1, msg_id, **usage)], mode="a")
+    os.utime(path, (sent + 2, sent + 2))
+
+
+def _previous_period(ledger, now):
+    """The previous billing period's figure at ``now``, and the history start."""
+    previous, start, _anchor = token_windows.period_bounds(_RENEWS_ON_THE_3RD, None, now)
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], previous, end=start)], ROSTER)
+    figure = token_windows.Figure(previous, count.sent, count.received, count.complete, start)
+    return figure, ledger.coverage().history_from
+
+
+def test_a_pause_longer_than_the_cleanup_hides_a_previous_period_it_overlaps(env):
+    # A transcript written during the pause may have been deleted unread, so
+    # the history start rises to the cleanup line and a previous period the
+    # pause overlaps falls below 90 % covered; its sums are kept.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 30}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1", inp=4000, out=40)
+    before = _ledger(backup, config, clock=_clock(_when(2026, 12, 20)))
+    assert before.coverage().history_from == _when(2026, 11, 20)
+    later = _when(2027, 1, 21)  # 32 days on
+    figure, history_from = _previous_period(_ledger(backup, config, clock=_clock(later)), later)
+    assert history_from == _when(2026, 12, 22)
+    assert (figure.start, figure.end) == (_when(2026, 12, 3, 6), _when(2027, 1, 3, 6))
+    assert (figure.sent, figure.received, figure.complete) == (4000, 40, False)
+    # 294 of its 744 hours lie at or after the history start: 39.5 %.
+    assert (figure.end - history_from, figure.end - figure.start) == (294 * 3600, 744 * 3600)
+    assert not token_windows.shows_previous(figure, history_from)
+
+
+def test_a_pause_just_longer_than_the_cleanup_hides_a_period_read_in_full_before_it(env):
+    # The ledger records no gaps, only how far back its history reaches: a
+    # previous period read in full before a pause longer than Claude Code's
+    # cleanup period is hidden after it, though no transcript of it was lost.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 30}))
+    path = project / "s.jsonl"
+    for msg_id, sent, scan in (
+        ("m1", _when(2026, 11, 25, 12), _when(2026, 12, 1)),
+        ("m2", _when(2026, 12, 10, 12), _when(2026, 12, 25)),
+        ("m3", _when(2026, 12, 28, 12), _when(2027, 1, 3, 12)),
+    ):
+        _append(path, sent, msg_id, inp=1000, out=10)
+        ledger = _ledger(backup, config, clock=_clock(scan))
+    figure, history_from = _previous_period(ledger, _when(2027, 1, 3, 12))
+    assert (figure.start, figure.end) == (_when(2026, 12, 3, 6), _when(2027, 1, 3, 6))
+    assert (figure.sent, figure.received, figure.complete) == (2000, 20, True)
+    assert history_from == _when(2026, 11, 1)
+    assert token_windows.shows_previous(figure, history_from)
+    later = _when(2027, 2, 3, 1)  # 30 days 13 hours after the last scan
+    figure, history_from = _previous_period(_ledger(backup, config, clock=_clock(later)), later)
+    assert (figure.start, figure.end) == (_when(2026, 12, 3, 6), _when(2027, 1, 3, 6))
+    assert (figure.sent, figure.received, figure.complete) == (2000, 20, False)
+    assert history_from == _when(2027, 1, 4, 1)
+    assert not token_windows.shows_previous(figure, history_from)
 
 
 def test_the_hourly_sums_are_kept_for_a_year_of_billing_periods():

@@ -126,14 +126,14 @@ def _settled(led: tokens.Ledger, t0: float) -> dict[str, tuple[float, int, int, 
 # -- L1: an independent recount ---------------------------------------------
 
 
-def _oracle_requests(led: tokens.Ledger, t0: float) -> dict[str, list]:
+def _oracle_requests(led: tokens.Ledger, t0: float, since: float | None = None) -> dict[str, list]:
     """A second reading of the same bytes, with none of the ledger's code:
     msg id -> [sent_ts, sent, output, model], by the documented rules (send
     time from the previous record, retries, dedupe by earliest send time and
     largest output). Each file is read up to the offset the ledger recorded.
     As in the ledger's one read, copies sent before the history start are
     never seen, the rest are merged, and only then does a request sent
-    before the fold line leave the raw rows."""
+    before ``since`` (the fold line unless given) leave the raw rows."""
     projects = Path(os.path.realpath(_claude_dir())) / "projects"
     found: dict[str, list] = {}
     for path in projects.rglob("*.jsonl"):
@@ -180,7 +180,8 @@ def _oracle_requests(led: tokens.Ledger, t0: float) -> dict[str, list]:
                             seen[2] = max(seen[2], out)
                             seen[4] = min(seen[4], ts)
             prev = ts
-    return {k: v for k, v in found.items() if v[0] >= led._ingest_from and v[4] <= t0 - SETTLE_S}
+    since = led._ingest_from if since is None else since
+    return {k: v for k, v in found.items() if v[0] >= since and v[4] <= t0 - SETTLE_S}
 
 
 def test_l1_the_ledger_matches_an_independent_recount(ledger, t0, roster):
@@ -627,3 +628,41 @@ def test_l9_the_move_to_the_fork_file_and_the_first_fold_keep_every_figure(tmp_p
           f"{len(unsplit)} unsplit cells, {sum(len(w) for w in reloaded._windows.values())} windows; "
           f"load {load_s:.2f}s, fold {fold_s:.2f}s, save {save_s:.2f}s; "
           f"{mb_before:.1f} MB -> {reloaded.cache_path.stat().st_size / 1e6:.1f} MB")
+
+
+# -- L10: the previous billing period, recounted --------------------------------
+
+
+def test_l10_the_previous_period_matches_a_recount_inside_the_transcript_window(ledger, roster, t0):
+    plans_path = _data_dir() / "cache" / "subscription_plans.json"
+    plans = json.loads(plans_path.read_text(encoding="utf-8")) if plans_path.exists() else {}
+    billing_day = settings.load_token_settings(_data_dir()).billing_day
+    history = ledger._history_from
+    oracle = _oracle_requests(ledger, t0, since=history)
+    timeline = ledger._timeline(roster)
+    slots, spans = [], []
+    for slot, tag in roster.tags().items():
+        before, start, _anchor = token_windows.period_bounds(
+            subscription.billing_anchor(plans.get(roster.slots[slot])), billing_day, t0
+        )
+        low = max(before, history)
+        if low >= start or start > t0 - SETTLE_S:
+            continue  # nothing of it inside the window, or it ended too recently to be settled
+        slots.append((slot, tag, before, start, low))
+        spans += [tokens.Span(tag, low, end=start), tokens.Span(tag, before, end=start),
+                  tokens.Span(tag, start), tokens.Span(tag, before)]
+    assert slots, "no previous period reaches into the transcript window"
+    counts = ledger.span_totals(spans, roster)
+    whole_periods = 0
+    for k, (slot, tag, before, start, low) in enumerate(slots):
+        inside, previous, current, since = counts[4 * k: 4 * k + 4]
+        recount = [(v[1], v[2]) for v in oracle.values() if low <= v[0] < start and timeline.at(v[0]) == tag]
+        assert (inside.sent, inside.received) == (sum(r[0] for r in recount), sum(r[1] for r in recount)), (
+            f"slot {slot}: the ledger and the recount differ")
+        assert previous.complete == (before >= history), f"slot {slot}: complete"
+        assert (previous.sent + current.sent, previous.received + current.received) == (
+            since.sent, since.received), f"slot {slot}: the two periods do not add up"
+        whole_periods += before >= history
+    print(f"\nL10: {len(slots)} of {len(roster.slots)} slots have a previous period inside the transcript "
+          f"window ({whole_periods} wholly inside); {sum(c.sent for c in counts[0::4])} tokens sent there, "
+          f"recounted equal")
