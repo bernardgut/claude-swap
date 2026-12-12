@@ -7,7 +7,7 @@
      ├ 5h:      0%   ↑   1.2M ↓   3.4k
      ├ 7d:     93%   ↑   2.9G ↓  11.4M   resets 15:00         in 1h 0m
      ├ Fable: 100%   ↑   1.1G ↓   4.2M   resets 15:00         in 1h 0m  (!)
-     └ login:                            expires Dec 8 07:09   in 6d 17h
+     └ login:                           expires Dec 8 07:09   in 6d 17h
 ```
 
 ## What the figures mean
