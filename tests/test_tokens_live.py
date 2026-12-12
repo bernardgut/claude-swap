@@ -450,7 +450,8 @@ def _v3_totals(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> li
     """What the version 3 build summed over each span of a version 3 file:
     rows credited by its stored account changes, its hourly sums for a span
     without a model filter that starts before ingestFrom, and such a span
-    with a filter incomplete."""
+    with a filter incomplete. A span's end leaves out the rows sent at or
+    after it and the hours from the one that holds it, as span_totals does."""
     events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
     timeline = tokens._build_timeline(events, roster)
     by_tag: dict[str, list[tokens._Request]] = {}
@@ -463,7 +464,8 @@ def _v3_totals(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> li
     for span in spans:
         count = tokens.Count()
         for request in by_tag.get(span.tag, ()):
-            if request.sent_ts >= span.start and (span.fragment is None or span.fragment in (request.model or "")):
+            if (request.sent_ts >= span.start and (span.end is None or request.sent_ts < span.end)
+                    and (span.fragment is None or span.fragment in (request.model or ""))):
                 count.sent += request.sent
                 count.received += request.output_tokens
         if span.start < raw["ingestFrom"]:
@@ -471,8 +473,9 @@ def _v3_totals(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> li
                 count.complete = False
             else:
                 start_key = tokens._hour_key(span.start)
+                end_key = tokens._hour_key(span.end) if span.end is not None else None
                 for key, (sent, received) in (raw["hours"].get(span.tag) or {}).items():
-                    if key >= start_key:
+                    if key >= start_key and (end_key is None or key < end_key):
                         count.sent += sent
                         count.received += received
         count.complete = count.complete and coverage.covers(span.start)

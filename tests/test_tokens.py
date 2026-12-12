@@ -8,6 +8,7 @@ import itertools
 import json
 import logging
 import os
+import random
 import sys
 import threading
 import time
@@ -1292,6 +1293,60 @@ def test_span_totals_by_window_and_model(env):
     ]
 
 
+def test_a_request_sent_at_the_end_belongs_to_the_next_span(env):
+    backup, config, project = env
+    # Whole seconds, so each stamp parses back to exactly the time written.
+    now = float(int(time.time()))
+    end = now - 1000
+    _write(project / "s.jsonl", [
+        _user(end - 1), _reply(end, "m1", inp=10, out=1),
+        _tool_result(end), _reply(end + 1, "m2", inp=200, out=20),
+    ])
+    tag = ROSTER.tags()["1"]
+    counts = _ledger(backup, config, clock=_clock(now)).span_totals([
+        tokens.Span(tag, end - 100, end=end), tokens.Span(tag, end), tokens.Span(tag, end - 100),
+        # An empty span sums nothing.
+        tokens.Span(tag, end, end=end),
+    ], ROSTER)
+    assert [(c.sent, c.received, c.complete) for c in counts] == [
+        (10, 1, True), (200, 20, True), (210, 21, True), (0, 0, True),
+    ]
+
+
+def test_an_end_does_not_make_a_span_complete(env, monkeypatch):
+    # An unread file can hold requests from any time before it was last
+    # written, and nothing before the history start was ever read, so a span
+    # that starts before either is incomplete wherever it ends.
+    backup, config, project = env
+    now = float(int(time.time()))
+    path = project / "s.jsonl"
+    _write(path, [_user(now - 3 * DAY), _reply(now - 3 * DAY + 1, "m1", inp=10)])
+    os.utime(path, (now - 2 * DAY, now - 2 * DAY))
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic(), force=True)
+    assert ledger.coverage().pending_until == now - 2 * DAY
+    tag = ROSTER.tags()["1"]
+    unread = tokens.Span(tag, now - 4 * DAY, end=now - 3 * DAY + 3600)
+    straddle = tokens.Span(tag, now - 4 * DAY, end=now - DAY)
+    counts = ledger.span_totals([unread, straddle], ROSTER)
+    assert [(c.sent, c.complete) for c in counts] == [(0, False), (0, False)]
+    ledger.refresh(ROSTER, force=True)
+    counts = ledger.span_totals([unread, straddle], ROSTER)
+    assert [(c.sent, c.complete) for c in counts] == [(10, True), (10, True)]
+    history_from = ledger.coverage().history_from
+    counts = ledger.span_totals([
+        tokens.Span(tag, history_from - 2 * DAY, end=history_from - DAY),
+        tokens.Span(tag, history_from - DAY, end=history_from),
+        tokens.Span(tag, history_from, end=history_from + DAY),
+        tokens.Span(tag, history_from - DAY, end=history_from + DAY),
+    ], ROSTER)
+    assert [c.complete for c in counts] == [False, False, True, False]
+
+
 @pytest.mark.parametrize("damage", [
     {"files": ["oops"]},
     {"prompts": {"p": None}},
@@ -1620,6 +1675,30 @@ def test_folded_hours_keep_each_model_and_its_four_counts(env):
     assert (every.sent, every.received, every.complete) == (342, 4009, True)
 
 
+def test_an_hourly_sum_on_the_end_hour_belongs_to_the_next_span(env):
+    backup, config, project = env
+    now = float(int(time.time()))
+    hour = tokens._floor_hour(now - 20 * DAY)
+    _write(project / "s.jsonl", [
+        _user(hour - 60), _reply(hour - 59, "m1", inp=1, out=1),
+        _user(hour), _reply(hour + 1, "m2", inp=20, out=2),
+        _user(hour + 60), _reply(hour + 61, "m3", inp=300, out=3),
+    ])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    assert sorted(ledger._hours[tag]) == [tokens._hour_key(hour - 3600), tokens._hour_key(hour)]
+    counts = ledger.span_totals([
+        tokens.Span(tag, hour - 3600, end=hour), tokens.Span(tag, hour), tokens.Span(tag, hour - 3600),
+        # An end inside a folded hour leaves that hour to the span that starts there.
+        tokens.Span(tag, hour - 3600, end=hour + 1800), tokens.Span(tag, hour + 1800),
+        # So does an end in the hour that holds the start, and an empty span sums nothing.
+        tokens.Span(tag, hour + 600, end=hour + 1800), tokens.Span(tag, hour + 1800, end=hour - 1800),
+    ], ROSTER)
+    assert [(c.sent, c.received, c.complete) for c in counts] == [
+        (1, 1, True), (320, 5, True), (321, 6, True), (1, 1, True), (320, 5, True), (0, 0, True), (0, 0, True),
+    ]
+
+
 def test_unsplit_hours_count_in_totals_and_leave_model_sums_incomplete(env):
     backup, config, project = env
     now = time.time()
@@ -1635,6 +1714,26 @@ def test_unsplit_hours_count_in_totals_and_leave_model_sums_incomplete(env):
     assert (every.sent, every.complete) == (1010, True)
     assert (fable.sent, fable.complete) == (10, False)
     assert (later.sent, later.complete) == (10, True)
+
+
+def test_an_unsplit_hour_on_the_end_hour_belongs_to_the_next_span(env):
+    backup, config, project = env
+    now = float(int(time.time()))
+    at = now - 3 * DAY
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, out=7)])
+    ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
+    tag = ROSTER.tags()["1"]
+    cut = ingest - 2 * 3600
+    hours = {tokens._hour_key(cut - 3600): [1000, 7], tokens._hour_key(cut): [50000, 3]}
+    _as_version_3(backup, {tag: hours}, history_from=ingest - DAY)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    counts = ledger.span_totals([
+        tokens.Span(tag, ingest - DAY, end=cut), tokens.Span(tag, cut), tokens.Span(tag, ingest - DAY),
+        tokens.Span(tag, ingest - DAY, end=cut + 1800), tokens.Span(tag, cut + 1800),
+    ], ROSTER)
+    assert [(c.sent, c.received, c.complete) for c in counts] == [
+        (1000, 7, True), (50010, 10, True), (51010, 17, True), (1000, 7, True), (50010, 10, True),
+    ]
 
 
 def test_a_first_build_keeps_every_hour_by_model(env):
@@ -1946,6 +2045,74 @@ def test_a_request_sent_on_the_fold_line_is_counted_once(env):
     [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
     assert count.sent == 42
     assert [r.msg_id for r in ledger._requests] == ["m1"]  # not older than the line: kept one by one
+
+
+def test_closed_spans_equal_a_recount_and_add_up_to_the_open_span(env):
+    # 240 seeded requests over 50 days (about 100 kB) under a 60-day cleanup:
+    # folded hours, unsplit ones and raw rows, on three accounts. At whole-hour
+    # bounds a recount of the requests splits exactly where the hourly sums do.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 60}))
+    now = float(int(time.time()))
+    rng = random.Random(14)
+    tags = ROSTER.tags()
+    first, second = now - 31 * DAY + 1234, now - 3 * DAY + 567
+    _log_switches(backup, (first, "1", "2"), (second, "2", "3"))
+    requests, records = [], []
+    for i, offset in enumerate(sorted(rng.sample(range(0, 50 * DAY, 3), 240))):
+        sent = now - 50 * DAY + offset
+        tag = tags["1" if sent < first else "2" if sent < second else "3"]
+        model = rng.choice(["claude-opus-5-5", "claude-fable-5-1"])
+        inp, read, write, out = (rng.randrange(1, 1000), rng.randrange(5000), rng.randrange(500),
+                                 rng.randrange(1, 300))
+        requests.append((sent, tag, model, inp + read + write, out))
+        records += [_user(sent, f"p{i}"), _reply(sent + 1, f"m{i}", inp=inp, cache_read=read,
+                                                 cache_write=write, out=out, model=model)]
+    assert sum(len(json.dumps(r, separators=(",", ":"))) + 1 for r in records) < 200_000
+    ingest, split = tokens._floor_hour(now - tokens.RETENTION_S), tokens._floor_hour(now - 40 * DAY)
+    bounds = sorted({ingest, split} | {tokens._floor_hour(now - rng.randrange(52 * DAY)) for _ in range(21)})
+    pairs = list(itertools.combinations(bounds, 2))
+    assert len(pairs) <= 300
+    _write(project / "s.jsonl", records)
+    built = _ledger(backup, config, clock=_clock(now))
+    assert built.coverage().ingest_from == ingest and built._requests and built._hours
+    # Slot 1's hours before the split keep only sent and received, as a version 3 ledger left them.
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    cells, unsplit = raw["hours"][tags["1"]], {}
+    for key in [key for key in cells if key < tokens._hour_key(split)]:
+        models = cells.pop(key).values()
+        unsplit[key] = [sum(m[0] + m[1] + m[2] for m in models), sum(m[3] for m in models)]
+    raw.update(unsplit={tags["1"]: unsplit}, modelsFrom=split)
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger._unsplit[tags["1"]] and ledger.coverage().models_from == split
+
+    def recount(span):
+        """Sum the generated requests inside ``span``; an unsplit hour holds no model."""
+        sums = [0, 0]
+        for sent, tag, model, size, out in requests:
+            if tag != span.tag or sent < span.start or (span.end is not None and sent >= span.end):
+                continue
+            unsplit_hour = tag == tags["1"] and sent < split
+            if span.fragment is not None and (unsplit_hour or span.fragment not in model):
+                continue
+            sums[0] += size
+            sums[1] += out
+        return tuple(sums)
+
+    keys = [(tag, fragment) for tag in tags.values() for fragment in (None, "fable")]
+    spans = [tokens.Span(tag, start, fragment, end) for start, end in [*pairs, *((b, None) for b in bounds)]
+             for tag, fragment in keys]
+    got = {}
+    for span, count in zip(spans, ledger.span_totals(spans, ROSTER)):
+        assert (count.sent, count.received) == recount(span), span
+        assert count.complete == (span.fragment is None or span.start >= split), span
+        got[span] = (count.sent, count.received)
+    for a, b in pairs:
+        for tag, fragment in keys:
+            closed, rest = got[tokens.Span(tag, a, fragment, b)], got[tokens.Span(tag, b, fragment)]
+            assert (closed[0] + rest[0], closed[1] + rest[1]) == got[tokens.Span(tag, a, fragment)]
 
 
 def test_no_window_is_stored_until_five_quiet_hours_are_known():
