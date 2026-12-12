@@ -31,7 +31,8 @@ def _usage() -> dict:
 
 class TestTokenCellText:
     def test_is_always_the_cell_width(self):
-        for cell in (TokenCell(1_200_000, 3400), TokenCell(4_100_000_000, 18_900_000, False), BLANK_CELL):
+        for cell in (TokenCell(1_200_000, 3400), TokenCell(4_100_000_000, 18_900_000, False),
+                     TokenCell(999_950_000, 999_950), BLANK_CELL):
             assert len(token_cell_text(cell)) == TOKEN_CELL_WIDTH
 
     def test_arrows_and_figures(self):

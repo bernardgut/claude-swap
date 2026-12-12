@@ -1397,6 +1397,8 @@ def test_the_save_reserve_grows_with_the_rows_to_write(env):
 
 @pytest.mark.parametrize("n, text", [
     (812, "812"), (45_200, "45.2k"), (1_234_567, "1.2M"), (2_940_000_000, "2.9G"),
+    (0, "0"), (999, "999"), (1_000, "1.0k"), (999_949, "999.9k"), (999_950, "1.0M"),
+    (999_949_999, "999.9M"), (999_950_000, "1.0G"),
 ])
 def test_human(n, text):
     assert tokens.human(n) == text
