@@ -34,7 +34,7 @@ from claude_swap.exceptions import (
 from claude_swap import oauth, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
-    token_scan_to_json,
+    token_payload_fields,
     tokens_to_json,
     SCHEMA_VERSION,
     USAGE_API_KEY,
@@ -7651,8 +7651,7 @@ class ClaudeAccountSwitcher:
             "activeAccountNumber": active_num,
             "accounts": accounts,
         }
-        if tokens is not None and tokens.coverage is not None:
-            payload["tokenScan"] = token_scan_to_json(tokens.coverage)
+        payload.update(token_payload_fields(tokens.coverage if tokens is not None else None))
         # Additive fields (absent when clean) — never printed warnings; the
         # JSON contract keeps stdout a single machine-readable object.
         dup_warnings = self._duplicate_account_warnings(accounts_info)
@@ -7954,8 +7953,7 @@ class ClaudeAccountSwitcher:
             "active": active,
             "totalManagedAccounts": len(data.get("accounts", {})),
         }
-        if tokens is not None and tokens.coverage is not None:
-            payload["tokenScan"] = token_scan_to_json(tokens.coverage)
+        payload.update(token_payload_fields(tokens.coverage if tokens is not None else None))
         self._finish_token_scan(refresh)
         return payload
 

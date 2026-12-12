@@ -161,5 +161,6 @@
     "complete": true,
     "pendingUntil": null,
     "historyFrom": "2026-11-10T08:00:00Z"
-  }
+  },
+  "accountsEstimated": true
 }

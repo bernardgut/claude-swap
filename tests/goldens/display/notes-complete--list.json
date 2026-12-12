@@ -4,6 +4,7 @@
     "activeAccountNumber",
     "accounts",
     "tokenScan",
+    "accountsEstimated",
     "lockstepUsageWarnings"
   ],
   "tokenScan": {

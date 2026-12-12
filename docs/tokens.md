@@ -20,9 +20,11 @@
 
 ## Which account a request is charged to
 
-Each request is credited to the account that was active when it was sent, taken from the account changes cswap logs (switches, forced activations, a `cswap add` or credential update of the login Claude Code is using, and the swaps, moves, removals and additions that renumber slots). A request already in flight when a switch lands stays with the account that sent it. Requests sent within a minute after a switch are the ones whose account rests on Claude Code having picked up the new login at once; `cswap tokens` lists their share.
+Which account paid for a request is an estimate. Each request is credited to the account that was active when it was sent, taken from the account changes cswap logs (switches, forced activations, a `cswap add` or credential update of the login Claude Code is using, and the swaps, moves, removals and additions that renumber slots). A request already in flight when a switch lands stays with the account that sent it. Requests sent within a minute after a switch are the ones whose account rests on Claude Code having picked up the new login at once; `cswap tokens` lists their share.
 
 This is the one known limitation. A running Claude Code, the VS Code extension in particular, can keep using the login it started with for longer than that minute; measured on one machine during a fast auto-switch rotation, requests from several hours were credited to an account whose own usage reading showed no open window. Where the server's percentage and the local figure disagree, the server is right about who paid.
+
+Only the split between accounts is estimated: every request is counted once, on one account. `cswap list` and `cswap status` print no note; their `--json` carries `accountsEstimated: true`. A figure's `complete: true` means every transcript its span needs was read, not that each request's account is right.
 
 ## The first run reads in slices
 

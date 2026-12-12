@@ -922,6 +922,14 @@ class TestTokenFields:
         assert row["tokens"]["anchor"] == "subscription"
         assert "usage" in row  # the usage object is untouched
 
+    def test_token_payload_fields_go_with_the_figures(self):
+        from claude_swap.tokens import Coverage
+
+        assert json_output.token_payload_fields(None) == {}
+        fields = json_output.token_payload_fields(Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0))
+        assert list(fields) == ["tokenScan", "accountsEstimated"]
+        assert fields["accountsEstimated"] is True
+
     def test_token_scan_to_json(self):
         from claude_swap.tokens import Coverage
 

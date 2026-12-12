@@ -3,7 +3,8 @@
     "schemaVersion",
     "activeAccountNumber",
     "accounts",
-    "tokenScan"
+    "tokenScan",
+    "accountsEstimated"
   ],
   "tokenScan": {
     "scannedAt": "2026-12-10T08:40:00Z",

@@ -436,6 +436,16 @@ def token_scan_to_json(coverage) -> dict:
     }
 
 
+def token_payload_fields(coverage) -> dict:
+    """The additive payload fields that go with ``tokens`` rows: ``tokenScan``
+    (:func:`token_scan_to_json`) and ``accountsEstimated``, true because which
+    account paid for each request is estimated from the account changes
+    cswap logs (docs/tokens.md). Empty when no figures were computed."""
+    if coverage is None:
+        return {}
+    return {"tokenScan": token_scan_to_json(coverage), "accountsEstimated": True}
+
+
 def tokens_report_to_json(hours: float, totals: dict, prompts: list, coverage=None) -> dict:
     """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
     out = {

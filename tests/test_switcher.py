@@ -16515,6 +16515,19 @@ class TestTokenFigures:
         assert payload["tokenScan"]["complete"] is True
         assert "tokens" not in payload["accounts"][1]["usage"]
 
+    def test_list_and_status_json_say_the_account_split_is_an_estimate(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now):
+            assert switcher.list_accounts(json_output=True)["accountsEstimated"] is True
+            assert switcher.status(json_output=True)["accountsEstimated"] is True
+            set_setting(switcher.backup_dir, "tokens.show", "false")
+            payload = switcher.list_accounts(json_output=True)
+        assert "accountsEstimated" not in payload and "tokenScan" not in payload
+
     def test_status_shows_the_active_account_figures(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
