@@ -1234,6 +1234,106 @@ def test_span_totals_by_window_and_model(env):
     ]
 
 
+@pytest.mark.parametrize("damage", [
+    {"files": ["oops"]},
+    {"prompts": {"p": None}},
+    {"prompts": {"p": ["x", "s", "proj"], "q": [1.0, "s", "proj"]}},
+    {"requests": [["x"] * 10]},
+    {"events": [["2026-12-01 10:00:00,000", "switch", None, "1", None, "x"],
+                ["2026-12-01 10:00:01,000", "switch", None, "1", None, 1.0]]},
+    {"events": [["2026-12-01 10:00:00,000", ["switch"], None, "1", None, 1.0]]},
+    {"requests": [[1.0, -1e300, "s", None, "m", "x", 1, 0, 0, 1]]},
+    {"events": [["2026-12-01 10:00:00,000", "switch", None, "1", None, float("nan")]]},
+    {"prompts": {"p": [float("inf"), "s", "proj"]}},
+    {"files": {"k": {"off": 0, "prev": float("nan")}}},
+    {"hours": {"t": {"2026-13-01T00": [1, 1]}}},
+    {"hours": {"t": {"2026-12-01T00": [10**400, 1]}}},
+    {"hours": {"t": None}},
+    {"scannedAt": "x"},
+    {"ingestFrom": "x"},
+    {"historyFrom": "x"},
+    {"pendingBytes": "x"},
+], ids=["files", "prompt-none", "prompt-time", "request", "event-time", "event-kind",
+        "request-time-range", "event-time-nan", "prompt-time-inf", "file-prev-nan", "hours-key",
+        "hours-count-huge", "hours", "scanned-at", "ingest-from", "history-from", "pending-bytes"])
+def test_a_damaged_cache_entry_is_dropped_and_the_ledger_reads_on(env, damage, caplog):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache.parent.mkdir()
+    base = {"version": tokens.CACHE_VERSION, "files": {}, "requests": [], "prompts": {},
+            "events": [], "hours": {}}
+    cache.write_text(json.dumps({**base, **damage}), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER)  # not forced, as a list runs it
+    assert [p.sent for p in ledger.prompts()] == [42]
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], now - 3600)], ROSTER)
+    assert count.sent == 42
+    assert "refresh failed" not in caplog.text
+
+
+def test_a_damaged_read_state_is_dropped_and_the_file_read_again_without_counting_twice(env, caplog):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    _ledger(backup, config)
+    cache = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    for info in raw["files"].values():
+        info["off"] = "x"
+    raw["scannedAt"] = None
+    cache.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER)
+    assert [p.sent for p in ledger.prompts()] == [42]
+    assert "refresh failed" not in caplog.text
+
+
+@pytest.mark.parametrize("lost", ["request", "cell"])
+def test_a_dropped_request_or_hourly_sum_leaves_the_figures_before_it_incomplete(env, monkeypatch, lost):
+    # Such a row exists nowhere else, so a figure that would have counted it
+    # is a lower bound from then on.
+    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100),
+                                 _user(now - 10), _reply(now - 9, "m2", inp=1)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().covers(now - 25 * DAY)
+    cache = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    if lost == "request":
+        raw["requests"][0][7] = "x"
+    else:
+        [cells] = raw["hours"].values()
+        cells[next(iter(cells))] = None
+    cache.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert reloaded.coverage().history_from == cache.stat().st_mtime
+    assert not reloaded.coverage().covers(now - 25 * DAY)
+
+
+def test_a_saved_ledger_loads_back_whole(env, monkeypatch):
+    # Every structure the ledger saves must pass its own checks on load, or
+    # the next save would drop it for good.
+    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _log_lines(backup, (old - 100, "Switched from account 1 to 2"),
+               (now - 50, "Moved slot: 2 (two@x) -> 3"))
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100),
+                                 _user(now - 10), _reply(now - 9, "m2", inp=1)])
+    saved = _ledger(backup, config, clock=_clock(now))
+    assert saved._hours and saved._requests and saved._events
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    for name in ("_requests", "_hours", "_files", "_prompts", "_events"):
+        assert getattr(loaded, name) == getattr(saved, name), name
+    assert loaded.coverage() == saved.coverage()
+
+
 def test_a_cache_from_an_older_version_is_rebuilt(env):
     backup, config, project = env
     now = time.time()

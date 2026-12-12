@@ -7500,17 +7500,22 @@ class ClaudeAccountSwitcher:
 
     def _start_token_scan(self, roster: token_ledger.Roster) -> token_ledger.Refresh | None:
         """Start reading the transcripts in a thread while usage is collected.
-        None when the figures are off (``tokens.show``) or Claude Code has no
-        transcripts here, so such a run pays nothing. The ledger's paths are
-        resolved here, on the calling thread."""
+        None when the figures are off (``tokens.show``), Claude Code has no
+        transcripts here, or the ledger cannot be opened, so such a run pays
+        nothing and the view goes on. The ledger's paths are resolved here, on
+        the calling thread."""
         if not load_token_settings(self.backup_dir).show:
             return None
         if not token_ledger.transcripts_present():
             return None
-        ledger = token_ledger.ledger_for(self.backup_dir)
-        return token_ledger.start_refresh(
-            ledger, roster, token_ledger.deadline_for(self._started_at)
-        )
+        try:
+            ledger = token_ledger.ledger_for(self.backup_dir)
+            return token_ledger.start_refresh(
+                ledger, roster, token_ledger.deadline_for(self._started_at)
+            )
+        except Exception:
+            self._logger.debug("Token ledger unavailable", exc_info=True)
+            return None
 
     def _token_counts(
         self,

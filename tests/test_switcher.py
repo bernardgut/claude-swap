@@ -16340,6 +16340,31 @@ class TestTokenFigures:
         assert "↑" not in out and "since" not in out
         assert not (switcher.backup_dir / "cache" / "tokens_ledger.json").exists()
 
+    def test_a_damaged_ledger_cache_does_not_stop_the_list(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        cache = switcher.backup_dir / "cache" / "tokens_ledger.json"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"version": 3, "prompts": {"p": None}}), encoding="utf-8")
+        with self._patched(switcher, now):
+            switcher.list_accounts()
+        assert "· ↑2.1k ↓30 since" in capsys.readouterr().out
+
+    def test_a_ledger_that_cannot_be_opened_does_not_stop_the_list(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now), \
+             patch("claude_swap.tokens.ledger_for", side_effect=OSError("unreadable")):
+            switcher.list_accounts()
+        out = capsys.readouterr().out
+        assert "├ 5h:" in out and "↑" not in out
+
     def test_a_refresh_that_runs_late_is_skipped_and_said_so(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):

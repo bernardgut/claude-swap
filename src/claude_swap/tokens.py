@@ -517,6 +517,85 @@ def _token_count(value: object) -> int | None:
     return None
 
 
+# What a stored ledger's entries may hold (Ledger._load_cache). The checks are
+# exact type tests, so a bool is not a count, and they run once per row.
+_EVENT_KINDS = frozenset({"switch", "update", "swap", "move", "remove", "addlive", "add"})
+# "YYYY-MM-DDTHH" with a month, day and hour that can exist.
+_HOUR_KEY = re.compile(r"\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3])")
+_NUMBER_TYPES = (int, float)
+_TEXT_OR_NONE = (str, type(None))
+# The last second a datetime spells, 9999-12-31 23:59:59 UTC.
+_MAX_TIME = 253402300799.0
+
+
+def _is_count_type(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_COUNT
+
+
+def _is_time(value: object) -> bool:
+    """Whether a stored value is a Unix time a datetime can spell (no NaN)."""
+    return type(value) in _NUMBER_TYPES and 0 <= value <= _MAX_TIME
+
+
+def _valid_request(row: object) -> bool:
+    """Whether a stored request row has the fields of :class:`_Request`."""
+    return (
+        type(row) is list
+        and len(row) == 10
+        and _is_time(row[0])
+        and _is_time(row[1])
+        and type(row[2]) is str
+        and all(type(value) in _TEXT_OR_NONE for value in row[3:6])
+        and all(_is_count_type(value) for value in row[6:10])
+    )
+
+
+def _valid_event(row: object) -> bool:
+    """Whether a stored account event has the fields of :class:`_Event`."""
+    return (
+        type(row) is list
+        and len(row) == 6
+        and type(row[0]) is str
+        and type(row[1]) is str
+        and row[1] in _EVENT_KINDS
+        and all(type(value) in _TEXT_OR_NONE for value in row[2:5])
+        and _is_time(row[5])
+    )
+
+
+def _valid_file(info: object) -> bool:
+    """Whether a stored file entry can be read on from (``ino`` is only compared)."""
+    return (
+        type(info) is dict
+        and _is_count_type(info.get("off"))
+        and type(info.get("n", 0)) is int
+        and type(info.get("last")) in _TEXT_OR_NONE
+        and (info.get("prev") is None or _is_time(info["prev"]))
+    )
+
+
+def _valid_prompt(meta: object) -> bool:
+    """Whether a stored prompt is ``[time, session, project]``."""
+    return (
+        type(meta) is list
+        and len(meta) == 3
+        and _is_time(meta[0])
+        and type(meta[1]) is str
+        and type(meta[2]) is str
+    )
+
+
+def _valid_cell(key: object, cell: object) -> bool:
+    """Whether a stored hourly sum is ``"YYYY-MM-DDTHH": [sent, received]``."""
+    return (
+        type(key) is str
+        and _HOUR_KEY.fullmatch(key) is not None
+        and type(cell) is list
+        and len(cell) == 2
+        and all(_is_count_type(value) for value in cell)
+    )
+
+
 def _file_key(path: Path) -> str:
     """The cache's name for a transcript: a hash of its path, never the path.
 
@@ -742,39 +821,74 @@ class Ledger:
     # -- on-disk cache ----------------------------------------------------
 
     def _load_cache(self) -> None:
-        """Load the previous run's ledger. Anything unreadable starts empty."""
+        """Load the previous run's ledger, leaving out what is damaged.
+
+        Anything unreadable starts empty. Within a readable file, an entry of
+        the wrong shape is dropped. A file entry, prompt or account event costs
+        nothing to lose: the next scan reads it again (the transcript from byte
+        0, counted once by message id; the event from the log while its line
+        is there). A request row or hourly sum exists nowhere else, so when one
+        is dropped ``historyFrom`` moves to the file's last save, and every
+        figure whose span began before it is a lower bound instead of a
+        silently low number. The scan-state numbers are all or nothing: if one
+        is damaged, the ledger forgets how far it read, as before its first
+        walk.
+        """
         try:
             stat = self.cache_path.stat()
             raw = json.loads(self.cache_path.read_bytes())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return
         self._cache_mtime_ns = stat.st_mtime_ns
         if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION:
             return
-        self._scanned_at = raw.get("scannedAt")
-        self._ingest_from = float(raw.get("ingestFrom") or 0.0)
-        self._history_from = raw.get("historyFrom")
-        self._pending_until = raw.get("pendingUntil")
-        self._pending_bytes = int(raw.get("pendingBytes") or 0)
-        self._files = raw.get("files") or {}
-        self._prompts = raw.get("prompts") or {}
-        self._hours = raw.get("hours") or {}
-        requests = []
-        for row in raw.get("requests") or []:
-            try:
-                requests.append(_Request(*row))
-            except TypeError:
-                continue  # wrong length: a damaged row, skip it
-        self._requests = requests
-        events = []
-        for row in raw.get("events") or []:
-            try:
-                events.append(_Event(*row))
-            except TypeError:
-                continue
+        rows = raw.get("requests") or []
+        if not isinstance(rows, list):
+            rows = [rows]
+        self._requests = [_Request(*row) for row in rows if _valid_request(row)]
+        lost = len(self._requests) < len(rows)
+        self._hours = {}
+        for tag, cells in _dict_or_empty(raw.get("hours")).items():
+            kept = {key: cell for key, cell in _dict_or_empty(cells).items() if _valid_cell(key, cell)}
+            lost = lost or not isinstance(cells, dict) or len(kept) < len(cells)
+            if kept:
+                self._hours[tag] = kept
+        self._files = {
+            key: info for key, info in _dict_or_empty(raw.get("files")).items() if _valid_file(info)
+        }
+        self._prompts = {
+            key: meta for key, meta in _dict_or_empty(raw.get("prompts")).items() if _valid_prompt(meta)
+        }
+        events = raw.get("events") or []
+        events = [_Event(*row) for row in events if _valid_event(row)] if isinstance(events, list) else []
         self._events = sorted(events, key=lambda e: e.ts)
         self._event_keys = {(e.stamp, e.kind, e.a, e.b) for e in self._events}
+        times = [raw.get(key) for key in ("scannedAt", "pendingUntil", "historyFrom", "ingestFrom")]
+        pending = raw.get("pendingBytes") or 0
+        if all(t is None or _is_number(t) for t in times) and type(pending) is int and pending >= 0:
+            self._scanned_at, self._pending_until, self._history_from, ingest = times
+            self._ingest_from = float(ingest or 0.0)
+            self._pending_bytes = pending
+        else:
+            self._scanned_at = self._pending_until = self._history_from = None
+            self._ingest_from = self._after_newest_cell()
+            self._pending_bytes = 0
+        if lost and self._history_from is not None:
+            self._history_from = max(self._history_from, stat.st_mtime)
         self._reindex()
+
+    def _after_newest_cell(self) -> float:
+        """The hour after the newest hourly sum, where request rows begin (0.0
+        when there is none), so a forgotten scan state neither drops nor
+        doubles a request."""
+        keys = [key for cells in self._hours.values() for key in cells]
+        if not keys:
+            return 0.0
+        try:
+            newest = datetime.strptime(max(keys), "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return 0.0
+        return newest.timestamp() + _HOUR_S
 
     def _save_cache(self) -> bool:
         """Write the ledger atomically, readable by this user only.
