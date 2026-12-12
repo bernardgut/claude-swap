@@ -2,9 +2,16 @@
   "keys": [
     "schemaVersion",
     "active",
-    "totalManagedAccounts"
+    "totalManagedAccounts",
+    "tokenScan"
   ],
-  "tokenScan": "(absent)",
+  "tokenScan": {
+    "scannedAt": null,
+    "complete": false,
+    "pendingUntil": null,
+    "historyFrom": null,
+    "skipped": true
+  },
   "rows": [
     {
       "number": 1,

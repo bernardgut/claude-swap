@@ -3,9 +3,16 @@
     "schemaVersion",
     "activeAccountNumber",
     "accounts",
+    "tokenScan",
     "lockstepUsageWarnings"
   ],
-  "tokenScan": "(absent)",
+  "tokenScan": {
+    "scannedAt": null,
+    "complete": false,
+    "pendingUntil": null,
+    "historyFrom": null,
+    "failed": true
+  },
   "rows": [
     {
       "number": 1,

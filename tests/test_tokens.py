@@ -946,6 +946,28 @@ def test_the_refresh_thread_finishes_and_can_be_waited_for(env):
     assert ledger.prompts()[0].calls == 1
 
 
+def test_a_refresh_that_stops_on_an_error_says_so_and_names_only_its_type(env, monkeypatch, caplog):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("/home/someone/.claude/projects/x.jsonl")
+
+    monkeypatch.setattr(tokens.Ledger, "_scan_file", broken)
+    ledger = tokens.Ledger(backup, config_dir=config)
+    assert ledger.refresh(ROSTER, force=True) is False
+    assert "token ledger refresh failed: RuntimeError" in caplog.text and "/home/" not in caplog.text
+    # Nothing it read counts as complete, and the next refresh is not throttled.
+    assert not ledger.coverage().complete
+    assert ledger.refresh(ROSTER) is False
+    refresh = tokens.start_refresh(ledger, ROSTER, None, force=True)
+    assert refresh.wait(10.0) and refresh.failed
+    monkeypatch.undo()
+    refresh = tokens.start_refresh(ledger, ROSTER, None, force=True)
+    assert refresh.wait(10.0) and not refresh.failed
+
+
 def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
     backup, config, project = env
     now = time.time()

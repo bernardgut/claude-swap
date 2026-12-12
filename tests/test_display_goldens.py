@@ -778,6 +778,7 @@ class _NoRead:
     def __init__(self, ledger):
         self.ledger = ledger
         self.deadline = time.monotonic()
+        self.failed = False
 
     def wait(self, timeout):
         return True

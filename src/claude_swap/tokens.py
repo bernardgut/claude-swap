@@ -1309,7 +1309,7 @@ class Ledger:
         deadline: float | None = None,
         cancel: threading.Event | None = None,
         force: bool = False,
-    ) -> None:
+    ) -> bool:
         """Read transcript lines written since the last refresh, within budget.
 
         ``deadline`` is a ``time.monotonic`` instant; reading stops a save
@@ -1319,15 +1319,16 @@ class Ledger:
         :data:`REFRESH_MIN_S` across processes unless ``force`` or the last
         scan left files unread or unlisted. If another thread or process is
         already scanning, returns at once. Never raises: the counts are
-        informational, so a failure is logged and the previous data is kept.
+        informational, so an error is logged and False returned; what the
+        scan read before it is not saved, and the figures are not to be shown.
         """
         self._roster = roster
         if self._foreign:
             return False
         if not self.projects_dir.is_dir():
-            return  # Claude Code never ran here: no lock, no cache file
+            return True  # Claude Code never ran here: no lock, no cache file
         if not self._scan_lock.acquire(blocking=False):
-            return
+            return True
         try:
             self._reload_if_changed()
             now = self.clock()
@@ -1339,10 +1340,10 @@ class Ledger:
                 and 0 <= now - self._scanned_at < REFRESH_MIN_S
             ):
                 self._ingest_events()
-                return
+                return True
             lock = FileLock(self.lock_path, timeout=0)
             if not lock.acquire(timeout=0):
-                return
+                return True
             try:
                 # Another process may have saved between the reload above
                 # and the lock; scanning on the older state would drop that.
@@ -1353,9 +1354,17 @@ class Ledger:
             finally:
                 lock.release()
         except Exception as e:  # noqa: BLE001 - see docstring
-            _logger.warning("token ledger refresh failed: %s", e)
+            _logger.warning("token ledger refresh failed: %s", type(e).__name__)
+            _logger.debug("token ledger refresh failed", exc_info=True)
+            # What the scan read stays in memory, unsaved, as after a cut walk:
+            # nothing before its start counts as complete, and the next
+            # refresh is not throttled.
+            if self._scanned_at is not None:
+                self._pending_until = max(self._pending_until or 0.0, self._scanned_at)
+            return False
         finally:
             self._scan_lock.release()
+        return True
 
     def _scan_all(
         self,
@@ -2044,20 +2053,25 @@ def deadline_for(started: float) -> float:
 
 
 class Refresh:
-    """A refresh running in its own thread (``start_refresh``)."""
+    """A refresh running in its own thread (``start_refresh``). ``failed``
+    turns True when it stopped on an error (:meth:`Ledger.refresh`)."""
 
     def __init__(self, ledger: Ledger, roster: Roster, deadline: float | None, force: bool):
         self.ledger = ledger
         self.deadline = deadline
+        self.failed = False
         self._cancel = threading.Event()
         self._thread = threading.Thread(
-            target=ledger.refresh,
-            args=(roster,),
-            kwargs={"deadline": deadline, "cancel": self._cancel, "force": force},
+            target=self._run,
+            args=(roster, force),
             name="cswap-tokens",
             daemon=True,
         )
         self._thread.start()
+
+    def _run(self, roster: Roster, force: bool) -> None:
+        ok = self.ledger.refresh(roster, deadline=self.deadline, cancel=self._cancel, force=force)
+        self.failed = not ok
 
     def wait(self, timeout: float | None) -> bool:
         """Wait up to ``timeout`` seconds; True once the refresh has finished."""

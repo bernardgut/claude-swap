@@ -16478,8 +16478,11 @@ class TestTokenFigures:
         with self._patched(switcher, now), \
              patch("claude_swap.tokens.ledger_for", side_effect=OSError("unreadable")):
             switcher.list_accounts()
-        out = capsys.readouterr().out
+            out = capsys.readouterr().out
+            payload = switcher.list_accounts(json_output=True)
         assert "├ 5h:" in out and "↑" not in out
+        assert out.count("Token counts failed") == 1
+        assert payload["tokenScan"]["failed"] is True
 
     def test_a_refresh_that_runs_late_is_skipped_and_said_so(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
@@ -16497,6 +16500,72 @@ class TestTokenFigures:
         out = capsys.readouterr().out
         assert "Token counts skipped" in out and "↑" not in out
         late.cancel.assert_called()
+
+    def test_a_failed_count_prints_one_note_and_marks_the_json(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now), \
+             patch("claude_swap.token_windows.account_spans", side_effect=RuntimeError("bug")):
+            switcher.list_accounts()
+            listed = capsys.readouterr().out
+            switcher.status()
+            status = capsys.readouterr().out
+            payloads = [switcher.list_accounts(json_output=True), switcher.status(json_output=True)]
+        note = "Token counts failed: an error stopped them this run (see claude-swap.log)"
+        assert listed.count(note) == 1 and f"\n\n{note}" in listed
+        assert status.count(f"  {note}") == 1
+        assert "↑" not in listed + status
+        failed = {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None, "failed": True}
+        for payload in payloads:
+            assert payload["tokenScan"] == failed and "accountsEstimated" not in payload
+        assert not any("tokens" in row for row in payloads[0]["accounts"])
+        assert "tokens" not in payloads[1]["active"]
+
+    def test_a_read_that_stops_on_an_error_shows_the_failure_and_no_partial_figures(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now), \
+             patch("claude_swap.tokens.Ledger._scan_file", side_effect=RuntimeError("bug")):
+            switcher.list_accounts()
+            out = capsys.readouterr().out
+            payload = switcher.list_accounts(json_output=True)
+        assert out.count("Token counts failed") == 1 and "↑" not in out
+        assert payload["tokenScan"]["failed"] is True
+        assert not any("tokens" in row for row in payload["accounts"])
+
+    def test_a_skipped_count_is_marked_in_the_json(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        late = MagicMock()
+        late.deadline = time.monotonic()
+        late.wait.return_value = False
+        with self._patched(switcher, now), \
+             patch("claude_swap.tokens.start_refresh", return_value=late):
+            switcher._started_at = time.monotonic() - 10  # the budget is spent
+            payloads = [switcher.list_accounts(json_output=True), switcher.status(json_output=True)]
+        skipped = {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None, "skipped": True}
+        for payload in payloads:
+            assert payload["tokenScan"] == skipped
+        assert not any("tokens" in row for row in payloads[0]["accounts"])
+
+    def test_a_complete_count_carries_neither_marker(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now):
+            payload = switcher.list_accounts(json_output=True)
+        assert list(payload["tokenScan"]) == ["scannedAt", "complete", "pendingUntil", "historyFrom"]
 
     def test_list_json_carries_tokens_and_the_scan_state(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -16575,6 +16644,9 @@ class TestTokenFigures:
         reading = Coverage(now, now - 3600, 10, now - 86400, 0.0)
         notes = _token_notes(TokenView({}, reading))
         assert len(notes) == 1 and "still reading" in notes[0]
+        assert _token_notes(TokenView({}, None, failed=True)) == [
+            "Token counts failed: an error stopped them this run (see claude-swap.log)"
+        ]
 
     @pytest.mark.parametrize("window", ["seven_day", "scoped"])
     def test_the_logs_start_note_also_explains_a_window_figure(self, window):

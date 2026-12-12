@@ -419,31 +419,52 @@ def tokens_to_json(account_tokens) -> dict:
     return out
 
 
-def token_scan_to_json(coverage) -> dict:
-    """The additive payload field ``tokenScan`` (``tokens.Coverage``): how far
-    the transcripts have been read. ``complete`` False means figures whose
-    span starts before ``pendingUntil`` are lower bounds; ``historyFrom`` is
-    the earliest time the ledger accounts for."""
-    return {
-        "scannedAt": _timestamp(coverage.scanned_at) if coverage.scanned_at is not None else None,
-        "complete": coverage.complete,
-        "pendingUntil": (
-            _timestamp(coverage.pending_until) if coverage.pending_until is not None else None
-        ),
-        "historyFrom": (
-            _timestamp(coverage.history_from) if coverage.history_from is not None else None
-        ),
-    }
+def token_scan_to_json(coverage, *, skipped: bool = False, failed: bool = False) -> dict:
+    """Return the additive payload field ``tokenScan`` (``tokens.Coverage``).
 
-
-def token_payload_fields(coverage) -> dict:
-    """The additive payload fields that go with ``tokens`` rows: ``tokenScan``
-    (:func:`token_scan_to_json`) and ``accountsEstimated``, true because which
-    account paid for each request is estimated from the account changes
-    cswap logs (docs/tokens.md). Empty when no figures were computed."""
+    It says how far the transcripts have been read. ``complete`` False means
+    figures whose span starts before ``pendingUntil`` are lower bounds;
+    ``historyFrom`` is the earliest time the ledger accounts for.
+    ``coverage`` is None when this run shows no figures: ``skipped`` (the
+    read did not finish in time) or ``failed`` (an error stopped them) is
+    then true and the other fields are null or false. Each of the two keys
+    is present only when true.
+    """
     if coverage is None:
+        out: dict = {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
+    else:
+        out = {
+            "scannedAt": _timestamp(coverage.scanned_at) if coverage.scanned_at is not None else None,
+            "complete": coverage.complete,
+            "pendingUntil": (
+                _timestamp(coverage.pending_until) if coverage.pending_until is not None else None
+            ),
+            "historyFrom": (
+                _timestamp(coverage.history_from) if coverage.history_from is not None else None
+            ),
+        }
+    if skipped:
+        out["skipped"] = True
+    if failed:
+        out["failed"] = True
+    return out
+
+
+def token_payload_fields(coverage, *, skipped: bool = False, failed: bool = False) -> dict:
+    """Return the additive payload fields of the token figures.
+
+    ``tokenScan`` (:func:`token_scan_to_json`) comes also for a run whose
+    count was skipped or failed; ``accountsEstimated`` comes with the
+    figures, true because which account paid for each request is estimated
+    from the account changes cswap logs (docs/tokens.md). Empty when no
+    figures were asked for.
+    """
+    if coverage is None and not (skipped or failed):
         return {}
-    return {"tokenScan": token_scan_to_json(coverage), "accountsEstimated": True}
+    out = {"tokenScan": token_scan_to_json(coverage, skipped=skipped, failed=failed)}
+    if coverage is not None:
+        out["accountsEstimated"] = True
+    return out
 
 
 def tokens_report_to_json(hours: float, totals: dict, prompts: list, coverage=None) -> dict:

@@ -929,6 +929,10 @@ class TestTokenFields:
         fields = json_output.token_payload_fields(Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0))
         assert list(fields) == ["tokenScan", "accountsEstimated"]
         assert fields["accountsEstimated"] is True
+        assert "skipped" not in fields["tokenScan"] and "failed" not in fields["tokenScan"]
+        # A skipped or failed count is stated, with no figures to estimate.
+        assert json_output.token_payload_fields(None, failed=True) == {
+            "tokenScan": json_output.token_scan_to_json(None, failed=True)}
 
     def test_token_scan_to_json(self):
         from claude_swap.tokens import Coverage
@@ -940,6 +944,8 @@ class TestTokenFields:
         }
         never = json_output.token_scan_to_json(Coverage(None, None, 0, None, 0.0))
         assert never == {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
+        assert json_output.token_scan_to_json(None, skipped=True) == {**never, "skipped": True}
+        assert json_output.token_scan_to_json(None, failed=True) == {**never, "failed": True}
 
     def test_tokens_report_to_json_adds_the_scan_state(self):
         from claude_swap.tokens import Coverage, Prompt

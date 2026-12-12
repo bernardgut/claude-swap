@@ -370,12 +370,14 @@ _TOKEN_SAVE_WAIT_S = 4.5
 @dataclass
 class TokenView:
     """The token figures of one view: per slot, with how far the transcripts
-    have been read. ``skipped`` means the refresh did not finish in time and
-    nothing is shown this run."""
+    have been read. ``skipped`` means the refresh did not finish in time,
+    ``failed`` that an error stopped the figures; either way nothing but one
+    note is shown this run."""
 
     accounts: dict[str, AccountTokens]
     coverage: token_ledger.Coverage | None
     skipped: bool = False
+    failed: bool = False
 
 
 def _token_cells(account_tokens: AccountTokens | None) -> dict[str, TokenCell] | None:
@@ -417,11 +419,14 @@ def _tokens_marker(account_tokens: AccountTokens | None) -> str:
 
 
 def _token_notes(view: TokenView | None) -> list[str]:
-    """The lines under a view that explain a lower bound or a skipped read."""
+    """The lines under a view that explain a lower bound, a skipped read or a
+    failed one."""
     if view is None:
         return []
     if view.skipped:
         return ["Token counts skipped: reading Claude Code's logs took too long this run"]
+    if view.failed:
+        return ["Token counts failed: an error stopped them this run (see claude-swap.log)"]
     coverage = view.coverage
     if coverage is None:
         return []
@@ -7516,12 +7521,15 @@ class ClaudeAccountSwitcher:
             active = self.current_account_number()
         return token_ledger.Roster(slots, str(active) if active is not None else None)
 
-    def _start_token_scan(self, roster: token_ledger.Roster) -> token_ledger.Refresh | None:
+    def _start_token_scan(
+        self, roster: token_ledger.Roster
+    ) -> token_ledger.Refresh | TokenView | None:
         """Start reading the transcripts in a thread while usage is collected.
-        None when the figures are off (``tokens.show``), Claude Code has no
-        transcripts here, or the ledger cannot be opened, so such a run pays
-        nothing and the view goes on. The ledger's paths are resolved here, on
-        the calling thread."""
+        None when the figures are off (``tokens.show``) or Claude Code has no
+        transcripts here, so such a run pays nothing; a failed
+        :class:`TokenView`, which :meth:`_token_counts` passes on, when the
+        read could not start, so the view goes on with one note. The ledger's
+        paths are resolved here, on the calling thread."""
         if not load_token_settings(self.backup_dir).show:
             return None
         if not token_ledger.transcripts_present():
@@ -7531,13 +7539,14 @@ class ClaudeAccountSwitcher:
             return token_ledger.start_refresh(
                 ledger, roster, token_ledger.deadline_for(self._started_at)
             )
-        except Exception:
-            self._logger.debug("Token ledger unavailable", exc_info=True)
-            return None
+        except Exception as e:
+            self._logger.warning("Token figures failed: %s", type(e).__name__)
+            self._logger.debug("Token figures failed", exc_info=True)
+            return TokenView({}, None, failed=True)
 
     def _token_counts(
         self,
-        refresh: token_ledger.Refresh | None,
+        refresh: token_ledger.Refresh | TokenView | None,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None,
@@ -7545,13 +7554,15 @@ class ClaudeAccountSwitcher:
         """The token figures of this pass: wait for the refresh (up to
         ``_TOKEN_WAIT_SLACK_S`` past its deadline), join each slot's usage
         reading and plan into spans, and sum them in one pass over the
-        ledger. Never raises: a failure shows no figures."""
-        if refresh is None:
-            return None
+        ledger. Never raises: a failure shows one note and no figures."""
+        if refresh is None or isinstance(refresh, TokenView):
+            return refresh
         try:
             if not refresh.wait(refresh.deadline + _TOKEN_WAIT_SLACK_S - time.monotonic()):
                 refresh.cancel()
                 return TokenView({}, None, skipped=True)
+            if refresh.failed:
+                return TokenView({}, None, failed=True)
             roster = self.token_roster(accounts_info)
             tags = roster.tags()
             billing_day = load_token_settings(self.backup_dir).billing_day
@@ -7584,14 +7595,15 @@ class ClaudeAccountSwitcher:
                 for slot, (slot_spans, anchor) in per_slot.items()
             }
             return TokenView(accounts, refresh.ledger.coverage())
-        except Exception:
+        except Exception as e:
+            self._logger.warning("Token figures failed: %s", type(e).__name__)
             self._logger.debug("Token figures failed", exc_info=True)
-            return None
+            return TokenView({}, None, failed=True)
 
-    def _finish_token_scan(self, refresh: token_ledger.Refresh | None) -> None:
+    def _finish_token_scan(self, refresh: token_ledger.Refresh | TokenView | None) -> None:
         """Let a refresh that is still reading save its progress, until
         ``_TOKEN_SAVE_WAIT_S`` after the command started; then cancel it."""
-        if refresh is None:
+        if refresh is None or isinstance(refresh, TokenView):
             return
         if not refresh.wait(self._started_at + _TOKEN_SAVE_WAIT_S - time.monotonic()):
             refresh.cancel()
@@ -7651,7 +7663,10 @@ class ClaudeAccountSwitcher:
             "activeAccountNumber": active_num,
             "accounts": accounts,
         }
-        payload.update(token_payload_fields(tokens.coverage if tokens is not None else None))
+        if tokens is not None:
+            payload.update(
+                token_payload_fields(tokens.coverage, skipped=tokens.skipped, failed=tokens.failed)
+            )
         # Additive fields (absent when clean) — never printed warnings; the
         # JSON contract keeps stdout a single machine-readable object.
         dup_warnings = self._duplicate_account_warnings(accounts_info)
@@ -7953,7 +7968,10 @@ class ClaudeAccountSwitcher:
             "active": active,
             "totalManagedAccounts": len(data.get("accounts", {})),
         }
-        payload.update(token_payload_fields(tokens.coverage if tokens is not None else None))
+        if tokens is not None:
+            payload.update(
+                token_payload_fields(tokens.coverage, skipped=tokens.skipped, failed=tokens.failed)
+            )
         self._finish_token_scan(refresh)
         return payload
 
