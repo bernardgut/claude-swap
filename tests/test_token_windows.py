@@ -22,6 +22,7 @@ def _iso(ts: float) -> str:
 # clocks, Kolkata does not.
 ZURICH = "CET-1CEST,M3.5.0,M10.5.0/3"
 KOLKATA = "IST-5:30"
+LOS_ANGELES = "PST8PDT,M3.2.0,M11.1.0"
 
 
 @pytest.fixture
@@ -117,15 +118,43 @@ class TestPeriodStart:
 
     @pytest.mark.parametrize("zone, now, day, start", [
         (ZURICH, (2026, 12, 11, 12), 11, (2026, 12, 11)),
-        (KOLKATA, (2026, 12, 11, 12), 20, (2026, 11, 20)),
+        (KOLKATA, (2026, 12, 11, 12), 20, (2026, 11, 20, 0, 30)),  # +5:30: the next whole hour
         (ZURICH, (2026, 12, 31, 12), None, (2026, 12, 1)),
         (ZURICH, (2026, 4, 15, 12), 31, (2026, 3, 31)),
-    ], ids=["same-day", "still-ahead", "calendar-on-the-31st", "clamped"])
+        (ZURICH, (2026, 3, 30, 12), None, (2026, 3, 1)),
+        (ZURICH, (2026, 11, 10, 12), 15, (2026, 10, 15)),
+        (LOS_ANGELES, (2026, 11, 20, 12), None, (2026, 11, 1)),
+        (LOS_ANGELES, (2026, 3, 20, 12), 5, (2026, 3, 5)),
+    ], ids=["same-day", "still-ahead", "calendar-on-the-31st", "clamped", "zurich-spring", "zurich-autumn",
+            "los-angeles-autumn", "los-angeles-spring"])
     def test_a_setting_or_calendar_period_starts_at_local_midnight(self, local_zone, zone, now, day, start):
         local_zone(zone)
         begun, label = token_windows.period_start(None, day, datetime(*now).timestamp())
         assert label == ("setting" if day is not None else "calendar")
         assert begun == datetime(*start).timestamp()
+
+    def test_the_period_changes_at_the_anniversary_hour(self):
+        anchor = self._utc(2026, 7, 13, 12, 9, 19)
+        start, _label = token_windows.period_start(anchor, None, self._utc(2026, 12, 13, 12, 5))
+        assert start == self._utc(2026, 12, 13, 12, 0)
+
+    def test_an_anchor_within_the_current_hour_starts_the_period_there(self):
+        anchor = self._utc(2026, 12, 10, 20, 10)
+        assert token_windows.period_start(anchor, None, self._utc(2026, 12, 10, 20, 5)) == (
+            self._utc(2026, 12, 10, 20, 0), "subscription")
+
+    @pytest.mark.parametrize("day, label", [(None, "calendar"), (20, "setting")])
+    def test_a_subscription_that_has_not_begun_is_not_an_anchor(self, day, label):
+        anchor = self._utc(2026, 12, 25, 10, 0)
+        _start, used = token_windows.period_start(anchor, day, self._utc(2026, 12, 10, 20, 0))
+        assert used == label
+
+    @pytest.mark.parametrize("zone, minutes", [(KOLKATA, 30), ("NPT-5:45", 45), (ZURICH, 0)])
+    def test_a_local_midnight_inside_an_hour_starts_the_period_at_the_next_whole_hour(self, local_zone, zone, minutes):
+        local_zone(zone)
+        start, _label = token_windows.period_start(None, None, datetime(2026, 12, 11, 12).timestamp())
+        assert start == datetime(2026, 12, 1, 0, minutes).timestamp()
+        assert start % 3600 == 0
 
     def test_the_subscription_anchor_wins_over_the_setting(self):
         anchor = self._utc(2026, 3, 14, 0, 0)

@@ -16,11 +16,18 @@ has passed shows no figure, as the usage rows do. A 5-hour reading with no
 is younger than five hours, every request sent since it opened the current
 window, so the figure since the reading is exact.
 
-The billing period starts at the subscription's monthly anniversary when
-the plan record carries ``subscriptionCreatedAt`` (Claude Code 2.1.287 reads
-that field from the same profile endpoint), floored to the hour the ledger
-rolls history up by; otherwise at local midnight of the ``tokens.billingDay``
-setting, or of the first of the month.
+The billing period is taken to renew on the subscription's monthly
+anniversary when the plan record carries ``subscriptionCreatedAt`` (Claude
+Code 2.1.287 reads that field from the same profile endpoint; nothing cswap
+reads states the renewal date), floored to the hour the ledger
+rolls history up by: the period turns at that whole hour, so the minutes
+before the anchor's own minute count in the new period, as the hourly sums
+count them. A subscription whose first hour has not begun is not an anchor
+yet. Otherwise the period starts at local midnight of the
+``tokens.billingDay`` setting, or of the first of the month, at that date's
+own UTC offset; where that offset is not a whole number of hours, at the
+next whole hour, so the hourly sums hold the period's first hour whole and
+``since`` still names the local date.
 """
 
 from __future__ import annotations
@@ -118,22 +125,33 @@ def period_start(
 ) -> tuple[float, str]:
     """When the current billing period began and which anchor decided it
     (module docstring)."""
-    if anchor_ts is not None:
+    if anchor_ts is not None and _floor_hour(anchor_ts) <= now:
         anchor = datetime.fromtimestamp(anchor_ts, tz=timezone.utc)
         current = datetime.fromtimestamp(now, tz=timezone.utc)
-        start = _anniversary(anchor, current.year, current.month)
-        if start > current:
-            year, month = (current.year, current.month - 1) if current.month > 1 else (current.year - 1, 12)
-            start = _anniversary(anchor, year, month)
-        return float(int(start.timestamp() // _HOUR_S) * _HOUR_S), ANCHOR_SUBSCRIPTION
+        year, month = current.year, current.month
+        start = _floor_hour(_anniversary(anchor, year, month).timestamp())
+        if start > now:
+            year, month = _month_before(year, month)
+            start = _floor_hour(_anniversary(anchor, year, month).timestamp())
+        return start, ANCHOR_SUBSCRIPTION
     day = billing_day if billing_day is not None else 1
     label = ANCHOR_SETTING if billing_day is not None else ANCHOR_CALENDAR
-    local = datetime.fromtimestamp(now).astimezone()
-    start = _local_midnight(local, local.year, local.month, day)
-    if start > local:
-        year, month = (local.year, local.month - 1) if local.month > 1 else (local.year - 1, 12)
-        start = _local_midnight(local, year, month, day)
-    return start.timestamp(), label
+    local = datetime.fromtimestamp(now)
+    year, month = local.year, local.month
+    start = _local_midnight(year, month, day)
+    if start > now:
+        year, month = _month_before(year, month)
+        start = _local_midnight(year, month, day)
+    return start, label
+
+
+def _floor_hour(ts: float) -> float:
+    """``ts`` floored to the whole hour, as the ledger's hourly sums are."""
+    return float(int(ts // _HOUR_S) * _HOUR_S)
+
+
+def _month_before(year: int, month: int) -> tuple[int, int]:
+    return (year, month - 1) if month > 1 else (year - 1, 12)
 
 
 def _anniversary(anchor: datetime, year: int, month: int) -> datetime:
@@ -144,9 +162,13 @@ def _anniversary(anchor: datetime, year: int, month: int) -> datetime:
     return anchor.replace(year=year, month=month, day=day)
 
 
-def _local_midnight(local: datetime, year: int, month: int, day: int) -> datetime:
+def _local_midnight(year: int, month: int, day: int) -> float:
+    """Local midnight of ``day`` of ``month``, clamped to the month's length,
+    at that date's own UTC offset (a naive time takes it), raised to the next
+    whole hour where the offset is not one (module docstring)."""
     day = min(day, calendar.monthrange(year, month)[1])
-    return local.replace(year=year, month=month, day=day, hour=0, minute=0, second=0, microsecond=0)
+    midnight = datetime(year, month, day).timestamp()
+    return -(-midnight // _HOUR_S) * _HOUR_S
 
 
 def account_spans(

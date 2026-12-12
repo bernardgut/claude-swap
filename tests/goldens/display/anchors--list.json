@@ -17,9 +17,9 @@
       "tokens": {
         "anchor": "subscription",
         "period": {
-          "start": "2026-11-10T08:00:00Z",
-          "sent": 7000,
-          "received": 70,
+          "start": "2026-12-10T08:00:00Z",
+          "sent": 3000,
+          "received": 30,
           "complete": true
         },
         "sevenDay": {
@@ -33,11 +33,11 @@
     {
       "number": 2,
       "tokens": {
-        "anchor": "subscription",
+        "anchor": "calendar",
         "period": {
-          "start": "2026-11-20T12:00:00Z",
-          "sent": 7000,
-          "received": 70,
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
           "complete": true
         },
         "sevenDay": {
@@ -53,9 +53,9 @@
       "tokens": {
         "anchor": "subscription",
         "period": {
-          "start": "2026-11-14T06:00:00Z",
-          "sent": 5000,
-          "received": 50,
+          "start": "2026-11-14T07:00:00Z",
+          "sent": 0,
+          "received": 0,
           "complete": true
         },
         "sevenDay": {

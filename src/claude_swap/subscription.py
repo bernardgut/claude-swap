@@ -50,7 +50,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -229,11 +229,13 @@ def is_expired(plan: dict | None) -> bool:
 
 
 def billing_anchor(record: object) -> float | None:
-    """When the stored plan's subscription began (epoch seconds), the anchor
-    the billing period of ``cswap list``'s token figures renews on. None
-    when the record carries no readable ``subscriptionCreatedAt`` or the
-    subscription has lapsed, in which case the views fall back to a setting
-    or the calendar month (``token_windows.period_start``).
+    """Return when the stored plan's subscription began, in epoch seconds.
+
+    That is the anchor the billing period of ``cswap list``'s token figures
+    is taken to renew on. None when the record carries no readable
+    ``subscriptionCreatedAt`` or the subscription has lapsed, in which case
+    the views fall back to a setting or the calendar month
+    (``token_windows.period_start``). A time without a zone is read as UTC.
     """
     if not valid_record(record):
         return None
@@ -244,9 +246,13 @@ def billing_anchor(record: object) -> float | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        created = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if created.tzinfo is None:
+        # A time without a zone is UTC, as Claude Code 2.1.287 reads this field.
+        created = created.replace(tzinfo=timezone.utc)
+    return created.timestamp()
 
 
 def identity_key(email: str, org_uuid: str | None) -> str:

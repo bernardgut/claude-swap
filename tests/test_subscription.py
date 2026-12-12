@@ -1008,6 +1008,19 @@ class TestBillingAnchor:
         plan = {**ACTIVE_MAX, "subscriptionCreatedAt": "2026-03-14T07:30:00Z"}
         assert subscription.billing_anchor({"plan": plan, "fetchedAt": 1.0}) == 1773473400.0
 
+    @pytest.mark.skipif(not hasattr(time, "tzset"), reason="the time zone needs time.tzset")
+    def test_a_time_without_a_zone_is_utc(self):
+        # Pinned to a zone off UTC: on a UTC machine a local reading would pass too.
+        with pytest.MonkeyPatch.context() as zone:
+            zone.setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+            time.tzset()
+            try:
+                plan = {**ACTIVE_MAX, "subscriptionCreatedAt": "2026-03-14T07:30:00"}
+                assert subscription.billing_anchor({"plan": plan, "fetchedAt": 1.0}) == 1773473400.0
+            finally:
+                zone.undo()
+                time.tzset()
+
     @pytest.mark.parametrize("value", [None, "", "not a date", 42])
     def test_missing_or_unreadable_is_none(self, value):
         plan = {**ACTIVE_MAX, "subscriptionCreatedAt": value}

@@ -15,7 +15,7 @@
 - `↑` is **sent**: input tokens plus the tokens read from and written to the prompt cache, everything a request carried to the model. `↓` is **received**: the tokens the model generated.
 - A window's figure covers the requests sent since that window opened, which is its reset time minus its length (five hours, or seven days for the weekly and per-model rows). A per-model row counts only that model's requests. A window whose reset has passed shows no figure, like its percentage.
 - A `5h` row at 0% with no reset shows the tokens sent since that reading was taken: any request since then would have opened the window.
-- The header figure covers the current **billing period**: from the subscription's monthly anniversary when the account's profile reports when it began (`plan.subscriptionCreatedAt` in `--json`), else from the day of the month set with `cswap config set tokens.billingDay N`, else from the first of the month. `since` names the day it started, and `--json` says which rule applied (`anchor`).
+- The header figure covers the current **billing period**, taken to renew on the subscription's monthly anniversary (nothing cswap reads states the renewal date), from the start of its hour, when the account's profile reports when the subscription began (`plan.subscriptionCreatedAt` in `--json`; a time without a zone is read as UTC, and a subscription whose first hour has not begun is not used), else from local midnight of the day of the month set with `cswap config set tokens.billingDay N`, else of the first of the month (in a zone whose offset is not a whole number of hours, from the next whole hour). `since` names the day it started, and `--json` says which rule applied (`anchor`).
 - `≥` marks a lower bound: transcripts that could add to the figure have not all been read yet (see below).
 
 ## Which account a request is charged to
@@ -33,7 +33,7 @@ Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, 30
 ## Settings
 
 - `cswap config set tokens.show false` turns the figures off; the views and `--json` are then exactly as without them, and no transcript is read.
-- `cswap config set tokens.billingDay 14` starts the billing period on the 14th for accounts whose profile carries no subscription date.
+- `cswap config set tokens.billingDay 14` starts the billing period on the 14th for accounts without a usable subscription date: none in the profile, a subscription not begun yet, or a lapsed plan.
 
 ## Not visible here
 

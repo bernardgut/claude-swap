@@ -1,6 +1,6 @@
 # golden, sha256 of its text (12 hex), the build that first rendered it, then each change that moved it
-anchors--list.json 7a9b6012d707 a22bb18
-anchors--list.txt d15aef2a9337 a22bb18
+anchors--list.json f6d227100dc0 a22bb18 period-rules
+anchors--list.txt 063611b31d60 a22bb18 period-rules
 billing-day--list.json a0192e9efbdc a22bb18
 billing-day--list.txt 9773db82b62d a22bb18
 colour--list--100.txt f05e2007a953 a22bb18
