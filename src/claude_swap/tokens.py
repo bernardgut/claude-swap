@@ -7,8 +7,8 @@ conversations go to files below ``<session id>/`` next to it: ``subagents/
 record carries the API ``usage`` block for the request that produced it. This
 module reads those files incrementally, within a time budget, and keeps a
 ledger of what each request cost, who paid for it, and how much each account
-spent per hour over the last ``HISTORY_DAYS``. The layout and field names
-described here are as read from Claude Code 2.1.287 transcripts.
+spent per hour and model over the last ``HISTORY_DAYS``. The layout and field
+names described here are as read from Claude Code 2.1.287 transcripts.
 
 Privacy
 -------
@@ -111,14 +111,25 @@ largest output, so the result does not depend on the order files are read.
 Older history
 -------------
 Requests are kept one by one for :data:`RETENTION_S`. Older ones are folded
-into per-account hourly sums (``hours``) kept for :data:`HISTORY_DAYS`; a span
-that starts before the fold line (``ingestFrom``) adds them
+into hourly sums per account and model (``hours``: input, cache-read,
+cache-write and output tokens) kept for :data:`HISTORY_DAYS`; a span that
+starts before the fold line (``ingestFrom``) adds them
 (:meth:`Ledger.span_totals`). The fold runs only after a scan that read every
 transcript to its end, so a copy of a response read later is still
 recognised; a request older than the fold line is dropped at ingest as a copy
 of one already counted. A scan after a pause longer than Claude Code's
 ``cleanupPeriodDays`` moves ``historyFrom`` up to the cleanup line: a
 transcript written during the pause may have been deleted unread.
+
+The ledger has a file of its own (:data:`CACHE_FILENAME`). Its first load
+starts from the version 3 ledger earlier builds share
+(:data:`LEGACY_CACHE_FILENAME`), read only and never written. That ledger kept
+only sent and received tokens per account and hour; those hours stay as
+``unsplit`` sums before ``modelsFrom``. They count in every sum over all
+models, while a sum restricted to a model that reaches back before
+``modelsFrom`` is incomplete. A file of its own that this build cannot read
+is renamed aside (``.unusable-<mtime>``) rather than written over, and one a
+later build wrote is left alone, its figures shown as failed.
 
 Reading within a time budget
 ----------------------------
@@ -159,19 +170,27 @@ from claude_swap.paths import get_default_claude_config_home
 
 _logger = logging.getLogger("claude-swap")
 
-# The on-disk ledger, inside cswap's own cache directory.
-CACHE_FILENAME = "tokens_ledger.json"
-LOCK_FILENAME = "tokens_ledger.lock"
+# The on-disk ledger, inside cswap's own cache directory. A file of its own,
+# so a build that writes tokens_ledger.json can neither read nor discard it.
+CACHE_FILENAME = "tokens_ledger.fork.json"
+LOCK_FILENAME = "tokens_ledger.fork.lock"
+# The file earlier builds and upstream's write: a version 3 ledger there
+# starts this one, and is never written.
+LEGACY_CACHE_FILENAME = "tokens_ledger.json"
+_LEGACY_VERSION = 3
 # Bump when the cached layout changes. A cache with another version is
 # ignored and rebuilt from the transcripts.
 #   1 - first release
 #   2 - requests gained ``sent_ts`` and ``msg_id``; files keyed by a path hash
 #   3 - account events and hourly per-identity sums; read offsets survive a
 #       deadline; scan state (scannedAt, ingestFrom, historyFrom, pending)
-CACHE_VERSION = 3
+#   4 - a file of its own; hourly sums per model with four counts, version
+#       3's sums as ``unsplit``, ``modelsFrom``
+CACHE_VERSION = 4
 
-# Requests kept one by one: recredit_window's 30 days plus a day, and two weeks' margin.
-RETENTION_S = 45 * 86400
+# How long requests are kept one by one: a full weekly window plus a day of
+# slack for a window that reset late.
+RETENTION_S = 8 * 86400
 
 # How long the hourly per-account sums are kept: a year of billing periods
 # plus a month of slack. Claude Code deletes the transcripts behind them, so
@@ -359,13 +378,16 @@ class Coverage:
     earliest time the ledger can account for (None until the first full
     walk; raised after a pause longer than Claude Code's cleanup period, or
     when a damaged cache lost a row); ``scanned_at`` is when the last scan
-    started (None when there has been none)."""
+    started (None when there has been none); ``models_from`` is the earliest
+    time from which every hour keeps its model and token counts (module
+    docstring, "Older history"; None while ``history_from`` is)."""
 
     scanned_at: float | None
     pending_until: float | None
     pending_bytes: int
     history_from: float | None
     ingest_from: float
+    models_from: float | None = None
 
     @property
     def complete(self) -> bool:
@@ -599,6 +621,61 @@ def _valid_cell(key: object, cell: object) -> bool:
     )
 
 
+def _valid_counts(value: object, length: int) -> bool:
+    """Whether a stored value is a list of ``length`` token counts."""
+    return type(value) is list and len(value) == length and all(_is_count_type(v) for v in value)
+
+
+def _model_hours(raw: object) -> tuple[dict[str, dict[str, dict[str, list[int]]]], bool]:
+    """Stored hourly sums per model with every damaged entry left out, and
+    whether one was."""
+    hours: dict[str, dict[str, dict[str, list[int]]]] = {}
+    lost = raw is not None and not isinstance(raw, dict)
+    for tag, cells in _dict_or_empty(raw).items():
+        lost = lost or not isinstance(cells, dict)
+        kept: dict[str, dict[str, list[int]]] = {}
+        for key, models in _dict_or_empty(cells).items():
+            good = {
+                model: counts for model, counts in _dict_or_empty(models).items()
+                if type(model) is str and _valid_counts(counts, 4)
+            }
+            hour = type(key) is str and _HOUR_KEY.fullmatch(key) is not None
+            lost = lost or not hour or not isinstance(models, dict) or len(good) < len(models)
+            if hour and good:
+                kept[key] = good
+        if kept:
+            hours[tag] = kept
+    return hours, lost
+
+
+def _unsplit_hours(raw: object) -> tuple[dict[str, dict[str, list[int]]], bool]:
+    """Stored ``[sent, received]`` hourly sums with every damaged entry left
+    out, and whether one was."""
+    hours: dict[str, dict[str, list[int]]] = {}
+    lost = raw is not None and not isinstance(raw, dict)
+    for tag, cells in _dict_or_empty(raw).items():
+        kept = {key: cell for key, cell in _dict_or_empty(cells).items() if _valid_cell(key, cell)}
+        lost = lost or not isinstance(cells, dict) or len(kept) < len(cells)
+        if kept:
+            hours[tag] = kept
+    return hours, lost
+
+
+def _add_request(models: dict[str, list[int]], request: _Request) -> None:
+    """Add one request's four token counts to an hour's per-model sums."""
+    model = request.model if isinstance(request.model, str) and request.model else "?"
+    counts = models.get(model)
+    if counts is None:
+        models[model] = [
+            request.input_tokens, request.cache_read, request.cache_write, request.output_tokens
+        ]
+    else:
+        counts[0] += request.input_tokens
+        counts[1] += request.cache_read
+        counts[2] += request.cache_write
+        counts[3] += request.output_tokens
+
+
 def _file_key(path: Path) -> str:
     """The cache's name for a transcript: a hash of its path, never the path.
 
@@ -772,6 +849,7 @@ class Ledger:
     ):
         self.cache_path = backup_root / "cache" / CACHE_FILENAME
         self.lock_path = backup_root / "cache" / LOCK_FILENAME
+        self.legacy_path = backup_root / "cache" / LEGACY_CACHE_FILENAME
         self.log_path = log_path or (backup_root / "claude-swap.log")
         home = config_dir or get_default_claude_config_home()
         self.projects_dir = Path(os.path.realpath(home)) / "projects"
@@ -789,11 +867,14 @@ class Ledger:
         self._scanned_at: float | None = None
         self._ingest_from: float = 0.0
         self._history_from: float | None = None
+        # From when every hour keeps its model (Coverage.models_from).
+        self._models_from: float | None = None
         self._pending_until: float | None = None
         self._pending_bytes: int = 0
         self._cache_mtime_ns: int | None = None
-        # Transcripts and folders the last scan could not read (recredit_window).
-        self._read_errors = 0
+        # A file of its own this build must neither read nor write over
+        # (_load_cache): every refresh fails and nothing is saved.
+        self._foreign = False
         # The roster of the last refresh: what queries credit by unless given one.
         self._roster: Roster | None = None
 
@@ -821,9 +902,12 @@ class Ledger:
         # Account events from claude-swap.log, oldest first (module docstring).
         self._events: list[_Event] = []
         self._event_keys: set[tuple[str, str, str | None, str | None]] = set()
-        # Identity tag -> {"YYYY-MM-DDTHH": [sent, received]} for requests
-        # older than ``_ingest_from``.
-        self._hours: dict[str, dict[str, list[int]]] = {}
+        # Identity tag -> {"YYYY-MM-DDTHH": {model: [input, cache read, cache
+        # write, output]}} for requests older than ``_ingest_from``.
+        self._hours: dict[str, dict[str, dict[str, list[int]]]] = {}
+        # Identity tag -> {"YYYY-MM-DDTHH": [sent, received]}: the hours before
+        # ``_models_from``, from a version 3 ledger (module docstring, "Older history").
+        self._unsplit: dict[str, dict[str, list[int]]] = {}
 
         self._load_cache()
 
@@ -832,36 +916,105 @@ class Ledger:
     def _load_cache(self) -> None:
         """Load the previous run's ledger, leaving out what is damaged.
 
-        Anything unreadable starts empty. Within a readable file, an entry of
-        the wrong shape is dropped. A file entry, prompt or account event costs
-        nothing to lose: the next scan reads it again (the transcript from byte
-        0, counted once by message id; the event from the log while its line
-        is there). A request row or hourly sum exists nowhere else, so when one
-        is dropped ``historyFrom`` moves to the file's last save, and every
-        figure whose span began before it is a lower bound instead of a
-        silently low number. The scan-state numbers are all or nothing: if one
-        is damaged, the ledger forgets how far it read, as before its first
-        walk.
+        Without a ledger of its own yet, start from the version 3 one of
+        earlier builds (:meth:`_migrate`). A file of its own this build
+        cannot read is set aside (:meth:`_set_aside`), and the start is as
+        without one; one of a later build is neither read nor written. Within
+        a readable file, an entry of the wrong shape is dropped. A file entry
+        or prompt costs nothing to lose: the next scan reads the transcript
+        again from byte 0, counted once by message id. An account event is
+        read again from the log while its line is there; once the line has
+        rotated out, losing it re-credits the requests around it. A request
+        row or hourly sum exists nowhere else, so when one is dropped
+        ``historyFrom`` moves to the file's last save, and every figure whose
+        span began before it is a lower bound instead of a silently low
+        number. The scan-state numbers are all or nothing: if one is damaged,
+        the ledger forgets how far it read, and while it holds rows or sums,
+        nothing before the last save counts as complete either.
         """
         try:
             stat = self.cache_path.stat()
             raw = json.loads(self.cache_path.read_bytes())
+        except FileNotFoundError:
+            self._migrate()
+            return
         except (OSError, ValueError, RecursionError):
+            raw = None
+        version = raw.get("version") if isinstance(raw, dict) else None
+        if version != CACHE_VERSION:
+            if _is_number(version) and version > CACHE_VERSION:
+                self._foreign = True
+                _logger.warning("token ledger written by a later build: not read, not replaced")
+            elif self._set_aside():
+                self._migrate()
             return
         self._cache_mtime_ns = stat.st_mtime_ns
-        if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION:
+        lost = self._restore(raw)
+        self._hours, lost_hours = _model_hours(raw.get("hours"))
+        self._unsplit, lost_unsplit = _unsplit_hours(raw.get("unsplit"))
+        whole = self._restore_scan_state(raw, raw.get("modelsFrom"))
+        self._mark_losses(lost or lost_hours or lost_unsplit, whole, stat.st_mtime)
+        self._reindex()
+
+    def _set_aside(self) -> bool:
+        """Rename the ledger file this build cannot read, so no save replaces
+        it. False, and nothing is saved from then on, when it cannot be moved."""
+        try:
+            stamp = self.cache_path.stat().st_mtime_ns
+            os.rename(self.cache_path, self.cache_path.with_name(f"{CACHE_FILENAME}.unusable-{stamp}"))
+        except FileNotFoundError:
+            return True  # another process moved it first
+        except OSError as e:
+            self._foreign = True
+            _logger.warning("token ledger unreadable and not moved aside: %s", type(e).__name__)
+            return False
+        _logger.warning("token ledger unreadable, moved aside as %s.unusable-%s", CACHE_FILENAME, stamp)
+        return True
+
+    def _mark_losses(self, lost: bool, whole: bool, saved_at: float) -> None:
+        """Move ``historyFrom`` to the file's last save when a loaded row or
+        sum was dropped, or a damaged scan state leaves rows or sums whose
+        spans it no longer knows (:meth:`_load_cache`)."""
+        if lost or (not whole and (self._requests or self._hours or self._unsplit)):
+            self._raise_history_from(saved_at)
+
+    def _migrate(self) -> None:
+        """Start from the version 3 ledger of earlier builds, read only.
+
+        Everything carries over as it was. Its hourly sums, which have no
+        model, become the ``unsplit`` hours, and ``modelsFrom`` is the first
+        hour it still held request by request. The file is never written, so
+        a build that reads it finds it as this one left it.
+        """
+        try:
+            stat = self.legacy_path.stat()
+            raw = json.loads(self.legacy_path.read_bytes())
+        except (OSError, ValueError, RecursionError):
             return
+        # The fork's version 3 holds events and hours; upstream's has sessions instead.
+        if (
+            not isinstance(raw, dict)
+            or raw.get("version") != _LEGACY_VERSION
+            or not {"events", "hours"} <= raw.keys()
+        ):
+            return
+        lost = self._restore(raw)
+        self._unsplit, lost_unsplit = _unsplit_hours(raw.get("hours"))
+        self._hours = {}
+        whole = self._restore_scan_state(raw, None)
+        if self._models_from is not None:
+            self._models_from = max(self._models_from, self._ingest_from)
+        self._mark_losses(lost or lost_unsplit, whole, stat.st_mtime)
+        self._reindex()
+
+    def _restore(self, raw: dict) -> bool:
+        """The requests, files, prompts and account events of a loaded
+        ledger, which versions 3 and 4 store alike, checked as
+        :meth:`_load_cache` says; True when a request row was dropped."""
         rows = raw.get("requests") or []
         if not isinstance(rows, list):
             rows = [rows]
         self._requests = [_Request(*row) for row in rows if _valid_request(row)]
-        lost = len(self._requests) < len(rows)
-        self._hours = {}
-        for tag, cells in _dict_or_empty(raw.get("hours")).items():
-            kept = {key: cell for key, cell in _dict_or_empty(cells).items() if _valid_cell(key, cell)}
-            lost = lost or not isinstance(cells, dict) or len(kept) < len(cells)
-            if kept:
-                self._hours[tag] = kept
         self._files = {
             key: info for key, info in _dict_or_empty(raw.get("files")).items() if _valid_file(info)
         }
@@ -872,43 +1025,75 @@ class Ledger:
         events = [_Event(*row) for row in events if _valid_event(row)] if isinstance(events, list) else []
         self._events = sorted(events, key=lambda e: e.ts)
         self._event_keys = {(e.stamp, e.kind, e.a, e.b) for e in self._events}
+        return len(self._requests) < len(rows)
+
+    def _restore_scan_state(self, raw: dict, models_from: object) -> bool:
+        """The scan state of a loaded ledger, all or nothing, read after its
+        hourly sums; False when it was damaged and forgotten. ``modelsFrom``
+        is kept no earlier than the history start and the hour after the
+        newest unsplit sum."""
         times = [raw.get(key) for key in ("scannedAt", "pendingUntil", "historyFrom", "ingestFrom")]
         pending = raw.get("pendingBytes") or 0
-        if all(t is None or _is_number(t) for t in times) and type(pending) is int and pending >= 0:
+        whole = (
+            all(t is None or _is_time(t) for t in (*times, models_from))
+            and type(pending) is int
+            and pending >= 0
+        )
+        if whole:
             self._scanned_at, self._pending_until, self._history_from, ingest = times
             self._ingest_from = float(ingest or 0.0)
             self._pending_bytes = pending
         else:
             self._scanned_at = self._pending_until = self._history_from = None
-            self._ingest_from = self._after_newest_cell()
+            self._ingest_from = self._after_newest_hour(self._hours, self._unsplit)
             self._pending_bytes = 0
-        if lost and self._history_from is not None:
-            self._history_from = max(self._history_from, stat.st_mtime)
-        self._reindex()
+            models_from = None
+        if self._history_from is None:
+            self._models_from = None
+        else:
+            self._models_from = max(
+                models_from if _is_number(models_from) else self._history_from,
+                self._history_from,
+                self._after_newest_hour(self._unsplit),
+            )
+        return whole
 
-    def _after_newest_cell(self) -> float:
-        """The hour after the newest hourly sum, where request rows begin (0.0
-        when there is none), so a forgotten scan state neither drops nor
-        doubles a request."""
-        keys = [key for cells in self._hours.values() for key in cells]
-        if not keys:
-            return 0.0
-        try:
-            newest = datetime.strptime(max(keys), "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
-        except ValueError:
-            return 0.0
-        return newest.timestamp() + _HOUR_S
+    @staticmethod
+    def _after_newest_hour(*sums: dict) -> float:
+        """The hour after the newest hourly sum in ``sums`` (0.0 when there is
+        none): where the rows after those sums begin."""
+        keys = {key for hours in sums for cells in hours.values() for key in cells}
+        for key in sorted(keys, reverse=True):
+            try:
+                newest = datetime.strptime(key, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue  # a date that does not exist, as February 30
+            return newest.timestamp() + _HOUR_S
+        return 0.0
+
+    def _raise_history_from(self, ts: float) -> None:
+        """Move ``historyFrom`` up to ``ts`` (or set it), and ``modelsFrom``
+        with it: no hour before the history start, nor an unsplit one, counts
+        by model."""
+        self._history_from = ts if self._history_from is None else max(self._history_from, ts)
+        self._models_from = max(
+            self._models_from or 0.0, self._history_from, self._after_newest_hour(self._unsplit)
+        )
 
     def _save_cache(self) -> bool:
         """Write the ledger atomically, readable by this user only.
 
-        Returns False when the write failed.
+        Returns False when the write failed, or the file is not this build's
+        to write over.
         """
+        if self._foreign:
+            return False
         data = {
             "version": CACHE_VERSION,
             "scannedAt": self._scanned_at,
             "ingestFrom": self._ingest_from,
             "historyFrom": self._history_from,
+            "modelsFrom": self._models_from,
             "pendingUntil": self._pending_until,
             "pendingBytes": self._pending_bytes,
             "files": self._files,
@@ -916,6 +1101,7 @@ class Ledger:
             "prompts": self._prompts,
             "events": self._events,
             "hours": self._hours,
+            "unsplit": self._unsplit,
         }
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -972,6 +1158,8 @@ class Ledger:
         informational, so a failure is logged and the previous data is kept.
         """
         self._roster = roster
+        if self._foreign:
+            return False
         if not self.projects_dir.is_dir():
             return  # Claude Code never ran here: no lock, no cache file
         if not self._scan_lock.acquire(blocking=False):
@@ -995,6 +1183,8 @@ class Ledger:
                 # Another process may have saved between the reload above
                 # and the lock; scanning on the older state would drop that.
                 self._reload_if_changed()
+                if self._foreign:
+                    return False
                 self._scan_all(now, roster, deadline, cancel)
             finally:
                 lock.release()
@@ -1009,24 +1199,21 @@ class Ledger:
         roster: Roster,
         deadline: float | None,
         cancel: threading.Event | None,
-        *,
-        save: bool = True,
     ) -> None:
-        """One scan: events, walk, read in order until the deadline, fold, save.
-
-        With ``save`` False the result stays in memory only.
-        """
+        """One scan: events, walk, read in order until the deadline, fold, save."""
         last_scan = self._scanned_at
         self._scanned_at = now
-        self._read_errors = 0
         self._ingest_events()
         cleanup_s = _cleanup_period_s(self.projects_dir.parent)
         if self._history_from is not None and last_scan is not None and now - last_scan > cleanup_s:
             # Claude Code may have deleted transcripts this ledger never read.
-            self._history_from = max(self._history_from, _history_floor(now, cleanup_s))
+            self._raise_history_from(_history_floor(now, cleanup_s))
         if self._history_from is None and not self._files and not self._requests:
-            # A cold build: nothing older than Claude Code's cleanup is left to read.
-            self._ingest_from = _history_floor(now, cleanup_s)
+            # A cold build: nothing older than Claude Code's cleanup is left to
+            # read, and nothing an hourly sum already holds is read again.
+            self._ingest_from = max(
+                _history_floor(now, cleanup_s), self._after_newest_hour(self._hours, self._unsplit)
+            )
         stop_at = None
         if deadline is not None:
             stop_at = max(deadline - self._save_reserve_s(), time.monotonic() + MIN_SCAN_S)
@@ -1035,7 +1222,7 @@ class Ledger:
         if self._history_from is None and not cut:
             # Everything older than the floor or Claude Code's own cleanup
             # was never here to read. Set once; the fold and a long pause move it.
-            self._history_from = _history_floor(now, cleanup_s)
+            self._raise_history_from(_history_floor(now, cleanup_s))
 
         pending_until: float | None = None
         pending_bytes = 0
@@ -1063,7 +1250,6 @@ class Ledger:
             try:
                 finished = self._scan_file(path, info, session, is_subagent, stop_at, cancel, mtime)
             except OSError as e:
-                self._read_errors += 1
                 _logger.debug("token ledger skipped %s: %s", key, e)
                 continue
             if not finished:
@@ -1086,8 +1272,7 @@ class Ledger:
         self._pending_bytes = pending_bytes
         if pending_until is None and not cut:
             self._fold(now, roster)
-        if save:
-            self._save_cache()
+        self._save_cache()
 
     def _save_reserve_s(self) -> float:
         """Seconds to keep for the fold and the save, by the rows to write."""
@@ -1111,7 +1296,6 @@ class Ledger:
                     with os.scandir(directory) as it:
                         entries = list(it)
                 except OSError:
-                    self._read_errors += 1
                     continue
                 for entry in entries:
                     count += 1
@@ -1126,7 +1310,6 @@ class Ledger:
                             continue
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
-                        self._read_errors += 1
                         continue
                     path = Path(entry.path)
                     is_subagent = depth >= 2
@@ -1136,7 +1319,7 @@ class Ledger:
                     file_session = session if is_subagent else path.stem
                     walked.append((path, key, entry.inode(), st.st_size, st.st_mtime, file_session, is_subagent))
         except OSError:
-            self._read_errors += 1
+            pass
         return walked, cut
 
     def _scan_order(self, walked):
@@ -1380,31 +1563,34 @@ class Ledger:
 
     def _fold(self, now: float, roster: Roster) -> None:
         """Move requests older than :data:`RETENTION_S` into the hourly sums
-        and drop what is older than :data:`HISTORY_DAYS` (module docstring,
-        "Older history"). Runs only after a complete scan."""
+        per model and drop what is older than :data:`HISTORY_DAYS` (module
+        docstring, "Older history"). Runs only after a complete scan."""
         raw_from = _floor_hour(now - RETENTION_S)
         floor = _floor_hour(now - HISTORY_S)
         if raw_from > self._ingest_from:
             timeline = self._timeline(roster)
             kept = []
+            keys: dict[int, str] = {}  # hour number -> its key, formatted once
             for request in self._requests:
                 if request.sent_ts >= raw_from:
                     kept.append(request)
                     continue
-                cell = self._hours.setdefault(timeline.at(request.sent_ts), {}).setdefault(
-                    _hour_key(request.sent_ts), [0, 0]
-                )
-                cell[0] += request.sent
-                cell[1] += request.output_tokens
+                hour = int(request.sent_ts // _HOUR_S)
+                key = keys.get(hour)
+                if key is None:
+                    key = keys[hour] = _hour_key(hour * _HOUR_S)
+                models = self._hours.setdefault(timeline.at(request.sent_ts), {}).setdefault(key, {})
+                _add_request(models, request)
             self._requests = kept
             self._ingest_from = raw_from
         floor_key = _hour_key(floor)
-        for tag in list(self._hours):
-            cells = {key: cell for key, cell in self._hours[tag].items() if key >= floor_key}
-            if cells:
-                self._hours[tag] = cells
-            else:
-                del self._hours[tag]
+        for sums in (self._hours, self._unsplit):
+            for tag in list(sums):
+                cells = {key: cell for key, cell in sums[tag].items() if key >= floor_key}
+                if cells:
+                    sums[tag] = cells
+                else:
+                    del sums[tag]
         referenced = {r.prompt_key for r in self._requests}
         self._prompts = {
             key: meta
@@ -1421,143 +1607,8 @@ class Ledger:
             self._events = self._events[last_before:]
             self._event_keys = {(e.stamp, e.kind, e.a, e.b) for e in self._events}
         if self._history_from is not None:
-            self._history_from = max(self._history_from, floor)
+            self._raise_history_from(floor)
         self._reindex()
-
-    def recredit_window(self, *, lock_timeout: float = 120.0) -> dict:
-        """Re-read the transcript window and credit it again, or change nothing.
-
-        For a change to which log lines count as account changes: the hourly
-        sums were credited by the events known when they were folded, and
-        cannot be split again. Everything sent from the first whole hour after
-        Claude Code's cleanup line (``cleanupPeriodDays``, at most 30 days
-        back) is dropped and read again, so Claude Code does not delete a file
-        this read still needs; the hourly sums before that hour stay. Every
-        file entry is forgotten and each transcript read from byte 0, which
-        leaves the window exactly as a first read of it, prompt numbers
-        included. The account events are read again from the log, because a
-        stored add cannot tell a plain add from one ``from`` a token or API
-        key or ``by sign-in``. The read has no deadline; the ledger lock is
-        awaited up to ``lock_timeout`` seconds and held.
-
-        It refuses, and leaves the cache as it was, when a transcript or a
-        folder cannot be read, when a stored event's line is gone from the
-        log or reads as another time (another time zone), or when the re-read
-        finds fewer sent tokens than the ledger held between the window start
-        and its last scan: a re-read only finds more, and the old sums exist
-        nowhere else. Returns counts only, never an identity, path or email:
-        ``windowStart``, ``files``, ``rows``, ``prompts``, ``cellsKept``,
-        ``events`` (per kind), ``oldSent`` and ``newSent`` (that same
-        stretch), ``daysFell`` (UTC days of it whose sum fell), ``seconds``,
-        ``saved`` and ``reason``.
-        """
-        started = time.monotonic()
-        report: dict = {"saved": False}
-
-        def done(reason: str | None) -> dict:
-            report["reason"] = reason
-            report["seconds"] = round(time.monotonic() - started, 1)
-            return report
-
-        window_s = min(30 * 86400.0, _cleanup_period_s(self.projects_dir.parent))
-        if RETENTION_S < window_s + 86400:
-            return done("rows are kept for less than the window plus a day")
-        if not self._scan_lock.acquire(timeout=lock_timeout):
-            return done("ledger busy")
-        try:
-            lock = FileLock(self.lock_path, timeout=lock_timeout)
-            if not lock.acquire(timeout=lock_timeout):
-                return done("ledger busy")
-            try:
-                reason = self._recredit(window_s, report)
-                if reason is None and not self._save_cache():
-                    reason = "save failed"
-                if reason is not None:
-                    self._load_cache()
-                    return done(reason)
-                report["saved"] = True
-                return done(None)
-            finally:
-                lock.release()
-        finally:
-            self._scan_lock.release()
-
-    def _recredit(self, window_s: float, report: dict) -> str | None:
-        """The re-read of :meth:`recredit_window`, under both locks: why it
-        refuses, or None. Fills ``report``; saves nothing."""
-        try:
-            self._load_cache()
-            if self._history_from is None:
-                return "never scanned"
-            now = self.clock()
-            start = _floor_hour(now - window_s) + _HOUR_S
-            start_key = _hour_key(start)
-            old_scanned = self._scanned_at if self._scanned_at is not None else now
-            stored = {e.stamp: e.ts for e in self._events}
-            old_days = self._sent_by_day(start, start_key, old_scanned)
-            # New containers rather than edits in place: readers hold the
-            # current ones without the scan lock.
-            hours = {}
-            for tag, cells in self._hours.items():
-                kept = {key: cell for key, cell in cells.items() if key < start_key}
-                if kept:
-                    hours[tag] = kept
-            self._hours = hours
-            self._requests = [r for r in self._requests if r.sent_ts < start]
-            referenced = {r.prompt_key for r in self._requests}
-            self._prompts = {key: meta for key, meta in self._prompts.items() if key in referenced}
-            self._files = {}
-            self._events = []
-            self._event_keys = set()
-            self._ingest_from = min(self._ingest_from, start)
-            report["windowStart"] = datetime.fromtimestamp(
-                self._ingest_from, tz=timezone.utc
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            report["cellsKept"] = sum(len(cells) for cells in self._hours.values())
-            if _floor_hour(now - RETENTION_S) > self._ingest_from:
-                return "rows older than the fold line"  # the empty roster below would fold them
-            self._reindex()
-            self._scan_all(now, Roster({}), None, None, save=False)
-            new_days = self._sent_by_day(start, start_key, old_scanned)
-            kinds: dict[str, int] = defaultdict(int)
-            for event in self._events:
-                kinds[event.kind] += 1
-            report.update(
-                files=len(self._files),
-                rows=len(self._requests),
-                prompts=len(self._prompts),
-                events=dict(kinds),
-                oldSent=sum(old_days.values()),
-                newSent=sum(new_days.values()),
-                daysFell=sum(1 for day, sent in old_days.items() if new_days.get(day, 0) < sent),
-            )
-            if self._read_errors:
-                return f"{self._read_errors} transcripts or folders could not be read"
-            if self._pending_until is not None:
-                return "read incomplete"
-            read = {e.stamp: e.ts for e in self._events}
-            if stored.keys() - read.keys():
-                return "stored account changes are missing from the log"
-            if any(abs(read[stamp] - ts) > 1.0 for stamp, ts in stored.items()):
-                return "stored account changes read as other times (another time zone)"
-            if report["newSent"] < report["oldSent"]:
-                return "the re-read found less than the ledger held"
-            return None
-        except Exception as e:  # noqa: BLE001 - the caller restores the cache
-            return f"failed: {type(e).__name__}"
-
-    def _sent_by_day(self, start: float, start_key: str, until: float) -> dict[str, int]:
-        """Sent tokens per UTC day from ``start`` up to ``until``: the hourly
-        sums from ``start``'s hour on, and the requests sent in between."""
-        days: dict[str, int] = defaultdict(int)
-        for cells in self._hours.values():
-            for key, cell in cells.items():
-                if key >= start_key:
-                    days[key[:10]] += cell[0]
-        for request in self._requests:
-            if start <= request.sent_ts < until:
-                days[_hour_key(request.sent_ts)[:10]] += request.sent
-        return dict(days)
 
     # -- queries ----------------------------------------------------------
 
@@ -1568,16 +1619,17 @@ class Ledger:
         """How far the ledger has read (see :class:`Coverage`)."""
         return Coverage(
             self._scanned_at, self._pending_until, self._pending_bytes,
-            self._history_from, self._ingest_from,
+            self._history_from, self._ingest_from, self._models_from,
         )
 
     def span_totals(self, spans: Sequence[Span], roster: Roster) -> list[Count]:
         """The sum over each span, in one pass over the ledger.
 
         A span that starts before ``ingestFrom`` adds the hourly sums of its
-        identity from its start hour on; such a span cannot carry a model
-        filter (the hourly sums have none), so one that does is reported
-        incomplete.
+        identity from its start hour on, of the models its filter selects,
+        and the unsplit hours when it has no filter; one with a filter that
+        starts before ``modelsFrom`` is incomplete (module docstring, "Older
+        history").
         """
         counts = [Count() for _ in spans]
         by_tag: dict[str, list[int]] = defaultdict(list)
@@ -1600,14 +1652,21 @@ class Ledger:
         coverage = self.coverage()
         for i, span in enumerate(spans):
             if span.start < self._ingest_from:
-                if span.fragment is not None:
-                    counts[i].complete = False
-                else:
-                    start_key = _hour_key(span.start)
-                    for key, cell in (self._hours.get(span.tag) or {}).items():
+                start_key = _hour_key(span.start)
+                for key, models in (self._hours.get(span.tag) or {}).items():
+                    if key < start_key:
+                        continue
+                    for model, (inp, read, write, out) in models.items():
+                        if span.fragment is None or span.fragment in model:
+                            counts[i].sent += inp + read + write
+                            counts[i].received += out
+                if span.fragment is None:
+                    for key, (sent, received) in (self._unsplit.get(span.tag) or {}).items():
                         if key >= start_key:
-                            counts[i].sent += cell[0]
-                            counts[i].received += cell[1]
+                            counts[i].sent += sent
+                            counts[i].received += received
+                elif self._models_from is None or span.start < self._models_from:
+                    counts[i].complete = False
             counts[i].complete = counts[i].complete and coverage.covers(span.start)
         return counts
 

@@ -122,7 +122,10 @@ def _oracle_requests(led: tokens.Ledger, t0: float) -> dict[str, list]:
     """A second reading of the same bytes, with none of the ledger's code:
     msg id -> [sent_ts, sent, output, model], by the documented rules (send
     time from the previous record, retries, dedupe by earliest send time and
-    largest output). Each file is read up to the offset the ledger recorded."""
+    largest output). Each file is read up to the offset the ledger recorded.
+    As in the ledger's one read, copies sent before the history start are
+    never seen, the rest are merged, and only then does a request sent
+    before the fold line leave the raw rows."""
     projects = Path(os.path.realpath(_claude_dir())) / "projects"
     found: dict[str, list] = {}
     for path in projects.rglob("*.jsonl"):
@@ -159,7 +162,7 @@ def _oracle_requests(led: tokens.Ledger, t0: float) -> dict[str, list]:
                     sent_ts = prev if prev is not None and 0 <= ts - prev <= 15 * 60 else ts
                     sent = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_input_tokens") or 0) + int(usage.get("cache_creation_input_tokens") or 0)
                     out = int(usage.get("output_tokens") or 0)
-                    if sent_ts >= led._ingest_from:
+                    if sent_ts >= led._history_from:
                         seen = found.get(msg_id)
                         if seen is None:
                             found[msg_id] = [sent_ts, sent, out, model, ts]
@@ -169,7 +172,7 @@ def _oracle_requests(led: tokens.Ledger, t0: float) -> dict[str, list]:
                             seen[2] = max(seen[2], out)
                             seen[4] = min(seen[4], ts)
             prev = ts
-    return {k: v for k, v in found.items() if v[4] <= t0 - SETTLE_S}
+    return {k: v for k, v in found.items() if v[0] >= led._ingest_from and v[4] <= t0 - SETTLE_S}
 
 
 def test_l1_the_ledger_matches_an_independent_recount(ledger, t0, roster):

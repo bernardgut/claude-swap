@@ -66,7 +66,8 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `cache/usage_readings/` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`) |
-| `cache/tokens_ledger.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly per-account sums (`tokens.HISTORY_DAYS`), and the account changes read from the log |
+| `cache/tokens_ledger.fork.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model (`tokens.HISTORY_DAYS`), and the account changes read from the log |
+| `cache/tokens_ledger.json` | `tokens.py` | The version 3 ledger of earlier builds, read only while the fork's own file is missing, to carry its history over; never written |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
@@ -91,7 +92,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 
 `list_accounts` and `status` start one `tokens.Refresh` thread right after the account list is built, so the transcripts are read while usage is collected over the network. The thread stops reading at a deadline counted from the command's start (`tokens.deadline_for`), saves where it got to, and the next command continues; `_token_counts` waits a moment past that deadline, then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`.
 
-The ledger's lock (`cache/tokens_ledger.lock`) is a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the cache holds.
+The ledger's lock (`cache/tokens_ledger.fork.lock`) is a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the cache holds.
 
 Read next: the module docstrings of `tokens.py` and `token_windows.py`. The rules as users see them are in [tokens.md](tokens.md).
 

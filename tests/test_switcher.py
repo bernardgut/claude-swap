@@ -16,6 +16,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap import tokens
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -16447,17 +16448,23 @@ class TestTokenFigures:
             switcher.list_accounts()
         out = capsys.readouterr().out
         assert "↑" not in out and "since" not in out
-        assert not (switcher.backup_dir / "cache" / "tokens_ledger.json").exists()
+        cache = switcher.backup_dir / "cache"
+        assert not (cache / tokens.CACHE_FILENAME).exists()
+        assert not (cache / tokens.LEGACY_CACHE_FILENAME).exists()
 
+    @pytest.mark.parametrize("name, version", [
+        (tokens.CACHE_FILENAME, tokens.CACHE_VERSION),
+        (tokens.LEGACY_CACHE_FILENAME, tokens._LEGACY_VERSION),
+    ], ids=["own", "earlier"])
     def test_a_damaged_ledger_cache_does_not_stop_the_list(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+        self, name, version, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
         now = time.time()
         self._transcript(temp_home, now)
         switcher = self._switcher(sample_sequence_data, now)
-        cache = switcher.backup_dir / "cache" / "tokens_ledger.json"
+        cache = switcher.backup_dir / "cache" / name
         cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({"version": 3, "prompts": {"p": None}}), encoding="utf-8")
+        cache.write_text(json.dumps({"version": version, "prompts": {"p": None}}), encoding="utf-8")
         with self._patched(switcher, now):
             switcher.list_accounts()
         assert "· ↑2.1k ↓30 since" in capsys.readouterr().out

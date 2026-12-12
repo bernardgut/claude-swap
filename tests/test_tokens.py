@@ -1069,8 +1069,7 @@ def _clock(ts):
     return lambda: ts
 
 
-def test_old_requests_are_folded_into_hourly_sums_and_the_period_sum_is_unchanged(env, monkeypatch):
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+def test_old_requests_are_folded_into_hourly_sums_and_the_period_sum_is_unchanged(env):
     backup, config, project = env
     now = time.time()
     old, recent = now - 20 * DAY, now - 2 * DAY
@@ -1088,7 +1087,6 @@ def test_old_requests_are_folded_into_hourly_sums_and_the_period_sum_is_unchange
 
 
 def test_the_fold_waits_for_a_complete_scan(env, monkeypatch):
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
     backup, config, project = env
     now = time.time()
     old = now - 20 * DAY
@@ -1107,8 +1105,7 @@ def test_the_fold_waits_for_a_complete_scan(env, monkeypatch):
     assert ledger.coverage().complete and not ledger._requests
 
 
-def test_a_copy_older_than_the_fold_line_is_not_counted_again(env, monkeypatch):
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+def test_a_copy_older_than_the_fold_line_is_not_counted_again(env):
     backup, config, project = env
     now = time.time()
     old = now - 20 * DAY
@@ -1133,7 +1130,6 @@ def test_hours_older_than_the_history_floor_are_dropped(env):
 
 
 def test_resumed_pieces_equal_one_pass_with_the_fold(env, monkeypatch):
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
     backup, config, project = env
     now = time.time()
     records = []
@@ -1329,10 +1325,9 @@ def test_a_damaged_read_state_is_dropped_and_the_file_read_again_without_countin
 
 
 @pytest.mark.parametrize("lost", ["request", "cell"])
-def test_a_dropped_request_or_hourly_sum_leaves_the_figures_before_it_incomplete(env, monkeypatch, lost):
+def test_a_dropped_request_or_hourly_sum_leaves_the_figures_before_it_incomplete(env, lost):
     # Such a row exists nowhere else, so a figure that would have counted it
     # is a lower bound from then on.
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
     backup, config, project = env
     now = time.time()
     old = now - 20 * DAY
@@ -1353,10 +1348,9 @@ def test_a_dropped_request_or_hourly_sum_leaves_the_figures_before_it_incomplete
     assert not reloaded.coverage().covers(now - 25 * DAY)
 
 
-def test_a_saved_ledger_loads_back_whole(env, monkeypatch):
+def test_a_saved_ledger_loads_back_whole(env):
     # Every structure the ledger saves must pass its own checks on load, or
     # the next save would drop it for good.
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
     backup, config, project = env
     now = time.time()
     old = now - 20 * DAY
@@ -1370,6 +1364,15 @@ def test_a_saved_ledger_loads_back_whole(env, monkeypatch):
     for name in ("_requests", "_hours", "_files", "_prompts", "_events"):
         assert getattr(loaded, name) == getattr(saved, name), name
     assert loaded.coverage() == saved.coverage()
+    # The same with hourly sums carried over from a version 3 file.
+    _as_version_3(backup, {ROSTER.tags()["2"]: {tokens._hour_key(old - DAY): [7, 8]}})
+    later = now + 9 * DAY
+    migrated = _ledger(backup, config, clock=_clock(later))
+    assert migrated._unsplit and migrated._hours and migrated.coverage().models_from
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(later))
+    for name in ("_requests", "_hours", "_unsplit", "_files", "_prompts", "_events"):
+        assert getattr(loaded, name) == getattr(migrated, name), name
+    assert loaded.coverage() == migrated.coverage()
 
 
 def test_a_cache_from_an_older_version_is_rebuilt(env):
@@ -1402,221 +1405,421 @@ def test_short_model():
     assert tokens.short_model(None) == "?"
 
 
-# -- Re-crediting the transcript window -----------------------------------------
+# -- A file of its own, with hourly sums per model ------------------------------
 
 
-def _cache(backup):
-    return backup / "cache" / tokens.CACHE_FILENAME
+def _as_version_3(backup, hours, history_from=None):
+    """Turn the saved ledger into the version 3 file earlier builds share,
+    with ``hours`` as its [sent, received] sums, and remove the fork's file."""
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    for key in ("modelsFrom", "unsplit", "windows"):
+        raw.pop(key, None)
+    raw.update(version=3, hours=hours)
+    if history_from is not None:
+        raw["historyFrom"] = history_from
+    (backup / "cache" / tokens.LEGACY_CACHE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
+    own.unlink()
+    return raw
 
 
-def _fail_write(*_args, **_kwargs):
-    raise OSError("disk full")
+def _v3_counts(raw, spans, roster):
+    """What the version 3 build summed over each span of a version 3 file:
+    rows credited by the stored account changes, the [sent, received] hours
+    for a span without a model filter that starts before ingestFrom, and a
+    filtered one there incomplete."""
+    events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
+    timeline = tokens._build_timeline(events, roster)
+    rows = [tokens._Request(*row) for row in raw["requests"]]
+    coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
+                               raw["historyFrom"], raw["ingestFrom"])
+    counts = []
+    for span in spans:
+        count = tokens.Count()
+        for row in rows:
+            if (row.sent_ts >= span.start and timeline.at(row.sent_ts) == span.tag
+                    and (span.fragment is None or span.fragment in (row.model or ""))):
+                count.sent += row.sent
+                count.received += row.output_tokens
+        if span.start < raw["ingestFrom"]:
+            if span.fragment is not None:
+                count.complete = False
+            else:
+                start_key = tokens._hour_key(span.start)
+                for key, (sent, received) in raw["hours"].get(span.tag, {}).items():
+                    if key >= start_key:
+                        count.sent += sent
+                        count.received += received
+        count.complete = count.complete and coverage.covers(span.start)
+        counts.append(count)
+    return counts
 
 
-def _window_ledger(env, now):
-    """A scanned ledger whose rows lie inside the window: 5,150 sent, 5,000
-    of them in b.jsonl."""
-    backup, config, project = env
-    _log_lines(backup, (now - 20 * DAY, "Switched from account 1 to 2"))
-    _write(project / "a.jsonl", [_user(now - 20 * DAY + 10), _reply(now - 20 * DAY + 11, "m1", inp=100),
-                                 _user(now - 2 * DAY), _reply(now - 2 * DAY + 1, "m2", inp=50)])
-    _write(project / "b.jsonl", [_user(now - 3 * DAY), _reply(now - 3 * DAY + 1, "m3", inp=5000)])
-    return _ledger(backup, config, clock=_clock(now))
+def test_the_ledger_has_a_file_of_its_own():
+    # Builds of upstream's code write another layout into tokens_ledger.json
+    # and discard a version they do not know, so the fork's history must
+    # stay out of that file.
+    assert tokens.CACHE_FILENAME == "tokens_ledger.fork.json"
+    assert tokens.LOCK_FILENAME == "tokens_ledger.fork.lock"
+    assert tokens.LEGACY_CACHE_FILENAME == "tokens_ledger.json"
 
 
-def _refused(ledger, **kwargs):
-    """Run the re-credit, check it saved nothing, and return its reason."""
-    before = ledger.cache_path.read_bytes()
-    result = ledger.recredit_window(**kwargs)
-    assert result["saved"] is False and result["reason"], result
-    assert ledger.cache_path.read_bytes() == before
-    return result["reason"]
-
-
-def test_recredit_window_equals_a_cold_read_of_the_window(env, monkeypatch):
-    # A ledger read the old way: rows folded at eight days and credited
-    # without the plain add the log shows now, prompts numbered differently,
-    # bytes behind its offsets, and the add stored as a renumbering.
-    backup, config, project = env
-    now = time.time()
-    tags = ROSTER.tags()
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
-    first, last = (now - 25 * DAY, "Switched from account 1 to 2"), (now - 5 * DAY, "Switched from account 3 to 1")
-    added = (now - 15 * DAY, "Added account 3: three@x (org: personal)")
-    _log_lines(backup, first, last)
-    edge = tokens._floor_hour(now - 30 * DAY) + 60  # in the hour before the window
-    first_hour = edge + 3600  # in the window's first hour
-    _write(project / "a.jsonl", [
-        _user(edge), _reply(edge + 1, "m0", inp=7),
-        _user(first_hour), _reply(first_hour + 1, "mS", inp=20000),
-        _user(now - 20 * DAY), _reply(now - 20 * DAY + 1, "m1", inp=100),
-        _user(now - 10 * DAY), _reply(now - 10 * DAY + 1, "m2", inp=1000),
-        _tool_result(now - 10 * DAY + 5), _reply(now - 10 * DAY + 6, "m3", inp=2000),
-        _user(now - 2 * DAY), _reply(now - 2 * DAY + 1, "m4", inp=10),
-    ])
-    agents = project / "a" / "subagents"
-    agents.mkdir(parents=True)
-    _write(agents / "agent-1.jsonl", [_user(now - 10 * DAY + 2), _reply(now - 10 * DAY + 3, "s1", inp=300)])
-    stale = _ledger(backup, config, clock=_clock(now))
-    history_from = stale.coverage().history_from
-    [misread] = stale.span_totals([tokens.Span(tags["3"], now - 16 * DAY)], ROSTER)
-    assert misread.sent == 0  # m2, m3 and s1 were folded onto slot 2
-
-    raw = json.loads(_cache(backup).read_text(encoding="utf-8"))
-    renumbered = {key: f"{key.rsplit(':', 1)[0]}:{int(key.rsplit(':', 1)[1]) + 3}" for key in raw["prompts"]}
-    raw["prompts"] = {renumbered[key]: meta for key, meta in raw["prompts"].items()}
-    raw["requests"] = [[*row[:3], renumbered.get(row[3], row[3]), *row[4:]] for row in raw["requests"]]
-    for info in raw["files"].values():
-        info["n"] += 3
-    raw["events"].append(list(tokens._parse_event(f"{_stamp(added[0])}{added[1]}")._replace(kind="add")))
-    _cache(backup).write_text(json.dumps(raw), encoding="utf-8")
-    _log_lines(backup, first, added, last)
-    _write(project / "a.jsonl", [_user(now - 60), _reply(now - 59, "m5", inp=1)], mode="a")
-    monkeypatch.setattr(tokens, "RETENTION_S", 45 * DAY)
-
-    stale = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    result = stale.recredit_window()
-    assert result["saved"] is True, result
-    start = tokens._floor_hour(now - 30 * DAY) + 3600
-    assert stale._ingest_from == start
-    assert (result["oldSent"], result["newSent"], result["daysFell"]) == (23410, 23411, 0)
-    assert result["cellsKept"] == 1
-    assert stale._hours == {tags["1"]: {tokens._hour_key(edge): [7, 5]}}
-    assert stale.coverage().history_from == history_from
-    cold = tokens.Ledger(backup / "cold", config_dir=config, log_path=backup / "claude-swap.log",
-                         clock=_clock(now))
-    cold._history_from = stale._history_from
-    cold._ingest_from = stale._ingest_from
-    cold.refresh(ROSTER, force=True)
-    assert stale._requests == cold._requests
-    assert stale._prompts == cold._prompts
-    assert stale._files == cold._files
-    assert stale._events == cold._events
-    assert stale.coverage() == cold.coverage()
-    spans = [tokens.Span(tag, start, fragment) for tag in tags.values() for fragment in (None, "opus")]
-    assert stale.span_totals(spans, ROSTER) == cold.span_totals(spans, ROSTER)
-    assert stale.totals(start, ROSTER) == cold.totals(start, ROSTER)
-    [moved] = stale.span_totals([tokens.Span(tags["3"], now - 16 * DAY)], ROSTER)
-    assert moved.sent == 1000 + 2000 + 300
-
-
-def test_recredit_window_refuses_when_a_transcript_cannot_be_read(env):
-    if sys.platform == "win32" or os.geteuid() == 0:
-        pytest.skip("needs file permissions that bind this user")
-    ledger = _window_ledger(env, time.time())
-    target = env[2] / "a.jsonl"
-    target.chmod(0)
-    try:
-        assert "could not be read" in _refused(ledger)
-    finally:
-        target.chmod(0o600)
-
-
-def test_recredit_window_refuses_when_a_folder_cannot_be_read(env):
-    if sys.platform == "win32" or os.geteuid() == 0:
-        pytest.skip("needs file permissions that bind this user")
+def test_a_ledger_of_another_layout_in_the_shared_file_is_left_alone(env):
     backup, config, project = env
     now = time.time()
-    _write(project / "a.jsonl", [_user(now - 2 * DAY), _reply(now - 2 * DAY + 1, "m1", inp=100_000)])
-    agents = project / "a" / "subagents"
-    agents.mkdir(parents=True)
-    _write(agents / "agent-1.jsonl", [_user(now - 2 * DAY + 2), _reply(now - 2 * DAY + 3, "s1", inp=10)])
-    ledger = _ledger(backup, config, clock=_clock(now))
-    agents.chmod(0)
-    try:
-        assert "could not be read" in _refused(ledger)
-    finally:
-        agents.chmod(0o700)
+    shared = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
+    shared.parent.mkdir()
+    shared.write_text(json.dumps({"version": 4, "files": {}, "requests": [], "prompts": {}, "sessions": {}}),
+                      encoding="utf-8")
+    before = shared.read_bytes()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    ledger = _ledger(backup, config)
+    assert [p.sent for p in ledger.prompts()] == [42]
+    assert shared.read_bytes() == before
+    assert json.loads((backup / "cache" / tokens.CACHE_FILENAME).read_text())["version"] == tokens.CACHE_VERSION
+    assert (backup / "cache" / tokens.LOCK_FILENAME).exists()
 
 
-def test_recredit_window_refuses_any_loss(env):
-    # Half a percent of the window gone is still tokens that exist nowhere else.
+def test_a_version_3_ledger_is_carried_over_on_first_load_and_left_as_it_was(env):
     backup, config, project = env
     now = time.time()
-    _write(project / "a.jsonl", [_user(now - 2 * DAY), _reply(now - 2 * DAY + 1, "m1", inp=9950)])
-    _write(project / "b.jsonl", [_user(now - 3 * DAY), _reply(now - 3 * DAY + 1, "m2", inp=50)])
-    ledger = _ledger(backup, config, clock=_clock(now))
-    (project / "b.jsonl").unlink()
-    assert "found less" in _refused(ledger)
+    _log_switches(backup, (now - 3000, "1", "2"))
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1", inp=90, out=7),
+                                 _user(now - 50), _reply(now - 49, "m2", inp=10)])
+    built = _ledger(backup, config, clock=_clock(now))
+    ingest = built.coverage().ingest_from
+    tag = ROSTER.tags()["2"]
+    cell = {tag: {tokens._hour_key(ingest - 5 * 3600): [5000, 45]}}
+    raw = _as_version_3(backup, cell, history_from=ingest - DAY)
+    legacy = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
+    before = legacy.read_bytes()
+
+    carried = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    for name in ("_requests", "_files", "_prompts", "_events"):
+        assert getattr(carried, name) == getattr(built, name), name
+    assert (carried._unsplit, carried._hours) == (cell, {})
+    coverage = carried.coverage()
+    assert (coverage.scanned_at, coverage.ingest_from, coverage.history_from) == (
+        raw["scannedAt"], ingest, ingest - DAY)
+    assert coverage.models_from == ingest
+    [count] = carried.span_totals([tokens.Span(tag, ingest - DAY)], ROSTER)
+    assert (count.sent, count.received, count.complete) == (5100, 57, True)
+
+    carried.refresh(ROSTER, force=True)
+    assert (backup / "cache" / tokens.CACHE_FILENAME).exists()
+    assert legacy.read_bytes() == before
+    legacy.write_text("{}", encoding="utf-8")
+    again = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert again._unsplit == cell and again.coverage().models_from == ingest
 
 
-def test_recredit_window_refuses_account_changes_read_in_another_time_zone(env):
-    # Log stamps carry no zone: read in another one, a stored switch would move.
-    if sys.platform == "win32":
-        pytest.skip("no time.tzset")
-    backup, config, project = env
-    with pytest.MonkeyPatch.context() as zone:
-        try:
-            zone.setenv("TZ", "EST5")
-            time.tzset()
-            ledger = _window_ledger(env, time.time())
-            zone.setenv("TZ", "UTC0")
-            time.tzset()
-            assert "time zone" in _refused(ledger)
-        finally:
-            zone.undo()
-            time.tzset()
-
-
-def test_recredit_window_refuses_when_a_transcript_is_gone(env):
-    # Tokens sent since the last scan do not hide the loss.
-    backup, config, project = env
-    now = time.time()
-    _window_ledger(env, now)
-    (project / "b.jsonl").unlink()
-    _write(project / "c.jsonl", [_user(now + 1000), _reply(now + 1001, "m9", inp=9000)])
-    later = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 3600))
-    assert "found less" in _refused(later)
-    assert sum(p.sent for p in later.prompts(roster=ROSTER)) == 5150
-
-
-def test_recredit_window_refuses_when_an_account_change_is_gone_from_the_log(env):
-    backup, config, project = env
-    ledger = _window_ledger(env, time.time())
-    (backup / "claude-swap.log").write_text("", encoding="utf-8")
-    assert "missing from the log" in _refused(ledger)
-
-
-def test_recredit_window_refuses_while_another_process_holds_the_ledger(env):
-    ledger = _window_ledger(env, time.time())
-    lock = FileLock(ledger.lock_path)
-    assert lock.acquire(timeout=1)
-    try:
-        assert _refused(ledger, lock_timeout=0.1) == "ledger busy"
-    finally:
-        lock.release()
-
-
-def test_recredit_window_refuses_when_rows_could_fold_during_the_read(env, monkeypatch):
-    # The read credits by an empty roster: a row it folded would lose its account.
-    ledger = _window_ledger(env, time.time())
-    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
-    assert "less than the window" in _refused(ledger)
-
-
-def test_recredit_window_refuses_rows_older_than_the_fold_line(env):
+def test_an_unreadable_own_file_is_set_aside_and_the_earlier_ledger_carried_over(env, caplog):
+    # Its bytes stay for whoever can read them; the earlier ledger's history
+    # carries over, and a pause past the cleanup line would mark what it
+    # could not have read.
     backup, config, project = env
     now = time.time()
-    _window_ledger(env, now)
-    raw = json.loads(_cache(backup).read_text(encoding="utf-8"))
-    raw["ingestFrom"] = now - 50 * DAY
-    _cache(backup).write_text(json.dumps(raw), encoding="utf-8")
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    _ledger(backup, config, clock=_clock(now))
+    _as_version_3(backup, {})
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    own.write_text("not json", encoding="utf-8")
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert "fold line" in _refused(ledger)
+    [aside] = (backup / "cache").glob(tokens.CACHE_FILENAME + ".unusable-*")
+    assert aside.read_text(encoding="utf-8") == "not json" and not own.exists()
+    assert [r.sent for r in ledger._requests] == [42]
+    assert "moved aside" in caplog.text
+    ledger.refresh(ROSTER, force=True)
+    assert json.loads(own.read_text(encoding="utf-8"))["version"] == tokens.CACHE_VERSION
 
 
-def test_recredit_window_keeps_the_cache_when_the_save_fails(env, monkeypatch):
-    now = time.time()
-    ledger = _window_ledger(env, now)
-    _write(env[2] / "c.jsonl", [_user(now - 50), _reply(now - 49, "m9", inp=9000)])
-    monkeypatch.setattr(tokens, "atomic_write_bytes", _fail_write)
-    assert _refused(ledger) == "save failed"
-    assert sum(p.sent for p in ledger.prompts(roster=ROSTER)) == 5150  # not the re-read's 14,150
-
-
-def test_recredit_window_refuses_a_ledger_that_was_never_scanned(env):
+def test_a_ledger_of_a_later_build_is_neither_read_nor_replaced(env, caplog):
     backup, config, project = env
-    ledger = tokens.Ledger(backup, config_dir=config)
-    result = ledger.recredit_window()
-    assert (result["saved"], result["reason"]) == (False, "never scanned")
-    assert not ledger.cache_path.exists()
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    own.parent.mkdir()
+    later = json.dumps({"version": tokens.CACHE_VERSION + 1, "hours": {"t": {"2026-01-01T00": 1}}})
+    own.write_text(later, encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert not ledger.refresh(ROSTER, force=True)
+    assert not ledger._save_cache()
+    assert own.read_text(encoding="utf-8") == later
+    assert "written by a later build" in caplog.text
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions")
+def test_an_unreadable_own_file_that_cannot_be_moved_is_left_alone(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    cache = backup / "cache"
+    cache.mkdir()
+    own = cache / tokens.CACHE_FILENAME
+    own.write_text("not json", encoding="utf-8")
+    cache.chmod(0o500)
+    try:
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+        assert not ledger.refresh(ROSTER, force=True)
+        assert own.read_text(encoding="utf-8") == "not json"
+    finally:
+        cache.chmod(0o700)
+
+
+def test_folded_hours_keep_each_model_and_its_four_counts(env):
+    backup, config, project = env
+    now = time.time()
+    at = tokens._floor_hour(now - 10 * DAY) + 60
+    _write(project / "s.jsonl", [
+        _user(at), _reply(at + 1, "m1", inp=1, cache_read=20, cache_write=300, out=4000),
+        _tool_result(at + 2), _reply(at + 3, "m2", inp=5, cache_read=6, cache_write=7, out=8,
+                                     model="claude-fable-5-1"),
+        _tool_result(at + 4), _reply(at + 5, "m3", inp=1, cache_read=1, cache_write=1, out=1,
+                                     model="claude-fable-5-1"),
+    ])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    assert ledger._hours == {tag: {tokens._hour_key(at): {
+        "claude-opus-5-5": [1, 20, 300, 4000], "claude-fable-5-1": [6, 7, 8, 9]}}}
+    fable, every = ledger.span_totals([tokens.Span(tag, at - 3600, "fable"), tokens.Span(tag, at - 3600)], ROSTER)
+    assert (fable.sent, fable.received, fable.complete) == (21, 9, True)
+    assert (every.sent, every.received, every.complete) == (342, 4009, True)
+
+
+def test_unsplit_hours_count_in_totals_and_leave_model_sums_incomplete(env):
+    backup, config, project = env
+    now = time.time()
+    at = now - 3 * DAY
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, model="claude-fable-5-1")])
+    ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
+    tag = ROSTER.tags()["1"]
+    _as_version_3(backup, {tag: {tokens._hour_key(ingest - 2 * 3600): [1000, 1]}}, history_from=ingest - DAY)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    every, fable, later = ledger.span_totals([
+        tokens.Span(tag, ingest - DAY), tokens.Span(tag, ingest - DAY, "fable"), tokens.Span(tag, ingest, "fable"),
+    ], ROSTER)
+    assert (every.sent, every.complete) == (1010, True)
+    assert (fable.sent, fable.complete) == (10, False)
+    assert (later.sent, later.complete) == (10, True)
+
+
+def test_a_first_build_keeps_every_hour_by_model(env):
+    backup, config, project = env
+    now = time.time()
+    at = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, model="claude-fable-5-1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    coverage = ledger.coverage()
+    assert ledger._unsplit == {} and coverage.models_from == coverage.history_from
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], coverage.history_from, "fable")], ROSTER)
+    assert (count.sent, count.complete) == (10, True)
+
+
+def test_the_migration_and_the_first_fold_keep_every_figure(env, monkeypatch):
+    # The version 3 ledger an earlier build kept raw rows for 45 days; this
+    # build moves it into its own file and folds every row older than eight
+    # days at once. No span the views ask for may change. 600 requests.
+    backup, config, project = env
+    now = time.time()
+    monkeypatch.setattr(tokens, "RETENTION_S", 45 * DAY)
+    records, switches = [], []
+    for i in range(600):
+        at = now - 30 * DAY + i * 72 * 60
+        model = "claude-fable-5-1" if i % 3 == 0 else "claude-opus-5-5"
+        records += [_user(at, f"p{i}"), _reply(at + 1, f"m{i}", inp=10 + i, cache_read=i, out=1 + i % 7,
+                                                model=model)]
+        if i % 40 == 0:
+            switches.append((at - 30, str(1 + (i // 40) % 3), str(1 + (i // 40 + 1) % 3)))
+    assert len(records) == 1200
+    _write(project / "s.jsonl", records)
+    _log_switches(backup, *switches)
+    built = _ledger(backup, config, clock=_clock(now))
+    ingest = built.coverage().ingest_from
+    tags = ROSTER.tags()
+    hours = {tags["1"]: {tokens._hour_key(ingest - 30 * 3600): [20000, 20]},
+             tags["2"]: {tokens._hour_key(ingest - 2 * DAY): [20000, 20],
+                         tokens._hour_key(ingest - 3600): [20000, 20]}}
+    raw = _as_version_3(backup, hours, history_from=ingest - 3 * DAY)
+    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+    starts = [0.0, raw["historyFrom"], tokens._floor_hour(now - 31 * DAY), tokens._floor_hour(now - 20 * DAY),
+              now - 7 * DAY, now - 5 * 3600,
+              ingest - 30 * 3600, ingest - 2 * DAY + 1800]  # at an unsplit hour, and inside one
+    spans = [tokens.Span(tag, start, fragment) for tag in tags.values() for start in starts
+             for fragment in (None, "fable")]
+    expected = _v3_counts(raw, spans, ROSTER)
+
+    migrated = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert migrated.span_totals(spans, ROSTER) == expected
+    migrated.refresh(ROSTER, force=True)  # folds at eight days
+    coverage = migrated.coverage()
+    assert coverage.ingest_from == tokens._floor_hour(now - 8 * DAY)
+    assert (coverage.history_from, coverage.models_from) == (raw["historyFrom"], ingest)
+    assert migrated.span_totals(spans, ROSTER) == expected
+    reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert reloaded.span_totals(spans, ROSTER) == expected
+    total = sum(c.sent for c in reloaded.span_totals([tokens.Span(t, 0.0) for t in tags.values()], ROSTER))
+    assert total == sum(tokens._Request(*row).sent for row in raw["requests"]) + 60000
+    unsplit = [key for cells in reloaded._unsplit.values() for key in cells]
+    by_model = [key for cells in reloaded._hours.values() for key in cells]
+    assert max(unsplit) < tokens._hour_key(ingest) <= min(by_model)
+
+
+def test_damaged_hours_are_dropped_on_load_and_leave_the_figures_before_them_incomplete(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw["hours"] = {"t": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4], "bad": [1, 2]}, "x": 5}}
+    raw["unsplit"] = {"t": {"2026-11-10T10": [7, 8], "2026-11-10T11": "?"}}
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger._hours == {"t": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4]}}}
+    assert ledger._unsplit == {"t": {"2026-11-10T10": [7, 8]}}
+    assert ledger.coverage().history_from == own.stat().st_mtime
+    assert ledger.coverage().models_from >= ledger.coverage().history_from
+
+
+@pytest.mark.parametrize("damage", [
+    {"unsplit": {"T": {"2026-11-10T10": [7, 8], "2026-11-10T11": "?"}}},
+    {"unsplit": {"T": 5}},
+    {"hours": {"T": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4], "bad": [1, 2]}}}},
+    {"hours": {"T": {"2026-13-01T00": {"claude-opus-5-5": [1, 2, 3, 4]}}}},
+    {"hours": [1]},
+    {"hours": {"T": {"2026-11-20T10": [1, 2, 3, 4]}}},
+    {"legacy-hours": {"T": {"2026-11-10T10": "?"}}},
+], ids=["unsplit-cell", "unsplit-tag", "model", "hour-key", "hours-list", "model-cells", "legacy-cell"])
+def test_each_lost_sum_on_its_own_moves_the_history_start(env, damage):
+    # A sum exists nowhere else: losing any one of them marks the figures
+    # before the file's last save as lower bounds.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    damage = json.loads(json.dumps(damage).replace('"T"', json.dumps(tag)))
+    saved_at = now - 2 * DAY
+    if "legacy-hours" in damage:
+        _as_version_3(backup, damage["legacy-hours"])
+        path = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
+    else:
+        path = backup / "cache" / tokens.CACHE_FILENAME
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.update(damage)
+        path.write_text(json.dumps(raw), encoding="utf-8")
+    os.utime(path, (saved_at, saved_at))
+    assert tokens.Ledger(backup, config_dir=config, clock=_clock(now)).coverage().history_from == saved_at
+
+
+def test_the_model_start_moves_with_the_history_start(env):
+    # No hour before the history start can count by model, and none before
+    # the newest unsplit hour.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    later = now + 31 * DAY  # a pause longer than Claude Code's cleanup period
+    coverage = _ledger(backup, config, clock=_clock(later)).coverage()
+    assert coverage.models_from == coverage.history_from == tokens._floor_hour(later - 30 * DAY)
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw["unsplit"] = {"t": {tokens._hour_key(later - 3600): [7, 8]}}
+    raw["modelsFrom"] = None
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(later)).coverage()
+    assert loaded.models_from == tokens._floor_hour(later - 3600) + 3600
+
+
+def test_no_unsplit_hour_counts_by_model_whatever_the_scan_state_says(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
+    tag = ROSTER.tags()["1"]
+    _as_version_3(backup, {tag: {tokens._hour_key(ingest + 2 * 3600): [7, 8]}})
+    migrated = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert migrated.coverage().models_from == ingest + 3 * 3600
+    migrated.refresh(ROSTER, force=True)
+    # A forgotten scan state moves the history start to the last save.
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw.update(unsplit={tag: {tokens._hour_key(now - 3600): [7, 8]}}, scannedAt="damaged")
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    os.utime(own, (now - 10 * DAY, now - 10 * DAY))
+    coverage = _ledger(backup, config, clock=_clock(now)).coverage()
+    assert coverage.history_from == now - 10 * DAY
+    assert coverage.models_from == tokens._floor_hour(now - 3600) + 3600
+
+
+
+def test_a_forgotten_scan_state_reads_nothing_twice_and_marks_the_sums_it_cannot_place(env):
+    # A request folded into the hourly sums, its transcript no longer listed:
+    # with the scan state forgotten, a fresh read must neither count it again
+    # nor call the figures before the last save complete.
+    backup, config, project = env
+    now = time.time()
+    old = now - 10 * DAY
+    path = project / "s.jsonl"
+    _write(path, [_user(old), _reply(old + 1, "m1", inp=1000)])
+    os.utime(path, (old + 1, old + 1))
+    _ledger(backup, config, clock=_clock(now))
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw.update(files={}, requests=[], scannedAt="damaged")
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = _ledger(backup, config, clock=_clock(now))
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], now - 20 * DAY)], ROSTER)
+    assert (count.sent, count.complete) == (1000, False)
+
+
+def test_a_dropped_row_before_the_first_walk_still_moves_the_history_start(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw.update(historyFrom=None, requests=raw["requests"] + [["damaged"]])
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    os.utime(own, (now - 3600, now - 3600))
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == now - 3600
+
+
+def test_a_scan_state_time_past_any_date_is_forgotten_like_a_damaged_one(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw.update(scannedAt=1e20)
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert loaded.coverage().scanned_at is None
+    loaded.refresh(ROSTER)
+    assert loaded.coverage().scanned_at == now
+
+
+def test_upstreams_version_3_layout_is_not_carried_over(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    shared = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
+    shared.parent.mkdir()
+    row = [now - 9, now - 10, "s", None, "claude-opus-5-5", "m0", 500, 0, 0, 1]
+    shared.write_text(json.dumps({"version": 3, "files": {}, "requests": [row], "prompts": {},
+                                  "sessions": {}}), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger._requests == []
+
+
+def test_requests_are_kept_one_by_one_for_eight_days(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "m1"),
+                                 _user(now - 7 * DAY), _reply(now - 7 * DAY + 1, "m2")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert tokens.RETENTION_S == 8 * DAY
+    assert [r.msg_id for r in ledger._requests] == ["m2"]
