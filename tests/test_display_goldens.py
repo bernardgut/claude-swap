@@ -16,7 +16,7 @@ and cswap write them, and the ledger reads them once before the view, so no
 golden depends on a time budget.
 
 A golden moves only with a contract change named in ``NAMED_CHANGES``, which
-also lists the goldens each change may move. Make the change, then run::
+also lists the goldens the change moves. Make the change, then run::
 
     CSWAP_GOLDENS_UPDATE=<change> uv run pytest tests/test_display_goldens.py -n 0
 
@@ -24,15 +24,23 @@ Each golden that renders differently is rewritten and its case fails, so the
 run lists what moved, and ``MANIFEST`` adds the change to that golden's
 line. ``MANIFEST`` holds, per golden, the start of the sha256 of its text
 and its provenance: the build whose code first rendered it, then each
-change that moved it. A golden edited by hand fails
-``test_the_manifest_names_every_golden_and_its_bytes``.
+change that moved it. A golden edited by hand, or listed by a change that
+never moved it, fails ``test_the_manifest_names_every_golden_and_its_bytes``.
 
 Base mode re-proves the goldens no change has moved on the code that first
 rendered them, checked by the hash of its ``tokens.py``, and skips the
 others::
 
     CSWAP_GOLDENS_BASE=1 uv run pytest tests/test_display_goldens.py \\
-        -o pythonpath=<checkout of a22bb18>/src
+        -n 0 -o pythonpath=<checkout of a22bb18>/src
+
+A named change never records a new golden. A new case is first recorded
+under ``ORIGIN``, with ``ORIGIN``'s code, so base mode re-proves it too.
+Select it by its golden, so the run renders every case that shares the
+golden and fails if any of them renders other bytes::
+
+    CSWAP_GOLDENS_UPDATE=a22bb18 uv run pytest tests/test_display_goldens.py \\
+        -n 0 -o pythonpath=<checkout of a22bb18>/src -k <golden>
 
 A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible
 and safe from editors, and writes each ESC byte as the four characters
@@ -449,6 +457,56 @@ def billing_day() -> Scenario:
     )
 
 
+def older() -> Scenario:
+    """Previous billing periods against a 32-day history.
+
+    The cleanup period, 32 days, equals ORIGIN's ``HISTORY_DAYS``, so both
+    builds keep the same history. Slot 2's previous period begins after the
+    history does; slot 1's lies 93.6 % inside it, slot 5's 90.0 %, slot 6's
+    89.9 %, slot 4's 75.4 % and slot 3's 19.2 %. Slot 7 subscribed five days
+    ago, inside the calendar month. Slot 1's first request is older than the
+    history, so no build counts it. Slot 4's header is too long for 80 columns.
+    """
+    accounts = (
+        _max({"five_hour": window(34, 3 * H + 20 * M), "seven_day": window(10, 6 * D)},
+             created="2025-07-06T10:00:00Z"),
+        Acct("2", "dev@example.com", "org-dev",
+             plan=plan("default_claude_ai", org_type="claude_pro", name="Pro",
+                       created="2024-11-08T14:05:00Z"),
+             entry=reading({"five_hour": window(8, H + 50 * M), "seven_day": window(21, 3 * D)})),
+        _ultra("3", {"seven_day": window(20, 2 * D)}),
+        Acct("4", "platform-engineering@acme-corporation.example", "org-acme", "Acme Corp",
+             alias="platform",
+             plan=plan("default_claude_max_5x", org_type="claude_team", name="Team"),
+             entry=reading({"five_hour": window(12, 4 * H + 10 * M)})),
+        Acct("5", "exact@example.com", "org-exact", plan=_max_plan("2025-04-05T08:20:00Z"),
+             entry=reading({"seven_day": window(15, 5 * D)})),
+        Acct("6", "short@example.com", "org-short", plan=_max_plan("2025-03-05T07:20:00Z"),
+             entry=reading({"seven_day": window(25, 5 * D)})),
+        Acct("7", "new@example.com", "org-new", plan=_max_plan("2026-12-05T10:20:00Z"),
+             entry=reading({"seven_day": window(5, 5 * D)})),
+    )
+    intervals = (
+        (-33 * D, "1", (Req(-33 * D + 10 * M, inp=1_000, cache_read=700 * MIL, out=2 * MIL),
+                        Req(-30 * D, inp=2_000, cache_read=1_400 * MIL, out=9 * MIL))),
+        (-28 * D, "3", (Req(-28 * D + 10 * M, inp=3_000, cache_read=410 * MIL, out=1_600_000),
+                        Req(-25 * D + 10 * M, inp=1_000, cache_read=520 * MIL, out=2 * MIL))),
+        (-20 * D, "4", (Req(-20 * D + 10 * M, inp=900, cache_read=88 * MIL, out=400_000),)),
+        (-18 * D, "5", (Req(-18 * D + 10 * M, inp=600, cache_read=61 * MIL, out=250_000),)),
+        (-16 * D, "6", (Req(-16 * D + 10 * M, inp=400, cache_read=37 * MIL, out=120_000),)),
+        (-15 * D, "2", (Req(-15 * D + 10 * M, inp=1_500, cache_read=23 * MIL, out=170_000),)),
+        (-14 * D, "7", (Req(-14 * D + 10 * M, inp=500, cache_read=44 * MIL, out=210_000),)),
+        (-12 * D, "1", (Req(-12 * D + 10 * M, inp=1_200, cache_read=930 * MIL, out=8 * MIL),)),
+        (-7 * D, "7", (Req(-7 * D + 10 * M, inp=300, cache_read=12 * MIL, out=64_000),)),
+        (-5 * D, "4", (Req(-5 * D + 10 * M, inp=700, cache_read=12 * MIL, out=80_000),)),
+        (-4 * D, "5", (Req(-4 * D + 10 * M, inp=300, cache_read=9 * MIL, out=40_000),)),
+        (-3 * D, "1", (Req(-3 * D + 10 * M, inp=1_100, cache_read=1_100 * MIL, out=5 * MIL),)),
+        (-2 * D, "6", (Req(-2 * D + 10 * M, inp=200, cache_read=4 * MIL, out=30_000),)),
+        (-H, "2", (Req(-50 * M, inp=420, cache_read=1_400_000, out=3_400),)),
+    )
+    return Scenario(accounts, "1", intervals, cleanup_days=32)
+
+
 def wire() -> Scenario:
     """Two accounts read through the real usage collector."""
     accounts = (
@@ -487,6 +545,7 @@ SCENARIOS = {
     "billing-day": billing_day,
     "edges": edges,
     "anchors": anchors,
+    "older": older,
     "wire": wire,
     "wire-off": _off(wire),
 }
@@ -499,7 +558,8 @@ SCENARIOS = {
 class Case:
     """One rendering: a view of a scenario in a state, and the golden it must match.
 
-    ``columns`` None is piped output; otherwise a terminal that wide.
+    ``columns`` None is piped output, rendered with ``COLUMNS`` set to
+    ``piped_columns``; otherwise a terminal that wide.
     """
 
     golden: str
@@ -508,45 +568,57 @@ class Case:
     columns: int | None = None
     state: str = "complete"
     colour: bool = False
+    piped_columns: int = 20
 
 
-# Cases that share a golden render the same bytes and must keep doing so.
-# The fleet's 'Opus 4.8' label widens the label column, so its bars need 102
-# columns (its widest plain row is 91); the widest usual block (worst) needs
-# 99 in list and 96 in status, and 9 more with an age suffix (worst-aged).
-# Widths at which the plain rows are wider than the terminal get files of
-# their own (fleet 90 and 80, worst 87 and 84, worst-aged 96 and 93), so a
-# change to how such rows wrap moves only those.
+# Cases that share a golden render the same bytes and must keep doing so. A
+# terminal narrower than a view's widest plain row or header gets a golden of
+# its own, so a change to how such lines wrap moves only those.
 CASES = [
-    *(Case("fleet--list.txt", "fleet", "list", columns) for columns in (None, 101, 99, 98)),
+    # 'Opus 4.8' widens the fleet's label column: its bars need 102 columns, its plain rows 91.
+    *(Case("fleet--list.txt", "fleet", "list", columns) for columns in (None, 101, 99, 98, 91)),
     Case("fleet--list--90.txt", "fleet", "list", 90),
     Case("fleet--list--80.txt", "fleet", "list", 80),
     Case("fleet--list--102.txt", "fleet", "list", 102),
     Case("fleet--list--140.txt", "fleet", "list", 140),
     Case("fleet--status.txt", "fleet", "status"),
     Case("fleet--status--140.txt", "fleet", "status", 140),
+    # Narrower than the fleet's status rows, which need 88 columns.
+    Case("fleet--status--84.txt", "fleet", "status", 84),
     Case("fleet--list.json", "fleet", "list-json"),
     Case("fleet--status.json", "fleet", "status-json"),
     Case("fleet--switch.txt", "fleet", "switch-2"),
     Case("fleet-off--list.txt", "fleet-off", "list"),
     Case("fleet-off--status.txt", "fleet-off", "status"),
+    # The widest usual block: its bars need 99 columns in list and 96 in status,
+    # its plain rows 88 and 85, and each 9 more with an age suffix (worst-aged).
     *(
         case
-        for name, (lbars, lplain, lnarrow), (sbars, splain, snarrow) in (
-            ("worst", (99, 98, 87), (96, 95, 84)),
-            ("worst-aged", (108, 107, 96), (105, 104, 93)),
+        for name, (lbars, lplain, lfit, lnarrow), (sbars, splain, sfit, snarrow) in (
+            ("worst", (99, 98, 88, 87), (96, 95, 85, 84)),
+            ("worst-aged", (108, 107, 97, 96), (105, 104, 94, 93)),
         )
         for case in (
             Case(f"{name}--list--{lbars}.txt", name, "list", lbars),
             Case(f"{name}--list.txt", name, "list"),
             Case(f"{name}--list.txt", name, "list", lplain),
+            Case(f"{name}--list.txt", name, "list", lfit),
             Case(f"{name}--list--{lnarrow}.txt", name, "list", lnarrow),
             Case(f"{name}--status--{sbars}.txt", name, "status", sbars),
             Case(f"{name}--status.txt", name, "status"),
             Case(f"{name}--status.txt", name, "status", splain),
+            Case(f"{name}--status.txt", name, "status", sfit),
             Case(f"{name}--status--{snarrow}.txt", name, "status", snarrow),
         )
     ),
+    # Narrower than the worst block's plain rows (88 and 85): 80, 60, and in
+    # list 79 and 78, where its bars without token cells fit and no longer do.
+    Case("worst--list--80.txt", "worst", "list", 80),
+    Case("worst--list--79.txt", "worst", "list", 79),
+    Case("worst--list--78.txt", "worst", "list", 78),
+    Case("worst--list--60.txt", "worst", "list", 60),
+    Case("worst--status--80.txt", "worst", "status", 80),
+    Case("worst--status--60.txt", "worst", "status", 60),
     *(
         Case(f"notes-{state}--{golden}", "notes", view, state=state)
         for state in ("complete", "skipped", "failed", "reading", "cut-walk")
@@ -564,8 +636,25 @@ CASES = [
     Case("edges--list--140.txt", "edges", "list", 140),
     Case("anchors--list.txt", "anchors", "list"),
     Case("anchors--list.json", "anchors", "list-json"),
+    # The older scenario piped, in colour, and at 140, where every line fits;
+    # at 80 its bars fit but slot 4's header does not; at 72 its plain rows fit
+    # but its bars do not; at 60 neither its rows nor slot 4's head alone fit.
+    Case("older--list.txt", "older", "list"),
+    Case("older--list--colour.txt", "older", "list", colour=True),
+    Case("older--list--140.txt", "older", "list", 140, colour=True),
+    Case("older--list--80.txt", "older", "list", 80, colour=True),
+    Case("older--list--72.txt", "older", "list", 72),
+    Case("older--list--60.txt", "older", "list", 60),
+    # Its status at 80, where the bars fit, and at 60, narrower than its rows.
+    Case("older--status.txt", "older", "status"),
+    Case("older--status--80.txt", "older", "status", 80, colour=True),
+    Case("older--status--60.txt", "older", "status", 60),
     Case("colour--list--100.txt", "colour", "list", 100, colour=True),
     Case("colour--list.txt", "colour", "list", colour=True),
+    Case("colour--list.txt", "colour", "list", 88, colour=True),
+    # In colour, narrower than the scenario's plain rows (88 columns).
+    Case("colour--list--80.txt", "colour", "list", 80, colour=True),
+    Case("colour--list--60.txt", "colour", "list", 60, colour=True),
     *(
         Case(f"{name}--{golden}", name, view, columns)
         for name in ("wire", "wire-off")
@@ -576,6 +665,12 @@ CASES = [
         )
     ),
 ]
+
+# Piped output reads no width, so each piped text case also renders at 10_000
+# columns: a fit test that ran on piped output would move a golden at 20, where
+# no row fits, or at 10_000, where every bar does.
+CASES += [replace(case, piped_columns=10_000) for case in CASES
+          if case.columns is None and case.golden.endswith(".txt")]
 
 # The scenarios whose JSON goldens hold the whole payload; the others hold _projection.
 _FULL_PAYLOADS = ("fleet", "wire", "wire-off")
@@ -929,7 +1024,7 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     STATES[case.state](sw, monkeypatch, home)
     monkeypatch.setattr(printer, "stdout_is_terminal", lambda: case.columns is not None)
     # shutil.get_terminal_size reads COLUMNS first.
-    monkeypatch.setenv("COLUMNS", str(case.columns or 100))
+    monkeypatch.setenv("COLUMNS", str(case.columns or case.piped_columns))
     monkeypatch.setattr(printer, "_colors_enabled", case.colour)
     capsys.readouterr()
     if case.view == "list":
@@ -997,41 +1092,56 @@ def _check_mode() -> None:
         )
 
 
-# Goldens this run wrote: a later case that differs from one needs a golden of its own.
-_WRITTEN: set[str] = set()
+# The case of this run that matched or wrote each golden: a later case that differs fails.
+_SEEN: dict[str, Case] = {}
 
 
-@pytest.mark.parametrize("case", CASES, ids=lambda case: f"{case.golden}@{case.columns or 'piped'}")
-def test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys):
-    _check_mode()
-    provenance = _read_manifest().get(case.golden, ("", []))[1]
-    if BASE and provenance != [ORIGIN]:
-        pytest.skip(f"moved since {ORIGIN}: {' '.join(provenance) or 'not recorded'}")
-    actual = render(case, temp_home, monkeypatch, capsys)
+def _update_refusal(update: str, case: Case, provenance: list[str], exists: bool) -> str | None:
+    """Why ``update`` may not write ``case``'s golden, or None.
+
+    Only the origin's own code records a new golden, so every golden starts
+    as ORIGIN rendered it; a named change moves only the goldens it lists.
+    """
+    if update == ORIGIN:
+        if provenance not in ([], [ORIGIN]):
+            return f"{case.golden} has moved since {ORIGIN}; record it under a named change"
+    elif not exists:
+        return f"{case.golden} is new: record it under {ORIGIN} first, with {ORIGIN}'s code"
+    elif case.golden not in NAMED_CHANGES[update][1]:
+        return f"{update} does not move {case.golden}"
+    if case.golden in _SEEN:
+        return (
+            f"{case} renders other bytes than {_SEEN[case.golden]}, which this run matched or wrote;"
+            " one of them needs a golden of its own"
+        )
+    return None
+
+
+def _check_golden(case: Case, actual: str, provenance: list[str], update: str) -> None:
+    """Pass if ``actual`` is ``case``'s golden; fail otherwise.
+
+    An ``update`` first writes ``actual`` as the golden and adds itself to the
+    golden's ``MANIFEST`` line, where ``_update_refusal`` allows it; a refusal
+    writes nothing.
+    """
     path = GOLDENS / case.golden
     expected = path.read_text(encoding="utf-8") if path.exists() else None
     if actual == expected:
+        _SEEN[case.golden] = case
         return
-    if UPDATE:
-        assert UPDATE != ORIGIN or provenance in ([], [ORIGIN]), (
-            f"{case.golden} has moved since {ORIGIN}; record it under a named change"
-        )
-        assert UPDATE == ORIGIN or case.golden in NAMED_CHANGES[UPDATE][1], (
-            f"{UPDATE} does not move {case.golden}"
-        )
-        assert case.golden not in _WRITTEN, (
-            f"{case} renders other bytes than its golden; give it a golden of its own"
-        )
+    if update:
+        refusal = _update_refusal(update, case, provenance, expected is not None)
+        assert refusal is None, refusal
         GOLDENS.mkdir(parents=True, exist_ok=True)
         path.write_text(actual, encoding="utf-8")
-        _WRITTEN.add(case.golden)
+        _SEEN[case.golden] = case
         manifest = _read_manifest()
         manifest[case.golden] = (
             _digest(path.read_text(encoding="utf-8")),
-            provenance if UPDATE in provenance else [*provenance, UPDATE],
+            provenance if update in provenance else [*provenance, update],
         )
         _write_manifest(manifest)
-        pytest.fail(f"{case.golden} written under {UPDATE}", pytrace=False)
+        pytest.fail(f"{case.golden} written under {update}", pytrace=False)
     diff = "".join(difflib.unified_diff(
         (expected or "").splitlines(keepends=True), actual.splitlines(keepends=True),
         f"tests/goldens/display/{case.golden}", "rendered",
@@ -1044,6 +1154,17 @@ def test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsy
     )
 
 
+@pytest.mark.parametrize(
+    "case", CASES, ids=lambda case: f"{case.golden}@{case.columns or f'piped{case.piped_columns}'}"
+)
+def test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys):
+    _check_mode()
+    provenance = _read_manifest().get(case.golden, ("", []))[1]
+    if BASE and provenance != [ORIGIN]:
+        pytest.skip(f"moved since {ORIGIN}: {' '.join(provenance) or 'not recorded'}")
+    _check_golden(case, render(case, temp_home, monkeypatch, capsys), provenance, UPDATE)
+
+
 def test_the_manifest_names_every_golden_and_its_bytes():
     manifest = _read_manifest()
     files = {path.name for path in GOLDENS.iterdir() if path != MANIFEST}
@@ -1052,3 +1173,66 @@ def test_the_manifest_names_every_golden_and_its_bytes():
         assert digest == _digest((GOLDENS / name).read_text(encoding="utf-8")), name
         assert provenance and provenance[0] == ORIGIN, name
         assert all(step in NAMED_CHANGES and name in NAMED_CHANGES[step][1] for step in provenance[1:]), name
+    for change, (_description, moved) in NAMED_CHANGES.items():
+        for name in sorted(moved):
+            assert change in manifest.get(name, ("", []))[1], f"{change} lists {name}, which it never moved"
+
+
+@pytest.mark.parametrize(
+    ("update", "golden", "provenance", "exists", "refusal"),
+    [
+        pytest.param(ORIGIN, "older--list.txt", [], False, None, id="origin-new"),
+        pytest.param(ORIGIN, "older--list.txt", [ORIGIN], True, None, id="origin-again"),
+        pytest.param(ORIGIN, "edges--list.txt", [ORIGIN, "human-units"], True, "has moved since",
+                     id="origin-moved"),
+        pytest.param("human-units", "edges--list.txt", [], False, "is new", id="named-new"),
+        pytest.param("human-units", "edges--list.txt", [ORIGIN], True, None, id="named-listed"),
+        pytest.param("human-units", "older--list.txt", [ORIGIN], True, "does not move", id="named-unlisted"),
+    ],
+)
+def test_only_the_origin_records_a_new_golden_and_a_change_moves_only_its_own(
+    update, golden, provenance, exists, refusal, monkeypatch
+):
+    # A golden another case of the same update run matched or wrote is refused for another reason.
+    monkeypatch.setitem(globals(), "_SEEN", {})
+    case = next(case for case in CASES if case.golden == golden)
+    reason = _update_refusal(update, case, provenance, exists)
+    if refusal is None:
+        assert reason is None, reason
+    else:
+        assert reason is not None and refusal in reason, reason
+
+
+def test_an_update_writes_nothing_it_refuses(tmp_path, monkeypatch):
+    # Copies of two goldens and the manifest, so the update writes nothing under tests/.
+    for name in ("MANIFEST", "edges--list.txt", "older--list.txt"):
+        (tmp_path / name).write_bytes((GOLDENS / name).read_bytes())
+    manifest = (tmp_path / "MANIFEST").read_bytes()
+    older_text = (tmp_path / "older--list.txt").read_text(encoding="utf-8")
+    monkeypatch.setitem(globals(), "GOLDENS", tmp_path)
+    monkeypatch.setitem(globals(), "MANIFEST", tmp_path / "MANIFEST")
+    monkeypatch.setitem(globals(), "_SEEN", {})
+    edges, edges_140, older = (
+        next(case for case in CASES if case.golden == golden)
+        for golden in ("edges--list.txt", "edges--list--140.txt", "older--list.txt")
+    )
+
+    # A named change writes no new golden, even one it lists.
+    with pytest.raises(AssertionError, match="is new"):
+        _check_golden(edges_140, "new|\n", [], "human-units")
+    assert not (tmp_path / "edges--list--140.txt").exists()
+    assert (tmp_path / "MANIFEST").read_bytes() == manifest
+
+    # It moves a golden it lists, and then refuses a case of that golden that renders other bytes.
+    with pytest.raises(pytest.fail.Exception, match="edges--list.txt written under human-units"):
+        _check_golden(edges, "moved|\n", [ORIGIN], "human-units")
+    assert _read_manifest()["edges--list.txt"] == (_digest("moved|\n"), [ORIGIN, "human-units"])
+    with pytest.raises(AssertionError, match="renders other bytes"):
+        _check_golden(replace(edges, columns=90), "other|\n", [ORIGIN, "human-units"], "human-units")
+    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
+
+    # A case that differs from a golden an earlier case of the run matched is refused too.
+    _check_golden(older, older_text, [ORIGIN], ORIGIN)
+    with pytest.raises(AssertionError, match="renders other bytes"):
+        _check_golden(replace(older, columns=90), "other|\n", [ORIGIN], ORIGIN)
+    assert (tmp_path / "older--list.txt").read_text(encoding="utf-8") == older_text
