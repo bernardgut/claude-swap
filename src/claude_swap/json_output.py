@@ -467,40 +467,6 @@ def token_payload_fields(coverage, *, skipped: bool = False, failed: bool = Fals
     return out
 
 
-def tokens_report_to_json(hours: float, totals: dict, prompts: list, coverage=None) -> dict:
-    """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
-    out = {
-        "schemaVersion": 1,
-        "hours": hours,
-        # {slot: {sent, received, calls, prompts, cache_read, uncertain_calls,
-        # uncertain_sent}}; "?" = unknown. "uncertain_*" = sent within a
-        # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).
-        "totals": totals,
-        "prompts": [
-            {
-                "ts": p.ts,
-                # The account that served the first request. A switch while
-                # the prompt was being answered splits it: see "accounts".
-                "account": p.account,
-                # {slot: {calls, sent, received}}, one entry per account that
-                # paid for any of this prompt's requests (added in schema 1).
-                "accounts": p.accounts,
-                "project": p.project,
-                "calls": p.calls,
-                "sent": p.sent,
-                "received": p.received,
-                "cacheRead": p.cache_read,
-                "peakContext": p.peak_context,
-                "models": p.models,
-            }
-            for p in prompts
-        ],
-    }
-    if coverage is not None:
-        out["tokenScan"] = token_scan_to_json(coverage)
-    return out
-
-
 def account_row(
     number: int,
     email: str,

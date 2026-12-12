@@ -3134,6 +3134,32 @@ class TestTokensCommand:
         assert "#1" in out and "300" in out
         assert "Still reading this computer's Claude Code logs" in out
 
+    def test_json_has_camel_case_keys_iso_times_and_says_the_split_is_an_estimate(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert list(doc) == ["schemaVersion", "hours", "accountsEstimated", "totals", "prompts", "tokenScan"]
+        assert doc["accountsEstimated"] is True
+        assert doc["totals"] == {"1": {"sent": 300, "received": 40, "calls": 2, "prompts": 1, "cacheRead": 100,
+                                       "uncertainCalls": 0, "uncertainSent": 0}}
+        assert doc["prompts"][0]["ts"] == "2025-11-24T16:00:00Z"
+        assert doc["tokenScan"]["pendingUntil"] == "2025-11-24T13:13:20Z"
+
+    def test_json_without_a_scan_state_leaves_it_out(self):
+        assert "tokenScan" not in cli._tokens_json(24.0, {}, [])
+
+    def test_human_report_states_the_estimate_and_the_read_before_the_tables(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[1].startswith("Per-account figures are an estimate")
+        assert lines[2].startswith("Still reading this computer's Claude Code logs")
+        assert lines[3].lstrip().startswith("account")
+
 
 class TestTokenBudgetOrigin:
     """The main dispatch gives the switcher a token read budget origin for the

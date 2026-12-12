@@ -946,13 +946,3 @@ class TestTokenFields:
         assert never == {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
         assert json_output.token_scan_to_json(None, skipped=True) == {**never, "skipped": True}
         assert json_output.token_scan_to_json(None, failed=True) == {**never, "failed": True}
-
-    def test_tokens_report_to_json_adds_the_scan_state(self):
-        from claude_swap.tokens import Coverage, Prompt
-
-        prompt = Prompt(key="s:1", session="s", ts=1.0, project="p", account="1", calls=1, sent=2, received=3)
-        doc = json_output.tokens_report_to_json(24.0, {"1": {"sent": 2}}, [prompt], Coverage(5.0, 4.0, 10, 1.0, 0.0))
-        assert doc["schemaVersion"] == 1 and doc["totals"] == {"1": {"sent": 2}}
-        assert doc["prompts"][0]["cacheRead"] == 0 and doc["prompts"][0]["account"] == "1"
-        assert doc["tokenScan"]["complete"] is False
-        assert "tokenScan" not in json_output.tokens_report_to_json(24.0, {}, [])

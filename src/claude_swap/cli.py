@@ -9,10 +9,11 @@ import math
 import os
 import sys
 import time
+from datetime import datetime, timezone
 
 from claude_swap import __version__, oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, SessionError
-from claude_swap.json_output import error_envelope, tokens_report_to_json
+from claude_swap.json_output import error_envelope, token_scan_to_json
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
@@ -570,9 +571,61 @@ def _tokens_command(argv: list[str]) -> None:
     listed = prompts[-args.limit:] if args.limit > 0 else []
 
     if args.json:
-        print(json.dumps(tokens_report_to_json(hours, totals, listed, coverage), indent=2))
+        print(json.dumps(_tokens_json(hours, totals, listed, coverage), indent=2))
     else:
         _print_tokens_report(hours, totals, listed, coverage)
+
+
+def _tokens_json(hours: float, totals: dict, prompts: list, coverage=None) -> dict:
+    """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
+    out = {
+        "schemaVersion": 1,
+        "hours": hours,
+        # The token counts are read from the transcripts. Which account each
+        # request is credited to is estimated from the account changes cswap
+        # logs, so it may not match the server's usage figures.
+        "accountsEstimated": True,
+        # One entry per slot; "?" = unknown. "uncertain*" = sent within a
+        # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).
+        "totals": {
+            slot: {
+                "sent": row["sent"],
+                "received": row["received"],
+                "calls": row["calls"],
+                "prompts": row["prompts"],
+                "cacheRead": row["cache_read"],
+                "uncertainCalls": row["uncertain_calls"],
+                "uncertainSent": row["uncertain_sent"],
+            }
+            for slot, row in totals.items()
+        },
+        "prompts": [
+            {
+                # When the prompt was sent, in UTC, written like the "ts" of
+                # `cswap auto --json`.
+                "ts": datetime.fromtimestamp(p.ts, tz=timezone.utc)
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z"),
+                # The account that served the first request. A switch while
+                # the prompt was being answered splits it: see "accounts".
+                "account": p.account,
+                # {slot: {calls, sent, received}}, one entry per account that
+                # paid for any of this prompt's requests (added in schema 1).
+                "accounts": p.accounts,
+                "project": p.project,
+                "calls": p.calls,
+                "sent": p.sent,
+                "received": p.received,
+                "cacheRead": p.cache_read,
+                "peakContext": p.peak_context,
+                "models": p.models,
+            }
+            for p in prompts
+        ],
+    }
+    if coverage is not None:
+        out["tokenScan"] = token_scan_to_json(coverage)
+    return out
 
 
 def _print_tokens_report(hours: float, totals: dict, prompts: list, coverage=None) -> None:
@@ -585,6 +638,21 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list, coverage=Non
         f"Tokens from this computer's Claude Code logs, last {hours:g}h "
         "(sent = input + cache read + cache write; received = output)"
     )
+
+    # What qualifies every figure below goes first.
+    print(dimmed(
+        "Per-account figures are an estimate: each request is credited from cswap's "
+        "switch log, and the server's usage reading wins where they disagree."
+    ))
+    if coverage is not None and not coverage.complete:
+        back_to = (
+            oauth.login_expiry_clock(coverage.pending_until)
+            if coverage.pending_until is not None else "the start"
+        )
+        print(dimmed(
+            f"Still reading this computer's Claude Code logs (complete back to {back_to}); "
+            "later runs add the rest."
+        ))
 
     # Totals per account. "cache hit" is the share of sent tokens served from
     # the prompt cache: high is cheap, and a drop after a switch is the cost
@@ -632,15 +700,6 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list, coverage=Non
         print(dimmed(
             "acct \"1>2\": a switch happened while that prompt was being answered; "
             "each request is credited to the account it was sent on."
-        ))
-    if coverage is not None and not coverage.complete:
-        back_to = (
-            oauth.login_expiry_clock(coverage.pending_until)
-            if coverage.pending_until is not None else "the start"
-        )
-        print(dimmed(
-            f"Still reading this computer's Claude Code logs (complete back to {back_to}); "
-            "later runs add the rest."
         ))
     print(dimmed(
         "Only this computer is visible; claude.ai or other machines on the "

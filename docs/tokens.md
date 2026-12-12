@@ -24,7 +24,7 @@ Which account paid for a request is an estimate. Each request is credited to the
 
 This is the one known limitation. A running Claude Code, the VS Code extension in particular, can keep using the login it started with for longer than that minute; measured on one machine during a fast auto-switch rotation, requests from several hours were credited to an account whose own usage reading showed no open window. Where the server's percentage and the local figure disagree, the server is right about who paid.
 
-Only the split between accounts is estimated: every request is counted once, on one account. `cswap list` and `cswap status` print no note; their `--json` carries `accountsEstimated: true`. A figure's `complete: true` means every transcript its span needs was read, not that each request's account is right.
+Only the split between accounts is estimated: every request is counted once, on one account. `cswap tokens` states the estimate in one line under its title, while `cswap list` and `cswap status` print no note; the `--json` of all three carries `accountsEstimated: true`. A figure's `complete: true` means every transcript its span needs was read, not that each request's account is right.
 
 ## The first run reads in slices
 
