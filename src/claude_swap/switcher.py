@@ -437,8 +437,9 @@ def _token_notes(view: TokenView | None) -> list[str]:
             f"(complete back to {back_to}); later runs add the rest"
         )
     if coverage.history_from is not None and any(
-        acct.period is not None and acct.period.start < coverage.history_from
+        figure.start < coverage.history_from
         for acct in view.accounts.values()
+        for figure in acct.figures()
     ):
         notes.append(
             f"{LOWER_BOUND_MARK} Claude Code's logs on this computer start "

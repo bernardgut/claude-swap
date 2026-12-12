@@ -16562,3 +16562,20 @@ class TestTokenFigures:
         reading = Coverage(now, now - 3600, 10, now - 86400, 0.0)
         notes = _token_notes(TokenView({}, reading))
         assert len(notes) == 1 and "still reading" in notes[0]
+
+    @pytest.mark.parametrize("window", ["seven_day", "scoped"])
+    def test_the_logs_start_note_also_explains_a_window_figure(self, window):
+        from claude_swap.switcher import TokenView, _token_notes
+        from claude_swap.token_windows import AccountTokens, Figure
+        from claude_swap.tokens import Coverage
+
+        now = time.time()
+        short = Coverage(now, None, 0, now - 5 * 86400, 0.0)  # cleanupPeriodDays 5
+        period = Figure(now - 86400, 1, 1, True)
+        week = Figure(now - 6 * 86400, 1, 1, False)
+        if window == "seven_day":
+            acct = AccountTokens(period, "calendar", None, week, {})
+        else:
+            acct = AccountTokens(period, "calendar", None, None, {"Fable": week})
+        notes = _token_notes(TokenView({"1": acct}, short))
+        assert len(notes) == 1 and "logs on this computer start" in notes[0]

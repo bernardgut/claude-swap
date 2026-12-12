@@ -73,6 +73,14 @@ class AccountTokens:
             return self.seven_day
         return self.scoped.get(label)
 
+    def figures(self) -> list[Figure]:
+        """Return every figure the account shows: the period, then its windows."""
+        return [
+            figure
+            for figure in (self.period, self.five_hour, self.seven_day, *self.scoped.values())
+            if figure is not None
+        ]
+
 
 def window_start(
     window: dict | None, length_s: float, fetched_at: float | None, now: float
