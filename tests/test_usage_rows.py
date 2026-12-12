@@ -75,3 +75,20 @@ def _clock_column(body: str) -> int:
         if word in body:
             return body.index(word) + len(word)
     raise AssertionError(body)
+
+
+class TestTrailingBlanks:
+    def test_a_row_with_neither_clock_nor_figure_ends_at_its_percentage(self):
+        five_hour, seven_day = with_token_cells(
+            build_usage_rows({"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0}}), {"7d": TokenCell(0, 0)}
+        )
+        assert row_body(five_hour) == "  0%"
+        assert row_body(seven_day) == "  5%   " + token_cell_text(TokenCell(0, 0))
+
+    def test_a_blank_cell_still_keeps_a_marker_or_an_amount_in_its_column(self):
+        usage = {"spend": {"pct": 12.0, "used": 1.5, "limit": 10.0},
+                 "scoped": [{"name": "Fable", "pct": 100.0}]}
+        rows = {row.label: row for row in with_token_cells(build_usage_rows(usage), {})}
+        spend = next(row for row in rows.values() if row.kind == "spend")
+        assert row_body(spend) == " 12%   " + " " * TOKEN_CELL_WIDTH + "   $1.50 / $10.00"
+        assert row_body(rows["Fable"]) == "100%   " + " " * TOKEN_CELL_WIDTH + "  (!)"

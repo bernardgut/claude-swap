@@ -36,7 +36,7 @@ from claude_swap.usage_bars import (
     bar_cells,
     switch_line,
 )
-from claude_swap.usage_rows import UsageRow, pct_text, token_cell_text
+from claude_swap.usage_rows import UsageRow, pct_text, shows_cell, token_cell_text
 
 # How close a reset must be before its countdown reads as relief in sight
 # (``countdown_style``): an hour for the 5h window, a day for the others.
@@ -188,7 +188,7 @@ def _append_tail(text: Text, row: UsageRow, palette: Palette, stale: bool) -> No
     text.append(
         pct_text(row), style=pct_style if row.pct is not None else palette.muted
     )
-    if row.tokens is not None:
+    if shows_cell(row):
         text.append("   ")
         text.append(token_cell_text(row.tokens), style="dim" if stale else "")
     if row.kind == "passed":

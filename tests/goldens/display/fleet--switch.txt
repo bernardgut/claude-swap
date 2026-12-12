@@ -51,7 +51,7 @@ Accounts:|
 |
   12: idle@example.com · Max 5x · ↑4.0M ↓45.2k since Dec 6|
      last read 6h ago|
-     ├ 5h:   0%                    |
+     ├ 5h:   0%|
      └ 7d:   5%   ↑   4.0M ↓  45.2k   resets Dec 13 09:40  in 3d 0h|
 |
   13: setup-token-13@token.local · ↑812 ↓96 since Dec 1|

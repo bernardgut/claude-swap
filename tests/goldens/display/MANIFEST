@@ -7,16 +7,16 @@ colour--list--100.txt f05e2007a953 a22bb18
 colour--list.txt 299b9c740cab a22bb18
 edges--list--140.txt 382f2515ef9f a22bb18 human-units
 edges--list.txt 7af3f7f9174e a22bb18 human-units
-fleet--list--102.txt 9b2a9d60c5b2 a22bb18
-fleet--list--140.txt 25a2102364d9 a22bb18
-fleet--list--80.txt 2267b6d6a502 a22bb18
-fleet--list--90.txt 2267b6d6a502 a22bb18
+fleet--list--102.txt 0da9883f9f46 a22bb18 no-trailing-blanks
+fleet--list--140.txt cdb05cfabe12 a22bb18 no-trailing-blanks
+fleet--list--80.txt 822f7f4b29ab a22bb18 no-trailing-blanks
+fleet--list--90.txt 822f7f4b29ab a22bb18 no-trailing-blanks
 fleet--list.json a23d4460bce2 a22bb18
-fleet--list.txt 2267b6d6a502 a22bb18
+fleet--list.txt 822f7f4b29ab a22bb18 no-trailing-blanks
 fleet--status--140.txt 38447a3d1618 a22bb18
 fleet--status.json 39135b535d3d a22bb18
 fleet--status.txt 5e04181c0b20 a22bb18
-fleet--switch.txt b4fcae1dd1a5 a22bb18
+fleet--switch.txt b6f5a6991a08 a22bb18 no-trailing-blanks
 fleet-off--list.txt fe92974af018 a22bb18
 fleet-off--status.txt 573d9a9c1f27 a22bb18
 notes-complete--list.json 3e95b7034c00 a22bb18

@@ -165,6 +165,20 @@ def with_token_cells(rows: list[UsageRow], cells: dict[str, TokenCell]) -> list[
     return [replace(row, tokens=cells.get(row.label, BLANK_CELL)) for row in rows]
 
 
+def shows_cell(row: UsageRow) -> bool:
+    """Return whether the row prints its token cell.
+
+    A blank cell only keeps a clock, marker or amount in its column, so a
+    window row with no figure and nothing after its percentage prints none,
+    and an age suffix on that row follows the percentage.
+    """
+    if row.tokens is None:
+        return False
+    return not (
+        row.tokens.sent is None and row.kind == "window" and row.reset is None and not row.marker
+    )
+
+
 def token_cell_text(cell: TokenCell) -> str:
     """``↑  1.2M ↓  3.4k`` in :data:`TOKEN_CELL_WIDTH` columns; ``↑≥ 1.2M
     ↓≥ 3.4k`` for a lower bound; blanks for a row without a figure."""
@@ -192,7 +206,7 @@ def row_body(row: UsageRow) -> str:
 
          38%   ↑  2.9G ↓ 11.4M  resets Dec 7 03:59   in 6d 1h
     """
-    cell = f"   {token_cell_text(row.tokens)}" if row.tokens is not None else ""
+    cell = f"   {token_cell_text(row.tokens)}" if shows_cell(row) else ""
     if row.kind == "rejected":
         if row.reset is None:
             return "rejected"

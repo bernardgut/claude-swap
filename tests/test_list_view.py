@@ -581,6 +581,22 @@ class TestTokenCells:
         clocks = {_clock_column(line) for line in lines}
         assert len(clocks) == 1, lines
 
+    def test_a_bar_row_with_neither_clock_nor_figure_ends_at_its_percentage(self):
+        from claude_swap.usage_rows import build_usage_rows, with_token_cells
+
+        printer._colors_enabled = False
+        [row] = with_token_cells(build_usage_rows({"five_hour": {"pct": 0.0}}), {})
+        assert list_view.tail_width(row) == 4
+        assert list_view.to_ansi(list_view.usage_row_text(row, _layout())).endswith(" 0%")
+
+    def test_an_age_suffix_follows_a_bare_last_row_directly(self):
+        printer._colors_enabled = False
+        usage = {**_measured(), "scoped": [{"name": "Fable", "pct": 5.0}]}
+        entry = UsageEntry(last_good=usage, fetched_at=time.time() - 240, age_s=240.0)
+        for layout in (None, _layout(tail_width=60)):
+            last = _usage_entry_lines(entry, None, 1, layout, self._tokens())[-1]
+            assert last.endswith(" 5% · 4m ago"), last
+
     def test_without_cells_the_rows_are_unchanged(self):
         printer._colors_enabled = False
         now = time.time()
