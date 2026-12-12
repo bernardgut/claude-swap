@@ -6,6 +6,7 @@ Transcripts are written to a temporary directory in the shape Claude Code
 
 import itertools
 import json
+import logging
 import os
 import sys
 import threading
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import subscription, tokens
+from claude_swap import subscription, tokens, usage_readings
 from claude_swap.locking import FileLock
 
 DAY = 86400
@@ -1152,6 +1153,7 @@ def test_resumed_pieces_equal_one_pass_with_the_fold(env, monkeypatch):
     span = tokens.Span(ROSTER.tags()["1"], now - 30 * DAY)
     assert pieces.span_totals([span], ROSTER) == one_shot.span_totals([span], ROSTER)
     assert pieces._hours == one_shot._hours
+    assert pieces._windows == one_shot._windows and one_shot._windows
     assert pieces.totals(0) == one_shot.totals(0)
 
 
@@ -1359,18 +1361,18 @@ def test_a_saved_ledger_loads_back_whole(env):
     _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100),
                                  _user(now - 10), _reply(now - 9, "m2", inp=1)])
     saved = _ledger(backup, config, clock=_clock(now))
-    assert saved._hours and saved._requests and saved._events
+    assert saved._hours and saved._requests and saved._events and saved._windows
     loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    for name in ("_requests", "_hours", "_files", "_prompts", "_events"):
+    for name in ("_requests", "_hours", "_windows", "_files", "_prompts", "_events"):
         assert getattr(loaded, name) == getattr(saved, name), name
     assert loaded.coverage() == saved.coverage()
     # The same with hourly sums carried over from a version 3 file.
     _as_version_3(backup, {ROSTER.tags()["2"]: {tokens._hour_key(old - DAY): [7, 8]}})
     later = now + 9 * DAY
     migrated = _ledger(backup, config, clock=_clock(later))
-    assert migrated._unsplit and migrated._hours and migrated.coverage().models_from
+    assert migrated._unsplit and migrated._hours and migrated._windows and migrated.coverage().models_from
     loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(later))
-    for name in ("_requests", "_hours", "_unsplit", "_files", "_prompts", "_events"):
+    for name in ("_requests", "_hours", "_unsplit", "_windows", "_files", "_prompts", "_events"):
         assert getattr(loaded, name) == getattr(migrated, name), name
     assert loaded.coverage() == migrated.coverage()
 
@@ -1421,6 +1423,14 @@ def _as_version_3(backup, hours, history_from=None):
     (backup / "cache" / tokens.LEGACY_CACHE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
     own.unlink()
     return raw
+
+
+def _v3_credited(raw, roster):
+    """The request rows of a version 3 file, each with the account the
+    stored account changes credit it to."""
+    events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
+    timeline = tokens._build_timeline(events, roster)
+    return [(timeline.at(row.sent_ts), row) for row in (tokens._Request(*r) for r in raw["requests"])]
 
 
 def _v3_counts(raw, spans, roster):
@@ -1662,6 +1672,18 @@ def test_the_migration_and_the_first_fold_keep_every_figure(env, monkeypatch):
     unsplit = [key for cells in reloaded._unsplit.values() for key in cells]
     by_model = [key for cells in reloaded._hours.values() for key in cells]
     assert max(unsplit) < tokens._hour_key(ingest) <= min(by_model)
+    # Each 5-hour window holds every request of its account sent inside it.
+    credited = _v3_credited(raw, ROSTER)
+    assert reloaded._windows and reloaded._windows == migrated._windows
+    for tag, windows in reloaded._windows.items():
+        assert all(a.end <= b.start for a, b in zip(windows, windows[1:]))
+        assert windows[0].start >= ingest
+        for window in windows:
+            recount = {}
+            for row_tag, row in credited:
+                if row_tag == tag and window.start <= row.sent_ts < window.end:
+                    tokens._add_request(recount, row)
+            assert window.models == recount
 
 
 def test_damaged_hours_are_dropped_on_load_and_leave_the_figures_before_them_incomplete(env):
@@ -1823,3 +1845,334 @@ def test_requests_are_kept_one_by_one_for_eight_days(env):
     ledger = _ledger(backup, config, clock=_clock(now))
     assert tokens.RETENTION_S == 8 * DAY
     assert [r.msg_id for r in ledger._requests] == ["m2"]
+
+
+# -- Past 5-hour windows --------------------------------------------------------
+
+H = 3600
+X = 1_797_000_000 // 600 * 600  # on the ten-minute grid
+
+
+def _row(ts, inp=1, model="claude-opus-5-5", out=1):
+    return tokens._Request(ts, ts, "s", None, model, None, inp, 0, 0, out)
+
+
+def _shape(windows, at=X):
+    """Each window as (start, end, source, rule_start), relative to ``at``."""
+    return [(w.start - at, w.end - at, w.source, None if w.rule_start is None else w.rule_start - at)
+            for w in windows]
+
+
+def test_a_window_opens_at_the_ten_minute_floor_of_the_first_request_and_chains():
+    rows = [_row(X + 180), _row(X + 4 * H, inp=2, model="claude-fable-5-1"),
+            _row(X + 5 * H + 60, inp=4), _row(X + 11 * H, inp=8)]
+    windows = tokens._five_hour_windows(rows, [], None, True, X + 24 * H)
+    assert _shape(windows) == [(0, 5 * H, "rebuilt", None), (5 * H, 10 * H, "rebuilt", None),
+                               (11 * H, 16 * H, "rebuilt", None)]
+    assert windows[0].models == {"claude-opus-5-5": [1, 0, 0, 1], "claude-fable-5-1": [2, 0, 0, 1]}
+    assert [w.models for w in windows[1:]] == [{"claude-opus-5-5": [4, 0, 0, 1]},
+                                              {"claude-opus-5-5": [8, 0, 0, 1]}]
+    # A window that opens at or after the fold line waits for a later fold.
+    assert _shape(tokens._five_hour_windows(rows, [], None, True, X + 5 * H)) == [(0, 5 * H, "rebuilt", None)]
+    # Chained to the window stored before, it opens no earlier than that one reset.
+    [chained] = tokens._five_hour_windows([_row(X + 400)], [], X + 300, False, X + 24 * H)
+    assert (chained.start, chained.end) == (X + 300, X + 300 + 5 * H)
+
+
+def test_an_observed_window_replaces_an_overlapping_rebuilt_one():
+    rows = [_row(X + 180), _row(X + 2 * H + 700, inp=2), _row(X + 3 * H, inp=4)]
+    windows = tokens._five_hour_windows(rows, [X + 7 * H + 0.4], None, True, X + 24 * H)
+    # The first request would have opened a window the observed one overlaps,
+    # so it belongs to none.
+    assert _shape(windows) == [(2 * H, 7 * H, "observed", 2 * H + 600)]
+    assert windows[0].models == {"claude-opus-5-5": [6, 0, 0, 2]}
+
+
+def test_an_observed_window_with_no_request_from_here_is_stored_empty():
+    assert tokens._five_hour_windows([], [X + 5 * H], None, False, X + 24 * H) == [
+        tokens._Window(X, X + 5 * H, "observed", None, {})]
+
+
+def test_an_observed_window_that_overlaps_the_one_before_is_skipped():
+    # Two readings of one window a second apart, and one that overlaps the
+    # window stored before.
+    assert _shape(tokens._five_hour_windows([], [X + 5 * H, X + 5 * H + 1], None, False, X + 24 * H)) == [
+        (0, 5 * H, "observed", None)]
+    assert tokens._five_hour_windows([], [X + 5 * H], X + H, False, X + 24 * H) == []
+
+
+def test_windows_that_meet_end_to_start_keep_their_requests_and_sources():
+    # A rebuilt window ending where an observed one starts.
+    assert _shape(tokens._five_hour_windows([_row(X + 60)], [X + 10 * H], None, True, X + 24 * H)) == [
+        (0, 5 * H, "rebuilt", None), (5 * H, 10 * H, "observed", None)]
+    # Two observed windows, end to start.
+    assert _shape(tokens._five_hour_windows([], [X + 5 * H, X + 10 * H], None, False, X + 24 * H)) == [
+        (0, 5 * H, "observed", None), (5 * H, 10 * H, "observed", None)]
+    # An observed window that starts where the stored one reset.
+    assert _shape(tokens._five_hour_windows([], [X + 10 * H], X + 5 * H, False, X + 24 * H)) == [
+        (5 * H, 10 * H, "observed", None)]
+
+
+def test_a_request_sent_on_the_fold_line_is_counted_once(env):
+    backup, config, project = env
+    now = time.time()
+    line = tokens._floor_hour(now - 8 * DAY)
+    _write(project / "s.jsonl", [_user(line), _reply(line + 1, "m1", inp=42)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == 42
+    assert [r.msg_id for r in ledger._requests] == ["m1"]  # not older than the line: kept one by one
+
+
+def test_no_window_is_stored_until_five_quiet_hours_are_known():
+    rows = [_row(X + 60), _row(X + 2 * H), _row(X + 7 * H + 60)]
+    assert _shape(tokens._five_hour_windows(rows, [], None, False, X + 24 * H)) == [
+        (7 * H, 12 * H, "rebuilt", None)]
+
+
+def test_windows_are_stored_once_at_the_fold_and_completed_across_the_line(env):
+    backup, config, project = env
+    now = time.time()
+    line = tokens._floor_hour(now - 8 * DAY)
+    _write(project / "s.jsonl", [
+        _user(line - 2 * H + 180), _reply(line - 2 * H + 181, "m1", inp=1),
+        _tool_result(line + H), _reply(line + H + 1, "m2", inp=2),
+        _user(line + 4 * H), _reply(line + 4 * H + 1, "m3", inp=4),
+    ])
+    tag = ROSTER.tags()["1"]
+
+    def windows(at):
+        ledger = _ledger(backup, config, clock=_clock(at))
+        return [(w.start - line, w.end - line, w.source, w.models) for w in ledger._windows.get(tag, [])]
+
+    first = (-2 * H, 3 * H, "rebuilt", {"claude-opus-5-5": [3, 0, 0, 10]})
+    assert windows(now) == [first]
+    second = (4 * H, 9 * H, "rebuilt", {"claude-opus-5-5": [4, 0, 0, 5]})
+    assert windows(now + 5 * H) == [first, second]
+    assert windows(now + 6 * H) == [first, second]  # a later fold stores nothing twice
+
+
+def test_recorded_resets_reach_the_fold(env):
+    backup, config, project = env
+    now = time.time()
+    line = tokens._floor_hour(now - 8 * DAY)
+    at = int(line) - 3 * DAY + 1234
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1")])
+    tags = ROSTER.tags()
+    calls = []
+
+    def resets(since, until):
+        calls.append((since, until))
+        return {tags["1"]: [at - 1000 + 5 * H], tags["2"]: [at + 4 * H], "?": [at + 5 * H]}
+
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now), five_hour_resets=resets)
+    ledger.refresh(ROSTER, force=True)
+    assert calls == [(tokens._floor_hour(now - 30 * DAY), line + 5 * H)]
+    assert _shape(ledger._windows[tags["1"]], at) == [(-1000, 5 * H - 1000, "observed", -(at % 600))]
+    assert ledger._windows[tags["1"]][0].models == {"claude-opus-5-5": [10, 0, 0, 5]}
+    # An account with a reading but no request from here.
+    assert _shape(ledger._windows[tags["2"]], at) == [(-H, 4 * H, "observed", None)]
+    assert set(ledger._windows) == {tags["1"], tags["2"]}
+
+
+def test_a_reset_reader_that_fails_leaves_every_window_rebuilt(env, caplog):
+    backup, config, project = env
+    now = time.time()
+    at = tokens._floor_hour(now - 10 * DAY) + 60
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1")])
+
+    def broken(since, until):
+        raise OSError("unreadable")
+
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now), five_hour_resets=broken)
+    ledger.refresh(ROSTER, force=True)
+    [window] = ledger._windows[ROSTER.tags()["1"]]
+    assert (window.start, window.source) == (int(at - 60), "rebuilt")
+    assert "recorded 5-hour resets unreadable" in caplog.text
+
+
+def test_requests_of_an_unknown_account_open_no_window(env):
+    backup, config, project = env
+    now = time.time()
+    at = now - 10 * DAY
+    _log_switches(backup, (at - 100, "1", "8"))
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert "?" in ledger._hours and ledger._windows == {}
+
+
+def test_damaged_windows_are_dropped_on_load_and_move_no_history_start(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    built = _ledger(backup, config, clock=_clock(now))
+    own = backup / "cache" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    good = [X, X + 5 * H, "rebuilt", None, {"claude-opus-5-5": [1, 0, 0, 1]}]
+    raw["windows"] = {
+        "t": [[X + 6 * H, X + 11 * H, "rebuilt", None, {"m": [1, 2]}], [X + H, X + 6 * H, "rebuilt", None, {}],
+              good, [X, "?"], 7, [X + 5 * H, X + 10 * H, ["observed"], None, {}],
+              [X + 20 * H, 10**12, "rebuilt", None, {}]],
+        "u": "x",
+    }
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger._windows == {"t": [tokens._Window(*good)]}
+    assert ledger.coverage() == built.coverage()
+
+
+def test_after_a_pause_longer_than_the_cleanup_the_windows_start_again(env):
+    # Requests sent during the pause may have been deleted unread, so no
+    # window chains across it or opens before the moved history start.
+    backup, config, project = env
+    now = time.time()
+    tag = ROSTER.tags()["1"]
+    old = tokens._floor_hour(now - 10 * DAY) + 60
+    _write(project / "a.jsonl", [_user(old), _reply(old + 1, "m1"),
+                                 _user(now - DAY), _reply(now - DAY + 1, "m2")])
+    first = _ledger(backup, config, clock=_clock(now))._windows[tag]
+    assert _shape(first, old - 60) == [(0, 5 * H, "rebuilt", None)]
+    later = now + 31 * DAY
+    history = tokens._floor_hour(later - 30 * DAY)
+    new = tokens._floor_hour(now + 11 * DAY) + 60
+    _write(project / "b.jsonl", [_user(new), _reply(new + 1, "m3"),
+                                 _user(new + 6 * H), _reply(new + 6 * H + 1, "m4")])
+
+    def resets(since, until):
+        return {tag: [history - H + 5 * H]}  # a reading of a window that opened before the history start
+
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(later), five_hour_resets=resets)
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().history_from == history
+    windows = ledger._windows[tag]
+    assert windows[0] == first[0]
+    assert _shape(windows[1:], new - 60) == [(0, 5 * H, "rebuilt", None), (6 * H, 11 * H, "rebuilt", None)]
+
+
+def test_five_quiet_hours_are_known_only_inside_the_history_and_without_a_sum(env):
+    backup, config, _ = env
+    ledger = tokens.Ledger(backup, config_dir=config)
+    line = tokens._floor_hour(X)
+    ledger._history_from, ledger._ingest_from = line - 10 * H, line
+    first = line + 1800  # the account's first raw request
+    assert ledger._quiet_before("t", first)
+    ledger._unsplit = {"t": {tokens._hour_key(line - H): [1, 1]}}
+    assert not ledger._quiet_before("t", first)
+    # A sum in the hour the stretch starts in counts, wherever in it.
+    ledger._unsplit = {}
+    ledger._hours = {"t": {tokens._hour_key(line - 5 * H): {"claude-opus-5-5": [1, 0, 0, 1]}}}
+    assert not ledger._quiet_before("t", first)
+    assert ledger._quiet_before("u", first)
+    ledger._hours = {}
+    ledger._history_from = line - 4 * H
+    assert not ledger._quiet_before("t", first)
+    ledger._history_from = None
+    assert not ledger._quiet_before("t", first)
+
+
+def test_a_first_request_near_the_history_start_opens_no_window(env):
+    backup, config, project = env
+    now = time.time()
+    history = tokens._floor_hour(now - 30 * DAY)
+    _write(project / "s.jsonl", [_user(history + 2 * H), _reply(history + 2 * H + 1, "m1"),
+                                 _user(history + 3 * H), _reply(history + 3 * H + 1, "m2"),
+                                 _user(history + 9 * H), _reply(history + 9 * H + 1, "m3")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == history
+    assert _shape(ledger._windows[ROSTER.tags()["1"]], history) == [(9 * H, 14 * H, "rebuilt", None)]
+
+
+
+def test_a_removed_account_s_requests_and_readings_keep_separate_tags(env):
+    # The removal line names only the email, so the ledger cannot tell which
+    # identity the recorder's readings of that account carry.
+    backup, config, project = env
+    now = time.time()
+    at = tokens._floor_hour(now - 10 * DAY) + 1234
+    _log_lines(backup, (at - 100, "Switched from account 1 to 3"), (at + H, "Removed account 3: three@x"))
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1")])
+    roster = tokens.Roster({"1": "one@x\n", "2": "two@x\n"}, active="1")
+    identity = tokens.identity_tag("three@x", "")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
+                           five_hour_resets=lambda since, until: {identity: [at - 1000 + 5 * H]})
+    ledger.refresh(roster, force=True)
+    [removed] = [tag for tag in ledger._windows if tag.startswith("removed:")]
+    assert [w.source for w in ledger._windows[removed]] == ["rebuilt"]
+    assert [(w.source, w.models) for w in ledger._windows[identity]] == [("observed", {})]
+
+
+def test_a_fold_that_stops_on_an_error_leaves_the_ledger_as_it_was(env, monkeypatch):
+    # Two requests in two hours; the second hour's key fails mid-fold. A fold
+    # done in place would hold the first request twice: summed and raw.
+    backup, config, project = env
+    now = time.time()
+    old = tokens._floor_hour(now - 10 * DAY) + 60
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=500),
+                                 _tool_result(old + 2 * H), _reply(old + 2 * H + 1, "m2", inp=5)])
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    monkeypatch.setattr(tokens, "RETENTION_S", 30 * DAY)
+    ledger.refresh(ROSTER, force=True)  # read, nothing folded yet
+    before = (list(ledger._requests), ledger._ingest_from, json.dumps(ledger._hours), json.dumps(ledger._windows))
+    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+    keys = []
+    hour_key = tokens._hour_key
+
+    def fails_on_the_second(ts):
+        keys.append(ts)
+        if len(keys) == 2:
+            raise RuntimeError("bug")
+        return hour_key(ts)
+
+    monkeypatch.setattr(tokens, "_hour_key", fails_on_the_second)
+    with pytest.raises(RuntimeError):
+        ledger._fold(now, ROSTER)
+    monkeypatch.setattr(tokens, "_hour_key", hour_key)
+    after = (list(ledger._requests), ledger._ingest_from, json.dumps(ledger._hours), json.dumps(ledger._windows))
+    assert after == before
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == 505
+
+
+def test_a_run_whose_clock_was_far_ahead_neither_prunes_the_history_nor_drops_new_requests(env):
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100)])
+    _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    # More than a year ahead: the folded hours stay.
+    ahead = _ledger(backup, config, clock=_clock(now + 401 * DAY))
+    assert ahead._hours.get(tag)
+    # Nine days ahead, then right again: a request sent now still counts.
+    _ledger(backup, config, clock=_clock(now + 9 * DAY))
+    _write(project / "s.jsonl", [_user(now + 600), _reply(now + 601, "m2", inp=7)], mode="a")
+    right = _ledger(backup, config, clock=_clock(now + 1200))
+    [count] = right.span_totals([tokens.Span(tag, now)], ROSTER)
+    assert count.sent == 7
+
+
+def test_a_scan_time_ahead_of_the_clock_does_not_hold_back_the_next_read(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now + 3600))  # the clock was an hour ahead
+    _write(project / "s.jsonl", [_user(now - 5), _reply(now - 4, "m2")], mode="a")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    ledger.refresh(ROSTER)  # not forced, as a list runs it
+    assert [r.msg_id for r in ledger._requests] == ["m1", "m2"]
+
+
+def test_the_shared_ledger_reads_the_resets_the_recorder_kept(env):
+    backup, config, project = env
+    now = time.time()
+    at = tokens._floor_hour(now - 10 * DAY) + 1234
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1")])
+    reset = datetime.fromtimestamp(at - 1000 + 5 * H, tz=timezone.utc).isoformat()
+    reading = usage_readings.Reading("1", "one@x", "", {"five_hour": {"pct": 10, "resets_at": reset}}, at)
+    assert usage_readings.record(backup / "cache", [reading], at) == 1
+    ledger = tokens.ledger_for(backup, config)
+    ledger.clock = _clock(now)
+    ledger.refresh(ROSTER, force=True)
+    [window] = ledger._windows[ROSTER.tags()["1"]]
+    assert (window.start, window.source) == (int(at) - 1000, "observed")

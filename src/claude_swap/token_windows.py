@@ -32,9 +32,8 @@ from datetime import datetime, timezone
 
 from claude_swap import oauth, pace
 from claude_swap.poll_policy import parse_reset_ts
-from claude_swap.tokens import Count, Span
+from claude_swap.tokens import FIVE_HOUR_S, Count, Span
 
-FIVE_HOUR_S = 5 * 3600
 _HOUR_S = 3600
 
 ANCHOR_SUBSCRIPTION = "subscription"

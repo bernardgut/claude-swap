@@ -99,7 +99,7 @@ from pathlib import Path
 from claude_swap.locking import FileLock
 from claude_swap.poll_policy import parse_reset_ts
 from claude_swap.settings import atomic_write_json
-from claude_swap.tokens import HISTORY_DAYS, identity_tag
+from claude_swap.tokens import FIVE_HOUR_S, HISTORY_DAYS, identity_tag
 
 _logger = logging.getLogger("claude-swap")
 
@@ -123,8 +123,6 @@ LOCK_TIMEOUT_S = 0.5
 MONTH_CAP_BYTES = 128 * 1024 * 1024
 # A failure that repeats on every poll is logged as a warning at most this often.
 _WARN_EVERY_S = 3600.0
-# A 5-hour window starts this long before its reset.
-_FIVE_HOUR_S = 5 * 3600.0
 # The last second datetime can spell; a reset past it is treated as absent.
 _MAX_EPOCH = 253402300799.0
 # Every row starts with its stamp, so a reader can skip a line without parsing it.
@@ -133,6 +131,8 @@ _ROW_PREFIX = b'{"ts":"'
 _STAMP_LEN = 20
 # Month file names; anything else in the directory is left alone.
 _MONTH_FILE = re.compile(r"usage-([0-9]{4})-(0[1-9]|1[0-2])\.jsonl")
+# The two fields five_hour_resets reads, found in a row's documented key order.
+_TAG_AND_H5_RESET = re.compile(rb'"tag":"([^"\\]+)".*?"h5_reset":"([^"\\]+)"')
 
 # When each kind of warning was last logged (time.monotonic), per process.
 _warned_at: dict[str, float] = {}
@@ -236,22 +236,30 @@ def first_row_at(cache_dir: Path) -> float | None:
 def five_hour_resets(
     cache_dir: Path, since: float, until: float
 ) -> dict[str, list[float]]:
-    """The recorded 5-hour resets of the windows that start in a time range.
+    """Return the recorded 5-hour resets of the windows that start in a time range.
 
     Maps each identity tag to the distinct resets, rounded to the second and
     sorted, of its rows whose 5-hour window starts (the reset less five
-    hours) at or after ``since`` and before ``until``. Resets a few seconds
-    apart are all kept. Takes no lock and never raises: {} on any error.
+    hours) at or after ``since`` and before ``until``. A reading is taken
+    inside its window, so only rows stamped from ``since`` to five hours past
+    ``until`` are read, and of each only its tag and 5-hour reset: the token
+    ledger calls this inside its fold. Resets a few seconds apart are all
+    kept. Takes no lock and never raises: {} on any error.
     """
     try:
         found: dict[str, set[float]] = {}
-        for row in read_rows(cache_dir, since, until + _FIVE_HOUR_S):
-            window = row.five_hour
-            if window is None or window.reset is None:
+        for line in _stamped_lines(cache_dir / DIRNAME, since, until + FIVE_HOUR_S):
+            if not line.endswith(b"}\n"):
+                continue  # torn: every row is written whole, with its newline
+            match = _TAG_AND_H5_RESET.search(line)
+            if match is None:
                 continue
-            reset = float(round(window.reset))
-            if since <= reset - _FIVE_HOUR_S < until:
-                found.setdefault(row.tag, set()).add(reset)
+            reset = _reset_time(match.group(2).decode("ascii", "replace"))
+            if reset is None:
+                continue
+            reset = float(round(reset))
+            if since <= reset - FIVE_HOUR_S < until:
+                found.setdefault(match.group(1).decode("ascii", "replace"), set()).add(reset)
         return {tag: sorted(resets) for tag, resets in found.items()}
     except Exception:
         _logger.debug("Usage readings not read", exc_info=True)
@@ -548,35 +556,36 @@ def _warn(kind: str, message: str, *args: object) -> None:
 
 def _read(directory: Path, since: float, until: float) -> list[Row]:
     """:func:`read_rows` without its guard."""
+    rows: list[Row] = []
+    for line in _stamped_lines(directory, since, until):
+        row = _parse_row(line)
+        if row is not None and since <= row.ts <= until:
+            rows.append(row)
+    rows.sort(key=lambda row: row.ts)
+    return rows
+
+
+def _stamped_lines(directory: Path, since: float, until: float) -> Iterable[bytes]:
+    """Yield the lines whose stamp lies from ``since`` to ``until``, to the
+    second, unparsed. A file that cannot be read is skipped whole."""
     low = _iso(math.floor(_clamp(since)))
     high = _iso(math.ceil(_clamp(until)))
     low_stamp, high_stamp = low.encode("ascii"), high.encode("ascii")
     start = len(_ROW_PREFIX)
     end = start + _STAMP_LEN
-    rows: list[Row] = []
     for month, path in _month_files(directory):
         if not low[:7] <= month <= high[:7]:
             continue
-        found = []
         try:
             with open(path, "rb") as handle:
-                for line in handle:
-                    stamp = line[start:end]
-                    if (
-                        not line.startswith(_ROW_PREFIX)
-                        or stamp < low_stamp
-                        or stamp > high_stamp
-                    ):
-                        continue
-                    row = _parse_row(line)
-                    if row is not None and since <= row.ts <= until:
-                        found.append(row)
+                found = [
+                    line for line in handle
+                    if line.startswith(_ROW_PREFIX) and low_stamp <= line[start:end] <= high_stamp
+                ]
         except OSError:
             _logger.debug("Usage readings: %s not read", path.name, exc_info=True)
             continue
-        rows.extend(found)
-    rows.sort(key=lambda row: row.ts)
-    return rows
+        yield from found
 
 
 def _parse_row(line: bytes) -> Row | None:

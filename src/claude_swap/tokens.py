@@ -131,6 +131,26 @@ models, while a sum restricted to a model that reaches back before
 is renamed aside (``.unusable-<mtime>``) rather than written over, and one a
 later build wrote is left alone, its figures shown as failed.
 
+Past 5-hour windows
+-------------------
+A 5-hour window "starts when you send your first message, and your limit
+resets in full five hours later" (Anthropic help article 11647753), on a
+ten-minute grid: resets read at 22:50:00 and 21:30:00, and one window whose
+first request from here went out at 19:18:48Z reset at 00:09:59Z, so the
+start is floored. Before requests are folded, every window that opened
+before the new fold line is stored once per account (``windows``) with its
+per-model totals, counted from the requests on both sides of the line. A
+window is *observed* when a recorded usage reading gave its reset, else
+*rebuilt*: it opens at the ten-minute floor of the first request after the
+previous window reset. An observed window replaces a rebuilt one that would
+overlap it, and the requests before it then belong to no stored window.
+Where an account has no stored window yet, or ``historyFrom`` has moved past
+its last one, its series starts again at the first request known to follow
+five quiet hours inside the history. An account removed and never added
+again is credited by its email alone (``removed:``), while its recorded
+readings keep its whole identity, so its observed windows hold none of its
+requests.
+
 Reading within a time budget
 ----------------------------
 A first read of a month of transcripts takes far longer than a command may
@@ -148,6 +168,7 @@ a refresh that finds another process scanning returns at once.
 from __future__ import annotations
 
 import bisect
+import functools
 import hashlib
 import json
 import logging
@@ -158,7 +179,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -248,6 +269,10 @@ _USAGE_FIELDS = (
 _LOG_BACKUPS = 3
 
 _HOUR_S = 3600
+# A 5-hour usage window and the ten-minute grid its start falls on (module
+# docstring, "Past 5-hour windows").
+FIVE_HOUR_S = 5 * 3600
+_WINDOW_GRID_S = 600
 
 # A log line's prefix as logging_config stamps it: local time, no zone.
 _STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) - \w+ - "
@@ -297,6 +322,23 @@ class _Request(NamedTuple):
     def sent(self) -> int:
         """Everything this request carried to the model (its context size)."""
         return self.input_tokens + self.cache_read + self.cache_write
+
+
+class _Window(NamedTuple):
+    """One past 5-hour window of one account (module docstring, "Past
+    5-hour windows").
+
+    Stored on disk as a plain JSON list in this field order, like
+    :class:`_Request`.
+    """
+
+    start: int               # when it opened (Unix time)
+    end: int                 # when it reset
+    source: str              # "observed" (a recorded reset) or "rebuilt"
+    # Observed only: the ten-minute floor of the first request sent from here
+    # inside it, where the rebuild rule would have opened it (None otherwise).
+    rule_start: int | None
+    models: dict[str, list[int]]  # model id -> [input, cache read, cache write, output]
 
 
 class _Event(NamedTuple):
@@ -662,7 +704,8 @@ def _unsplit_hours(raw: object) -> tuple[dict[str, dict[str, list[int]]], bool]:
 
 
 def _add_request(models: dict[str, list[int]], request: _Request) -> None:
-    """Add one request's four token counts to an hour's per-model sums."""
+    """Add one request's four token counts to an hour's or a window's
+    per-model sums."""
     model = request.model if isinstance(request.model, str) and request.model else "?"
     counts = models.get(model)
     if counts is None:
@@ -674,6 +717,115 @@ def _add_request(models: dict[str, list[int]], request: _Request) -> None:
         counts[1] += request.cache_read
         counts[2] += request.cache_write
         counts[3] += request.output_tokens
+
+
+_WINDOW_SOURCES = frozenset({"observed", "rebuilt"})
+
+
+def _valid_window(row: object) -> bool:
+    """Whether a stored 5-hour window has the fields of :class:`_Window`."""
+    return (
+        type(row) is list
+        and len(row) == 5
+        and _is_count_type(row[0])
+        and _is_count_type(row[1])
+        and row[0] < row[1] <= _MAX_TIME
+        and type(row[2]) is str
+        and row[2] in _WINDOW_SOURCES
+        and (row[3] is None or _is_count_type(row[3]))
+        and type(row[4]) is dict
+        and all(_valid_counts(counts, 4) for counts in row[4].values())
+    )
+
+
+def _hours_since(sums: dict, floor_key: str) -> dict:
+    """``sums`` without the hours before ``floor_key``, in new dicts."""
+    kept = {}
+    for tag, cells in sums.items():
+        since = {key: cell for key, cell in cells.items() if key >= floor_key}
+        if since:
+            kept[tag] = since
+    return kept
+
+
+def _stored_windows(raw: object) -> dict[str, list[_Window]]:
+    """Stored 5-hour windows per account, oldest first, leaving out every
+    damaged one and every one that overlaps the window before it. Windows
+    feed no sum, so a dropped one moves no history start."""
+    windows: dict[str, list[_Window]] = {}
+    for tag, rows in _dict_or_empty(raw).items():
+        valid = sorted(
+            (_Window(*row) for row in (rows if isinstance(rows, list) else []) if _valid_window(row)),
+            key=lambda window: window.start,
+        )
+        kept: list[_Window] = []
+        for window in valid:
+            if not kept or window.start >= kept[-1].end:
+                kept.append(window)
+        if kept:
+            windows[tag] = kept
+    return windows
+
+
+def _five_hour_windows(
+    rows: Sequence[_Request],
+    ends: Sequence[float],
+    chain: float | None,
+    first_quiet: bool,
+    until: float,
+) -> list[_Window]:
+    """The 5-hour windows of one account that open before ``until`` (module
+    docstring, "Past 5-hour windows").
+
+    ``rows`` are its requests sent at or after ``chain``, by send time;
+    ``ends`` the resets of its recorded readings. ``chain`` is where the
+    last stored window reset, or None when the series starts here: then it
+    starts at the first request known to follow five quiet hours
+    (``first_quiet`` says whether the first row does).
+    """
+    observed: list[tuple[int, int]] = []
+    for end in sorted({int(round(e)) for e in ends}):
+        if observed and end - FIVE_HOUR_S < observed[-1][1]:
+            continue  # overlaps the one before; a reset cannot move back
+        observed.append((end - FIVE_HOUR_S, end))
+    out: list[_Window] = []
+    current: _Window | None = None
+    orphan_until = float("-inf")  # rows before an observed window that replaced a rebuilt one
+    prev: float | None = None
+    k = 0
+    for i in range(len(rows) + 1):
+        ts = rows[i].sent_ts if i < len(rows) else float("inf")
+        while True:
+            if current is not None and current.end <= ts:
+                out.append(current)
+                chain, current = current.end, None
+            if current is None and k < len(observed) and observed[k][0] <= ts:
+                start, end = observed[k]
+                k += 1
+                if chain is not None and start < chain:
+                    continue  # overlaps the window before it
+                current = _Window(start, end, "observed", None, {})
+                continue
+            break
+        if i == len(rows):
+            break
+        request = rows[i]
+        if current is None and ts >= orphan_until:
+            known = chain is not None or (first_quiet if prev is None else ts - prev >= FIVE_HOUR_S)
+            if known:
+                start = int(ts // _WINDOW_GRID_S * _WINDOW_GRID_S)
+                if chain is not None:
+                    start = max(start, int(chain))
+                if k < len(observed) and observed[k][0] < start + FIVE_HOUR_S:
+                    orphan_until = observed[k][0]
+                else:
+                    current = _Window(start, start + FIVE_HOUR_S, "rebuilt", None, {})
+        if current is not None:
+            if current.source == "observed" and current.rule_start is None:
+                current = current._replace(rule_start=int(ts // _WINDOW_GRID_S * _WINDOW_GRID_S))
+            _add_request(current.models, request)
+        prev = ts
+    return [window for window in out if window.start < until]
 
 
 def _file_key(path: Path) -> str:
@@ -838,6 +990,10 @@ class Ledger:
     Claude Code config home whose ``projects/`` is read (the default
     profile's, never a ``cswap run`` profile's); ``log_path`` is
     ``claude-swap.log``; ``clock`` is the wall clock, replaceable in tests.
+    ``five_hour_resets(since, until)`` gives, per identity tag, the resets of
+    the recorded 5-hour readings whose windows opened in ``[since, until)``
+    (module docstring, "Past 5-hour windows"); without it every window is
+    rebuilt.
     """
 
     def __init__(
@@ -846,6 +1002,7 @@ class Ledger:
         config_dir: Path | None = None,
         log_path: Path | None = None,
         clock=time.time,
+        five_hour_resets: Callable[[float, float], dict[str, list[float]]] | None = None,
     ):
         self.cache_path = backup_root / "cache" / CACHE_FILENAME
         self.lock_path = backup_root / "cache" / LOCK_FILENAME
@@ -854,6 +1011,7 @@ class Ledger:
         home = config_dir or get_default_claude_config_home()
         self.projects_dir = Path(os.path.realpath(home)) / "projects"
         self.clock = clock
+        self._five_hour_resets = five_hour_resets
 
         # Held while scanning. Readers do not take it: they work on whatever
         # list is current, and a scan only ever appends or swaps in new lists.
@@ -908,6 +1066,9 @@ class Ledger:
         # Identity tag -> {"YYYY-MM-DDTHH": [sent, received]}: the hours before
         # ``_models_from``, from a version 3 ledger (module docstring, "Older history").
         self._unsplit: dict[str, dict[str, list[int]]] = {}
+        # Identity tag -> its stored 5-hour windows, oldest first (module
+        # docstring, "Past 5-hour windows").
+        self._windows: dict[str, list[_Window]] = {}
 
         self._load_cache()
 
@@ -952,6 +1113,7 @@ class Ledger:
         lost = self._restore(raw)
         self._hours, lost_hours = _model_hours(raw.get("hours"))
         self._unsplit, lost_unsplit = _unsplit_hours(raw.get("unsplit"))
+        self._windows = _stored_windows(raw.get("windows"))
         whole = self._restore_scan_state(raw, raw.get("modelsFrom"))
         self._mark_losses(lost or lost_hours or lost_unsplit, whole, stat.st_mtime)
         self._reindex()
@@ -1001,6 +1163,7 @@ class Ledger:
         lost = self._restore(raw)
         self._unsplit, lost_unsplit = _unsplit_hours(raw.get("hours"))
         self._hours = {}
+        self._windows = {}
         whole = self._restore_scan_state(raw, None)
         if self._models_from is not None:
             self._models_from = max(self._models_from, self._ingest_from)
@@ -1102,6 +1265,7 @@ class Ledger:
             "events": self._events,
             "hours": self._hours,
             "unsplit": self._unsplit,
+            "windows": self._windows,
         }
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1172,7 +1336,7 @@ class Ledger:
                 and self._scanned_at is not None
                 and self._pending_bytes == 0
                 and self._pending_until is None
-                and now - self._scanned_at < REFRESH_MIN_S
+                and 0 <= now - self._scanned_at < REFRESH_MIN_S
             ):
                 self._ingest_events()
                 return
@@ -1203,6 +1367,14 @@ class Ledger:
         """One scan: events, walk, read in order until the deadline, fold, save."""
         last_scan = self._scanned_at
         self._scanned_at = now
+        # Only a run whose clock was ahead leaves the fold line or the history
+        # start past now: requests sent after the newest folded hour still
+        # count, and nothing from now back is called complete.
+        if self._ingest_from > now:
+            self._ingest_from = min(self._after_newest_hour(self._hours, self._unsplit), _floor_hour(now))
+        if self._history_from is not None and self._history_from > now:
+            self._history_from = self._models_from = None
+            self._raise_history_from(_floor_hour(now))
         self._ingest_events()
         cleanup_s = _cleanup_period_s(self.projects_dir.parent)
         if self._history_from is not None and last_scan is not None and now - last_scan > cleanup_s:
@@ -1562,53 +1734,132 @@ class Ledger:
             self._events.sort(key=lambda e: e.ts)
 
     def _fold(self, now: float, roster: Roster) -> None:
-        """Move requests older than :data:`RETENTION_S` into the hourly sums
-        per model and drop what is older than :data:`HISTORY_DAYS` (module
-        docstring, "Older history"). Runs only after a complete scan."""
+        """Store the 5-hour windows that opened before the new fold line, move
+        requests older than :data:`RETENTION_S` into the hourly sums per
+        model, and drop what is older than :data:`HISTORY_DAYS` (module
+        docstring, "Older history" and "Past 5-hour windows"). Runs only
+        after a complete scan."""
         raw_from = _floor_hour(now - RETENTION_S)
-        floor = _floor_hour(now - HISTORY_S)
-        if raw_from > self._ingest_from:
+        # No hour is pruned that lies within HISTORY_DAYS of the newest data,
+        # so a run whose clock was far ahead cannot drop the whole history.
+        newest = max(
+            max((r.sent_ts for r in self._requests), default=0.0),
+            self._after_newest_hour(self._hours, self._unsplit),
+        )
+        floor = max(0.0, min(_floor_hour(now - HISTORY_S), _floor_hour(newest - HISTORY_S)))
+        requests, hours, windows, ingest_from = self._requests, self._hours, self._windows, self._ingest_from
+        if raw_from > ingest_from:
             timeline = self._timeline(roster)
-            kept = []
+            # Every request a window opening before the line can hold, with its account.
+            horizon = raw_from + FIVE_HOUR_S
+            credited = [(timeline.at(r.sent_ts), r) for r in requests if r.sent_ts < horizon]
+            windows = self._store_windows(credited, raw_from)
+            hours = {tag: dict(cells) for tag, cells in hours.items()}
+            copied: set[tuple[str, str]] = set()  # hours copied before they are added to
             keys: dict[int, str] = {}  # hour number -> its key, formatted once
-            for request in self._requests:
+            for tag, request in credited:
                 if request.sent_ts >= raw_from:
-                    kept.append(request)
                     continue
                 hour = int(request.sent_ts // _HOUR_S)
                 key = keys.get(hour)
                 if key is None:
                     key = keys[hour] = _hour_key(hour * _HOUR_S)
-                models = self._hours.setdefault(timeline.at(request.sent_ts), {}).setdefault(key, {})
-                _add_request(models, request)
-            self._requests = kept
-            self._ingest_from = raw_from
+                cells = hours.setdefault(tag, {})
+                if (tag, key) not in copied:
+                    copied.add((tag, key))
+                    cells[key] = {model: list(counts) for model, counts in cells.get(key, {}).items()}
+                _add_request(cells[key], request)
+            requests = [r for r in requests if r.sent_ts >= raw_from]
+            ingest_from = raw_from
         floor_key = _hour_key(floor)
-        for sums in (self._hours, self._unsplit):
-            for tag in list(sums):
-                cells = {key: cell for key, cell in sums[tag].items() if key >= floor_key}
-                if cells:
-                    sums[tag] = cells
-                else:
-                    del sums[tag]
-        referenced = {r.prompt_key for r in self._requests}
-        self._prompts = {
+        hours = _hours_since(hours, floor_key)
+        unsplit = _hours_since(self._unsplit, floor_key)
+        kept_windows = {}
+        for tag, stored in windows.items():
+            since = [window for window in stored if window.start >= floor]
+            if since:
+                kept_windows[tag] = since
+        referenced = {r.prompt_key for r in requests}
+        prompts = {
             key: meta
             for key, meta in self._prompts.items()
-            if meta[0] >= self._ingest_from or key in referenced
+            if meta[0] >= ingest_from or key in referenced
         }
         # Keep the events the floor still needs: everything after the last
         # switch before it, which resolves the account active at the floor.
+        events, event_keys = self._events, self._event_keys
         last_before = max(
-            (i for i, e in enumerate(self._events) if e.kind == "switch" and e.ts < floor),
+            (i for i, e in enumerate(events) if e.kind == "switch" and e.ts < floor),
             default=None,
         )
         if last_before is not None:
-            self._events = self._events[last_before:]
-            self._event_keys = {(e.stamp, e.kind, e.a, e.b) for e in self._events}
+            events = events[last_before:]
+            event_keys = {(e.stamp, e.kind, e.a, e.b) for e in events}
+        # Swapped in together: an error above leaves the ledger as it was, and
+        # a reader never sees it half folded.
+        self._requests, self._hours, self._unsplit, self._windows = requests, hours, unsplit, kept_windows
+        self._ingest_from, self._prompts = ingest_from, prompts
+        self._events, self._event_keys = events, event_keys
         if self._history_from is not None:
             self._raise_history_from(floor)
         self._reindex()
+
+    def _store_windows(
+        self, credited: list[tuple[str, _Request]], until: float
+    ) -> dict[str, list[_Window]]:
+        """The stored windows with every 5-hour window added that opened
+        before ``until`` (module docstring, "Past 5-hour windows"), as a new
+        dict. ``credited`` holds the raw requests sent up to five hours past
+        ``until``, which complete the last window, each with its account."""
+        horizon = until + FIVE_HOUR_S
+        by_tag: dict[str, list[_Request]] = defaultdict(list)
+        for tag, request in credited:
+            by_tag[tag].append(request)
+        resets: dict = {}
+        if self._five_hour_resets is not None:
+            try:
+                resets = _dict_or_empty(self._five_hour_resets(self._ingest_from, horizon))
+            except Exception as e:  # noqa: BLE001 - recorded readings only refine the rebuild
+                _logger.debug("recorded 5-hour resets unreadable: %s", type(e).__name__)
+        windows = dict(self._windows)
+        for tag in set(by_tag) | set(resets):
+            if tag == "?":
+                continue  # no account known: its requests open no window
+            stored = self._windows.get(tag) or []
+            chain: float | None = stored[-1].end if stored else None
+            if chain is not None and (self._history_from is None or chain < self._history_from):
+                chain = None  # requests since may have been deleted unread
+            # Rows and readings before this are in a stored window, folded, or
+            # before the history start.
+            since = max(self._ingest_from, chain if chain is not None else self._history_from or 0.0)
+            rows = sorted((r for r in by_tag.get(tag, ()) if r.sent_ts >= since), key=lambda r: r.sent_ts)
+            ends = resets.get(tag)
+            ends = [
+                end for end in (ends if isinstance(ends, list) else [])
+                if _is_number(end) and since <= end - FIVE_HOUR_S < horizon
+            ]
+            quiet = chain is None and bool(rows) and self._quiet_before(tag, rows[0].sent_ts)
+            new = _five_hour_windows(rows, ends, chain, quiet, until)
+            if new:
+                windows[tag] = stored + new
+        return windows
+
+    def _quiet_before(self, tag: str, ts: float) -> bool:
+        """Whether ``tag`` is known to have sent nothing in the five hours
+        before ``ts``, the first of its raw requests :meth:`_store_windows`
+        takes: the stretch lies inside the history, and no hour of it before
+        the fold line holds a sum of the account."""
+        since = ts - FIVE_HOUR_S
+        if self._history_from is None or since < self._history_from:
+            return False
+        hours, unsplit = self._hours.get(tag) or {}, self._unsplit.get(tag) or {}
+        hour = _floor_hour(since)
+        while hour < min(ts, self._ingest_from):
+            key = _hour_key(hour)
+            if key in hours or key in unsplit:
+                return False
+            hour += _HOUR_S
+        return True
 
     # -- queries ----------------------------------------------------------
 
@@ -1759,11 +2010,23 @@ _LEDGERS_LOCK = threading.Lock()
 
 
 def ledger_for(backup_root: Path, config_dir: Path | None = None) -> Ledger:
-    """Return the shared :class:`Ledger` for ``backup_root``, creating it once."""
+    """Return the shared :class:`Ledger` for ``backup_root``, creating it once.
+
+    The ledger reads the 5-hour resets the usage recorder kept
+    (:func:`usage_readings.five_hour_resets`).
+    """
+    from claude_swap import usage_readings  # it imports this module
+
     with _LEDGERS_LOCK:
         key = (str(backup_root), str(config_dir) if config_dir else None)
         if key not in _LEDGERS:
-            _LEDGERS[key] = Ledger(backup_root, config_dir)
+            _LEDGERS[key] = Ledger(
+                backup_root,
+                config_dir,
+                five_hour_resets=functools.partial(
+                    usage_readings.five_hour_resets, backup_root / "cache"
+                ),
+            )
         return _LEDGERS[key]
 
 
