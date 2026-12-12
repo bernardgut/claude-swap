@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from claude_swap import __version__
+from claude_swap import __version__, usage_readings
 from claude_swap.credentials import looks_like_api_key
 from claude_swap.exceptions import (
     ConfigError,
@@ -790,7 +790,22 @@ def import_usage(
         readings[num] = (usage, float(age_s))
         identities[num] = (email, org_uuid)
 
+    # adopt stamps fetchedAt with its own clock read less each reading's age;
+    # this read comes just before it, so the rows match the stored times to
+    # within the call. adopt does not return the fetchedAt it replaced, so the
+    # rows have no prev.
+    now = switcher._usage_store.clock()
     adopted = switcher._usage_store.adopt(readings, identities, hold_s=hold_s)
+    usage_readings.record(
+        switcher.backup_dir / "cache",
+        [
+            usage_readings.Reading(
+                num, *identities[num], readings[num][0], now - readings[num][1]
+            )
+            for num in sorted(adopted)
+        ],
+        now,
+    )
     for num, (email, _org_uuid) in identities.items():
         if num in adopted:
             _eprint(f"Adopted usage for {email} → slot {num}")

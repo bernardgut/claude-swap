@@ -26,6 +26,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
+- `usage_readings.py` keeps every usage reading that changed, for comparing token use with the server's percentages over time.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
 - `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.
@@ -64,6 +65,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
+| `cache/usage_readings/` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`) |
 | `cache/tokens_ledger.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly per-account sums (`tokens.HISTORY_DAYS`), and the account changes read from the log |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
@@ -80,6 +82,8 @@ Every surface gets usage from one function, `_collect_usage_entries` in `switche
 A caller only nominates accounts. Whether a request is actually sent is decided in one place, `UsageStore.reserve`, which checks freshness, backoff, another process's claim and the stored poll plan under the store lock, then hands out a lease. This is why a dashboard that repaints every few seconds sends no more requests than one `cswap list`.
 
 The fetch runs with no store lock held. `UsageStore.record` then merges the result: a success replaces the last good reading and stores the next poll time from `poll_policy.py`; a failure only updates the backoff fields, so the last good reading keeps being shown.
+
+The collector then hands each new reading to `usage_readings.record`, outside the store lock; `cswap import-usage` does the same for the readings `UsageStore.adopt` took. That module's lock (`cache/usage_readings/.lock`) is a leaf lock, waited for half a second at most.
 
 Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snapshot_source.py`.
 

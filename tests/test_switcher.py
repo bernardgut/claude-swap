@@ -15782,6 +15782,114 @@ class TestPollPolicyInputsCarryTheWeeklyLine:
         assert kwargs["is_active"] is True
 
 
+class TestReadingRecorder:
+    """Each reading the collector stores goes to the usage reading recorder."""
+
+    @staticmethod
+    def _switcher(temp_home: Path):
+        """Alice and bob with live tokens, the usage store's clock frozen."""
+        from tests.test_transfer import _linux_switcher, _live_creds, _seed_account
+
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", "org-a", creds=_live_creds("alice"))
+        _seed_account(s, 2, "bob@example.com", creds=_live_creds("bob"))
+        clock = {"now": float(int(time.time()))}
+        s._usage_store.clock = lambda: clock["now"]
+        return s, clock
+
+    @staticmethod
+    def _fetch(refused: str | None = None):
+        """The usage request, answered for every account but ``refused``.
+
+        The refusal carries a body, so only the collector's filter keeps it
+        out of the rows: the recorder itself would write it.
+        """
+        def fake_fetch(num, email, creds, **kwargs):
+            if email == refused:
+                return oauth.UsageOutcome({"five_hour": {"pct": 99.0}}, error="http-429")
+            return oauth.UsageOutcome({"five_hour": {"pct": 42.0}})
+
+        return patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=fake_fetch)
+
+    def test_each_accepted_reading_is_recorded_after_the_usage_lock_is_released(
+        self, temp_home: Path
+    ):
+        from claude_swap import usage_readings
+        from claude_swap.locking import FileLock
+
+        s, clock = self._switcher(temp_home)
+        first = clock["now"]
+        record = usage_readings.record
+        calls = []
+
+        def spy(cache_dir, readings, now):
+            # Taken at once only if store.record has released it.
+            lock = FileLock(s._usage_store._lock_path, timeout=0)
+            free = lock.acquire(timeout=0)
+            if free:
+                lock.release()
+            readings = list(readings)
+            calls.append((free, readings, now))
+            return record(cache_dir, readings, now)
+
+        with self._fetch(), patch("claude_swap.usage_readings.record", side_effect=spy):
+            payload = s.list_accounts(json_output=True)
+            clock["now"] += 3600
+            s.list_accounts(json_output=True)
+
+        assert [a["usageStatus"] for a in payload["accounts"]] == ["ok", "ok"]
+        (free, readings, now), (_free, later, later_now) = calls
+        assert free and now == first
+        assert sorted((r.slot, r.email, r.org_uuid, r.ts, r.prev) for r in readings) == [
+            ("1", "alice@example.com", "org-a", first, None),
+            ("2", "bob@example.com", "", first, None),
+        ]
+        # The next pass names the previous reading; an unchanged one adds no row.
+        assert later_now == first + 3600
+        assert [(r.ts, r.prev) for r in later] == [(first + 3600, first)] * 2
+        rows = usage_readings.read_rows(s.backup_dir / "cache", 0, first + 3600)
+        assert sorted(r.tag for r in rows) == sorted(s.token_roster().tags().values())
+        assert [(r.ts, r.five_hour.pct) for r in rows] == [(first, 42.0)] * 2
+
+    def test_failures_are_not_recorded(self, temp_home: Path):
+        from claude_swap import tokens, usage_readings
+
+        s, clock = self._switcher(temp_home)
+        with self._fetch(refused="bob@example.com"):
+            s.list_accounts(json_output=True)
+
+        entries = s._usage_store.entries(
+            {"1": ("alice@example.com", "org-a"), "2": ("bob@example.com", "")}
+        )
+        assert entries["2"].last_error == "http-429"
+        rows = usage_readings.read_rows(s.backup_dir / "cache", 0, clock["now"])
+        assert [r.tag for r in rows] == [tokens.identity_tag("alice@example.com", "org-a")]
+
+    def test_a_recorder_that_cannot_write_leaves_the_collected_usage_unchanged(
+        self, temp_home: Path
+    ):
+        from claude_swap import usage_readings
+
+        s, _clock = self._switcher(temp_home)
+        cache = s.backup_dir / "cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / usage_readings.DIRNAME).write_text("not a directory")
+        record = usage_readings.record
+        written = []
+
+        def spy(cache_dir, readings, now):
+            written.append(record(cache_dir, readings, now))
+            return written[-1]
+
+        with self._fetch(), patch("claude_swap.usage_readings.record", side_effect=spy):
+            payload = s.list_accounts(json_output=True)
+
+        assert written == [0]
+        assert [
+            (a["usageStatus"], a["usage"]["fiveHour"]["pct"]) for a in payload["accounts"]
+        ] == [("ok", 42.0), ("ok", 42.0)]
+
+
 class TestSwitchTransactionRollback:
     """``SwitchTransaction.rollback`` restores ``~/.claude.json`` by rename,
     never by truncating the live file in place (#419)."""
