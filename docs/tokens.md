@@ -28,7 +28,7 @@ This is the one known limitation. A running Claude Code, the VS Code extension i
 
 A first read of a month of transcripts takes longer than a command may run, so each `cswap list`, `cswap status` or `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Figures whose span the read has not yet reached carry `≥`, with a note saying how far back the read is complete; later runs finish the job. Once complete, a run reads only what Claude Code appended since the last one, and runs within fifteen seconds of another read nothing new.
 
-Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, 30 days unless set) was never there to read, so a billing period that began before then is a lower bound and says so.
+Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, 30 days unless set) was never there to read, so a billing period that began before then is a lower bound and says so. The same holds after cswap read nothing for longer than that period: Claude Code may have deleted transcripts it never read.
 
 ## Settings
 

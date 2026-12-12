@@ -1196,6 +1196,8 @@ def test_a_scan_weeks_later_keeps_the_hourly_sums_and_the_history_start(env):
     # Claude Code deletes the transcripts behind an hourly sum, so a later
     # complete scan keeps the sum and the history start as they were.
     backup, config, project = env
+    # The pause stays inside Claude Code's cleanup period.
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 60}))
     now = time.time()
     old = now - 25 * DAY
     _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100, out=3)])
@@ -1205,6 +1207,25 @@ def test_a_scan_weeks_later_keeps_the_hourly_sums_and_the_history_start(env):
     assert later.coverage().history_from == history_from
     [count] = later.span_totals([tokens.Span(ROSTER.tags()["1"], history_from)], ROSTER)
     assert (count.sent, count.received, count.complete) == (100, 3, True)
+
+
+@pytest.mark.parametrize("pause_days, moved", [(31, True), (29, False)])
+def test_a_pause_longer_than_claude_codes_cleanup_moves_the_history_start(env, pause_days, moved):
+    # Claude Code may delete a transcript written during a longer pause
+    # before any scan reads it, so the figures from before its line are
+    # lower bounds.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    first = _ledger(backup, config, clock=_clock(now)).coverage().history_from
+    later = now + pause_days * DAY
+    coverage = _ledger(backup, config, clock=_clock(later)).coverage()
+    if moved:
+        assert coverage.history_from == tokens._floor_hour(later - 30 * DAY)
+        assert not coverage.covers(now)
+    else:
+        assert coverage.history_from == first
+        assert coverage.covers(now)
 
 
 def test_the_hourly_sums_are_kept_for_a_year_of_billing_periods():

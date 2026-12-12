@@ -116,7 +116,9 @@ that starts before the fold line (``ingestFrom``) adds them
 (:meth:`Ledger.span_totals`). The fold runs only after a scan that read every
 transcript to its end, so a copy of a response read later is still
 recognised; a request older than the fold line is dropped at ingest as a copy
-of one already counted.
+of one already counted. A scan after a pause longer than Claude Code's
+``cleanupPeriodDays`` moves ``historyFrom`` up to the cleanup line: a
+transcript written during the pause may have been deleted unread.
 
 Reading within a time budget
 ----------------------------
@@ -355,8 +357,9 @@ class Coverage:
     scan's start when its walk was cut before listing every file (None when
     every file was listed and read to its end); ``history_from`` is the
     earliest time the ledger can account for (None until the first full
-    walk); ``scanned_at`` is when the last scan started (None when there has
-    been none)."""
+    walk; raised after a pause longer than Claude Code's cleanup period, or
+    when a damaged cache lost a row); ``scanned_at`` is when the last scan
+    started (None when there has been none)."""
 
     scanned_at: float | None
     pending_until: float | None
@@ -630,6 +633,12 @@ def _cleanup_period_s(config_home: Path) -> float:
     if isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0 and math.isfinite(days):
         return float(days) * 86400
     return 30 * 86400.0
+
+
+def _history_floor(now: float, cleanup_s: float) -> float:
+    """The earliest hour a scan at ``now`` can account for: the history
+    floor, or Claude Code's cleanup line when that is later."""
+    return max(_floor_hour(now - HISTORY_S), _floor_hour(now - cleanup_s))
 
 
 def _parse_event(line: str) -> _Event | None:
@@ -1007,14 +1016,17 @@ class Ledger:
 
         With ``save`` False the result stays in memory only.
         """
+        last_scan = self._scanned_at
         self._scanned_at = now
         self._read_errors = 0
         self._ingest_events()
+        cleanup_s = _cleanup_period_s(self.projects_dir.parent)
+        if self._history_from is not None and last_scan is not None and now - last_scan > cleanup_s:
+            # Claude Code may have deleted transcripts this ledger never read.
+            self._history_from = max(self._history_from, _history_floor(now, cleanup_s))
         if self._history_from is None and not self._files and not self._requests:
             # A cold build: nothing older than Claude Code's cleanup is left to read.
-            self._ingest_from = _floor_hour(
-                now - min(HISTORY_S, _cleanup_period_s(self.projects_dir.parent))
-            )
+            self._ingest_from = _history_floor(now, cleanup_s)
         stop_at = None
         if deadline is not None:
             stop_at = max(deadline - self._save_reserve_s(), time.monotonic() + MIN_SCAN_S)
@@ -1022,11 +1034,8 @@ class Ledger:
         walked, cut = self._walk(stop_at)
         if self._history_from is None and not cut:
             # Everything older than the floor or Claude Code's own cleanup
-            # was never here to read. Set once; the fold moves it with the floor.
-            self._history_from = max(
-                _floor_hour(now - HISTORY_S),
-                _floor_hour(now - _cleanup_period_s(self.projects_dir.parent)),
-            )
+            # was never here to read. Set once; the fold and a long pause move it.
+            self._history_from = _history_floor(now, cleanup_s)
 
         pending_until: float | None = None
         pending_bytes = 0
