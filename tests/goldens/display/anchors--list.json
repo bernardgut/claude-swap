@@ -1,0 +1,88 @@
+{
+  "keys": [
+    "schemaVersion",
+    "activeAccountNumber",
+    "accounts",
+    "tokenScan"
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-10T08:00:00Z"
+  },
+  "rows": [
+    {
+      "number": 1,
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-11-10T08:00:00Z",
+          "sent": 7000,
+          "received": 70,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-09T08:40:00Z",
+          "sent": 3000,
+          "received": 30,
+          "complete": true
+        }
+      }
+    },
+    {
+      "number": 2,
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-11-20T12:00:00Z",
+          "sent": 7000,
+          "received": 70,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-09T08:40:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        }
+      }
+    },
+    {
+      "number": 3,
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-11-14T06:00:00Z",
+          "sent": 5000,
+          "received": 50,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-09T08:40:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        }
+      }
+    },
+    {
+      "number": 4,
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-11-30T10:00:00Z",
+          "sent": 6000,
+          "received": 60,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-09T08:40:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        }
+      }
+    }
+  ]
+}

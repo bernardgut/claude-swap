@@ -1,0 +1,14 @@
+{
+  "keys": [
+    "schemaVersion",
+    "active",
+    "totalManagedAccounts"
+  ],
+  "tokenScan": "(absent)",
+  "rows": [
+    {
+      "number": 1,
+      "tokens": "(absent)"
+    }
+  ]
+}

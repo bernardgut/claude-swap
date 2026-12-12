@@ -154,3 +154,5 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 `uv sync`, then `uv run pytest`. CI runs the same on Linux, macOS and Windows. Tests are mostly one file per module, `tests/test_<module>.py`.
 
 Tests cannot write the real account store: `tests/conftest.py` installs a process-wide guard that refuses any write under the real data paths, on top of the per-test temporary home.
+
+`tests/test_display_goldens.py` pins the token figures of list and status byte for byte; a golden moves only with a named change, as its docstring says.
