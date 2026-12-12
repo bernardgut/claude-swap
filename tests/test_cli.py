@@ -3133,3 +3133,47 @@ class TestTokensCommand:
         out = capsys.readouterr().out
         assert "#1" in out and "300" in out
         assert "Still reading this computer's Claude Code logs" in out
+
+
+class TestTokenBudgetOrigin:
+    """The main dispatch gives the switcher a token read budget origin for the
+    views that show token figures; every other command reads no transcripts."""
+
+    @staticmethod
+    def _origin(argv: list[str]) -> float | None:
+        """Run ``cswap <argv>`` and return the ``token_budget_from`` its
+        switcher was built with."""
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch("claude_swap.tui.run", return_value=0), \
+             patch.object(sys, "argv", ["claude-swap", *argv]), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch("claude_swap.update_check.check_for_update", return_value=None):
+            for view in ("list_accounts", "status", "switch", "switch_to"):
+                getattr(switcher_cls.return_value, view).return_value = {}
+            try:
+                cli.main()
+            except SystemExit as exc:  # the TUI's exit status
+                assert exc.code == 0
+        return switcher_cls.call_args.kwargs["token_budget_from"]
+
+    @pytest.mark.parametrize("argv", [
+        ["list"], ["list", "--json"], ["status"], ["status", "--json"], ["switch"], ["switch", "2"],
+    ], ids=" ".join)
+    def test_one_shot_views_count_the_budget_from_the_command_start(self, argv):
+        before = time.monotonic()
+        origin = self._origin(argv)
+        assert before <= origin <= time.monotonic()
+
+    @pytest.mark.parametrize("argv", [["tui"], ["watch"]], ids=" ".join)
+    def test_long_lived_views_get_no_origin(self, argv):
+        assert self._origin(argv) is None
+
+    def test_cswap_tokens_counts_its_own_budget(self):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = TestTokensCommand()._report()
+            before = time.monotonic()
+            cli.main()
+            after = time.monotonic()
+        origin = switcher_cls.call_args.kwargs["token_budget_from"]
+        assert isinstance(origin, float) and before <= origin <= after

@@ -688,13 +688,19 @@ def _same_directory(left: Path, right: Path) -> bool:
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
-    def __init__(self, debug: bool = False, interactive: bool = False):
+    def __init__(
+        self,
+        debug: bool = False,
+        interactive: bool = False,
+        token_budget_from: float | None = None,
+    ):
         self.home = Path.home()
         self.platform = Platform.detect()
         self.backup_dir = get_backup_root()
-        # When the command that owns this switcher started: the origin of the
-        # token refresh's budget, so a switch and its post-switch list share one.
-        self._started_at = time.monotonic()
+        # When the one-shot command that owns this switcher started
+        # (time.monotonic): the token refresh's budget counts from it, so a
+        # switch and its post-switch list share one. None starts no refresh.
+        self._token_budget_from = token_budget_from
         # A person is running this command at a terminal and can answer a system
         # prompt. Only the macOS Keychain migration reads it, to wait for the
         # permission window instead of timing out under it.
@@ -7525,11 +7531,15 @@ class ClaudeAccountSwitcher:
         self, roster: token_ledger.Roster
     ) -> token_ledger.Refresh | TokenView | None:
         """Start reading the transcripts in a thread while usage is collected.
-        None when the figures are off (``tokens.show``) or Claude Code has no
-        transcripts here, so such a run pays nothing; a failed
-        :class:`TokenView`, which :meth:`_token_counts` passes on, when the
-        read could not start, so the view goes on with one note. The ledger's
-        paths are resolved here, on the calling thread."""
+        None when this switcher has no budget origin (the menu bar, the TUI
+        and ``cswap auto`` read no transcripts), when the figures are off
+        (``tokens.show``) or when Claude Code has no transcripts here, so such
+        a run pays nothing; a failed :class:`TokenView`, which
+        :meth:`_token_counts` passes on, when the read could not start, so the
+        view goes on with one note. The ledger's paths are resolved here, on
+        the calling thread."""
+        if self._token_budget_from is None:
+            return None
         if not load_token_settings(self.backup_dir).show:
             return None
         if not token_ledger.transcripts_present():
@@ -7537,7 +7547,7 @@ class ClaudeAccountSwitcher:
         try:
             ledger = token_ledger.ledger_for(self.backup_dir)
             return token_ledger.start_refresh(
-                ledger, roster, token_ledger.deadline_for(self._started_at)
+                ledger, roster, token_ledger.deadline_for(self._token_budget_from)
             )
         except Exception as e:
             self._logger.warning("Token figures failed: %s", type(e).__name__)
@@ -7605,18 +7615,21 @@ class ClaudeAccountSwitcher:
         ``_TOKEN_SAVE_WAIT_S`` after the command started; then cancel it."""
         if refresh is None or isinstance(refresh, TokenView):
             return
-        if not refresh.wait(self._started_at + _TOKEN_SAVE_WAIT_S - time.monotonic()):
+        # A refresh exists only when the switcher has a budget origin.
+        if not refresh.wait(self._token_budget_from + _TOKEN_SAVE_WAIT_S - time.monotonic()):
             refresh.cancel()
 
     def token_report(self, since: float) -> tuple[dict, list, token_ledger.Coverage]:
         """Per-slot totals, prompts and coverage for ``cswap tokens``: one
-        bounded refresh (the budget counted from this command's start), then
-        the ledger's own views. Credits by the sequence data's roster."""
+        bounded refresh (the budget counted from this command's start, or
+        from this call for a switcher given no origin), then the ledger's own
+        views. Credits by the sequence data's roster."""
+        origin = self._token_budget_from
+        if origin is None:
+            origin = time.monotonic()
         roster = self.token_roster()
         ledger = token_ledger.ledger_for(self.backup_dir)
-        ledger.refresh(
-            roster, deadline=token_ledger.deadline_for(self._started_at), force=True
-        )
+        ledger.refresh(roster, deadline=token_ledger.deadline_for(origin), force=True)
         return ledger.totals(since, roster), ledger.prompts(since, roster), ledger.coverage()
 
     def _build_list_payload(

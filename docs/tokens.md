@@ -1,6 +1,6 @@
 # Token figures
 
-`cswap list` and `cswap status` show, beside each usage window, how many tokens this computer sent to and received from the model on that account while the window has been open, and on the account header how many since the billing period began. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`); nothing is asked of the usage API for them.
+`cswap list`, `cswap status` and the list `cswap switch` prints show, beside each usage window, how many tokens this computer sent to and received from the model on that account while the window has been open, and on the account header how many since the billing period began; the TUI, `cswap watch`, the menu bar and `cswap auto` read no transcripts. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`); nothing is asked of the usage API for them.
 
 ```
   8: name@example.com · Team · ↑9.8G ↓41.2M since Nov 14

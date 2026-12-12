@@ -45,6 +45,7 @@ The module is skipped where ``time.tzset`` is missing, that is on Windows.
 
 import difflib
 import hashlib
+import inspect
 import itertools
 import json
 import os
@@ -124,6 +125,10 @@ NAMED_CHANGES = {
     "period-rules": (
         "A billing period starts by the corrected anchor rules.",
         {"anchors--list.txt", "anchors--list.json"},
+    ),
+    "budget-origin": (
+        "A switcher with no command start, as the menu bar's, lists no figures after a switch.",
+        {"notes-long-lived--switch.txt"},
     ),
 }
 
@@ -697,11 +702,23 @@ def _hold_credentials(sw, sc: Scenario, monkeypatch) -> None:
     monkeypatch.setattr(sw, "_write_account_config", write_config)
 
 
-def build(home: Path, sc: Scenario, monkeypatch, *, prescan: bool = True) -> switcher.ClaudeAccountSwitcher:
+def _takes_budget_origin() -> bool:
+    """Whether the imported switcher takes ``token_budget_from``.
+
+    The build named ORIGIN, which base mode imports, takes none and counts
+    the read budget from the switcher's construction (``_started_at``).
+    """
+    return "token_budget_from" in inspect.signature(switcher.ClaudeAccountSwitcher).parameters
+
+
+def build(
+    home: Path, sc: Scenario, monkeypatch, *, prescan: bool = True, long_lived: bool = False
+) -> switcher.ClaudeAccountSwitcher:
     """Write the scenario into the temporary home and build the switcher over it.
 
     With ``prescan`` the ledger reads every transcript first, so the view's
-    own refresh is throttled and reads nothing.
+    own refresh is throttled and reads nothing. With ``long_lived`` the
+    switcher is built as the menu bar's is, with no read budget origin.
     """
     active = next(a for a in sc.accounts if a.slot == sc.active)
     (home / ".claude.json").write_text(json.dumps(_config(active)), encoding="utf-8")
@@ -710,8 +727,11 @@ def build(home: Path, sc: Scenario, monkeypatch, *, prescan: bool = True) -> swi
             json.dumps({"cleanupPeriodDays": sc.cleanup_days}), encoding="utf-8"
         )
 
-    # As cli.main builds one for a one-shot command.
-    sw = switcher.ClaudeAccountSwitcher()
+    # As cli.main builds one for a one-shot command, or for the menu bar.
+    if long_lived or not _takes_budget_origin():
+        sw = switcher.ClaudeAccountSwitcher()
+    else:
+        sw = switcher.ClaudeAccountSwitcher(token_budget_from=time.monotonic())
     sw._setup_directories()
     sw._write_json(sw.sequence_file, {
         "activeAccountNumber": int(sc.active),
@@ -848,8 +868,7 @@ def _cut_walk(sw, monkeypatch, home):
 
 
 def _long_lived(sw, monkeypatch, home):
-    """A switcher an hour old, as the menu bar's is, so the read gets only its floor."""
-    sw._started_at = time.monotonic() - 3600
+    """The menu bar's switcher, which ``build`` makes with no read budget origin."""
 
 
 STATES = {
@@ -894,12 +913,19 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     """The case's view, encoded as its golden holds it (module docstring)."""
     sc = SCENARIOS[case.scenario]()
     collector = case.scenario in ("wire", "wire-off")
-    sw = build(home, sc, monkeypatch, prescan=not collector and sc.settings.get("tokens.show") != "false")
+    sw = build(
+        home, sc, monkeypatch,
+        prescan=not collector and sc.settings.get("tokens.show") != "false",
+        long_lived=case.state == "long-lived",
+    )
     if collector:
         monkeypatch.setattr(oauth.urllib.request, "urlopen", _usage_endpoint(sc))
         # The read budget counts from an hour ahead, so the cold read always
         # finishes however busy the machine: no golden depends on a time budget.
-        sw._started_at = time.monotonic() + 3600
+        if _takes_budget_origin():
+            sw._token_budget_from = time.monotonic() + 3600
+        else:
+            sw._started_at = time.monotonic() + 3600
     STATES[case.state](sw, monkeypatch, home)
     monkeypatch.setattr(printer, "stdout_is_terminal", lambda: case.columns is not None)
     # shutil.get_terminal_size reads COLUMNS first.
