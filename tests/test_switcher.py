@@ -16872,7 +16872,8 @@ class TestTokenBudgetOrigin:
         )
         if origin is not None:
             switcher._token_budget_from = origin
-        set_setting(switcher.backup_dir, "tokens.billingDay", str(datetime.fromtimestamp(now).day))
+        # As in TestTokenFigures._switcher: the period starts before every request here.
+        set_setting(switcher.backup_dir, "tokens.billingDay", str(datetime.fromtimestamp(now - 300).day))
         # A valid stored login, so the list after the switch refreshes no token.
         creds_store[("2", "account2@example.com")] = json.dumps(
             {"claudeAiOauth": {"accessToken": "sk-backup-2", "refreshToken": "rt-backup-2"}}
