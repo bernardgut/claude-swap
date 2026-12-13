@@ -227,7 +227,8 @@ def test_a3_s_unsplit_hours_become_cells_of_no_model_and_the_ledger_keeps_no_uns
     backup, config, _project = env
     now = time.time()
     raw = _a3_ledger(now)
-    _put_a3(backup, raw)
+    source = _put_a3(backup, raw)
+    before = (source.read_bytes(), source.stat().st_mtime_ns)
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     saved = json.loads(ledger.cache_path.read_bytes())
     assert "unsplit" not in saved and saved["modelsFrom"] == raw["modelsFrom"]
@@ -235,6 +236,22 @@ def test_a3_s_unsplit_hours_become_cells_of_no_model_and_the_ledger_keeps_no_uns
     assert saved["hours"][ONE] == {**raw["hours"][ONE], one: {"?": [1000, 0, 0, 10]}}
     assert saved["hours"][TWO] == {**raw["hours"][TWO], two: {"?": [2000, 0, 0, 20]}}
     assert ledger._hours == saved["hours"]
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == before
+
+
+def test_an_unsplit_hour_a3_s_hourly_sums_also_hold_is_added_to_that_hour(env):
+    # Its sent and received tokens join the cell of no model the hour holds,
+    # and the hour's other models stay.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    one = tokens._hour_key(now - 35 * DAY)
+    raw["hours"][ONE][one] = {OPUS: [1, 2, 3, 4], "?": [5, 6, 7, 8]}
+    _put_a3(backup, raw)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger._hours[ONE][one] == {OPUS: [1, 2, 3, 4], "?": [1005, 6, 7, 18]}
+    spans = _spans(raw, now)
+    assert ledger.span_totals(spans, ROSTER) == _a3_counts(raw, spans, ROSTER)
 
 
 def test_billing_seven_day_and_previous_figures_of_the_ledger_taken_over_are_a3_s(env):
@@ -332,6 +349,30 @@ def test_a_damaged_unsplit_hour_is_left_out_and_moves_the_history_start_to_a3_s_
     assert (count.sent, count.complete) == (slot_one, False)
 
 
+@pytest.mark.parametrize("damage", [
+    lambda raw, now: raw.update(unsplit=[1]),
+    lambda raw, now: raw.update(unsplit=5),
+    lambda raw, now: raw.update(hours=[1]),
+    lambda raw, now: raw["hours"].update({ONE: [1]}),
+    lambda raw, now: raw["hours"][ONE].update({tokens._hour_key(now - 35 * DAY): [1, 2, 3, 4]}),
+    lambda raw, now: raw["hours"][ONE].update({tokens._hour_key(now - 35 * DAY): {"?": [1, 2]}}),
+    lambda raw, now: raw.update(events=5),
+], ids=["unsplit-a-list", "unsplit-a-number", "hours-a-list", "hours-of-slot-one-a-list",
+        "models-at-an-unsplit-hour-a-list", "no-model-cell-at-an-unsplit-hour-of-two-counts",
+        "events-a-number"])
+def test_an_a3_ledger_with_entries_of_another_shape_is_taken_over_all_the_same(env, damage):
+    # The takeover leaves what it cannot add to for the ledger's load to
+    # drop; were it to fail, every later load would fail the same way.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    damage(raw, now)
+    _put_a3(backup, raw)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.cache_path.exists()
+    assert ledger.refresh(ROSTER, force=True)
+
+
 @pytest.mark.parametrize("org", [" (org: personal)", ""], ids=["with-its-organization", "without"])
 def test_a_plain_add_a3_s_ledger_holds_as_add_and_as_addlive_is_replayed_once(env, org):
     # A3's ledger holds the add event first, stored by a fork build from
@@ -357,6 +398,26 @@ def test_a_plain_add_a3_s_ledger_holds_as_add_and_as_addlive_is_replayed_once(en
     ledger.refresh(ROSTER, force=True)
     assert sorted(e.kind for e in ledger._events) == ["addlive", "switch", "switch"]
     assert [p.account for p in ledger.prompts()] == ["2", "3", "1"]
+
+
+@pytest.mark.parametrize("live", [None, (0, "4"), (100, "3")],
+                         ids=["alone", "beside-an-addlive-of-another-slot", "beside-an-addlive-at-another-time"])
+def test_an_add_event_a3_s_ledger_holds_with_no_addlive_of_its_line_stays(env, live):
+    # An add from a token only renumbers. A3 keeps its event once the log
+    # line has rotated out, as here, where no log is written.
+    backup, config, _project = env
+    base = time.time() - 1000
+    add = tokens._parse_event(_stamp(base + 300) + "Added account 3 from token: three@x")
+    events = [list(add)]
+    if live is not None:
+        later, slot = live
+        events.append(list(tokens._parse_event(_stamp(base + 300 + later) + f"Added account {slot}: four@x")))
+    raw = _a3_ledger(time.time()) | {"requests": [], "prompts": {}, "hours": {}, "unsplit": {}, "windows": {},
+                                     "events": events}
+    _put_a3(backup, raw)
+    ledger = tokens.Ledger(backup, config_dir=config)
+    assert add.kind == "add" and add in ledger._events
+    assert len(ledger._events) == len(events)
 
 
 def test_a_dropped_row_moves_the_history_start_to_a3_s_last_save(env):
