@@ -1245,6 +1245,64 @@ def test_copied_requests_stay_with_the_session_they_were_sent_in(env, resume, co
     assert set(ledger.totals(base + 1000, roster)) == {paid[1]}
 
 
+@pytest.mark.parametrize("fork_read_first", [True, False], ids=["fork-read-first", "original-read-first"])
+def test_copies_that_only_sessions_of_one_account_hold_go_to_it(env, fork_read_first):
+    # A fork of a `cswap run 2` session, on account 2 too, copies r1 and r2
+    # and sends r3; the original then sends r4. Neither had started by r1,
+    # as each starts at a request of its own, and both run as account 2.
+    backup, config, project = env
+    base = time.time() - 5000
+    sent = [_user(base + 100), _reply(base + 101, "r1"), _user(base + 200), _reply(base + 201, "r2")]
+    _write(project / "a.jsonl", [_owner("acct-2"), *sent, _user(base + 400), _reply(base + 401, "r4")])
+    _write(project / "b.jsonl", [_owner("acct-2"), *sent, _user(base + 300), _reply(base + 301, "r3")])
+    os.utime(project / ("a.jsonl" if fork_read_first else "b.jsonl"), (base + 500, base + 500))
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 4}
+
+
+@pytest.mark.parametrize("copy_read_first", [True, False], ids=["copy-read-first", "original-read-first"])
+def test_a_copy_that_a_default_login_session_also_holds_goes_by_time(env, copy_read_first):
+    # A `cswap run 2` session resumed a default-login one and sent nothing.
+    # Both hold the copy from their first request on, and only one of them
+    # runs as account 2.
+    backup, config, project = env
+    base = time.time() - 5000
+    _write(project / "a-old.jsonl", [_owner("acct-1"), _user(base + 100), _reply(base + 101, "m1")])
+    _write(project / "b-new.jsonl", [_owner("acct-2"), _user(base + 100), _reply(base + 101, "m1")])
+    os.utime(project / ("a-old.jsonl" if copy_read_first else "b-new.jsonl"), (base + 200, base + 200))
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"1": 1}
+
+
+def test_a_session_that_holds_only_copies_starts_at_its_first_request(env):
+    backup, config, project = env
+    base = time.time() - 5000
+    for name in ("a", "b"):
+        _write(project / f"{name}.jsonl", [_user(base + 100), _reply(base + 101, "m1"),
+                                           _user(base + 200), _reply(base + 201, "m2")])
+    starts = _ledger(backup, config)._session_starts()
+    assert starts == {"a": pytest.approx(base + 100, abs=0.01), "b": pytest.approx(base + 100, abs=0.01)}
+
+
+@pytest.mark.parametrize("fork_read_first", [True, False], ids=["fork-read-first", "original-read-first"])
+def test_a_fork_that_sent_nothing_decides_the_copies_of_an_original_that_went_on(env, fork_read_first):
+    # The default-login a-old sends m1 and m2, and later m3; the `cswap run 2`
+    # b-new holds copies of m1 and m2 and has sent nothing. Its start is its
+    # first copy, and a-old's is m3, so b-new alone had started by then: the
+    # transcripts read the same as when a-old resumed b-new and went on.
+    backup, config, project = env
+    base = time.time() - 5000
+    copied = [_user(base + 100), _reply(base + 101, "m1"), _user(base + 200), _reply(base + 201, "m2")]
+    _write(project / "a-old.jsonl", [_owner("acct-1"), *copied, _user(base + 400), _reply(base + 401, "m3")])
+    _write(project / "b-new.jsonl", [_owner("acct-2"), *copied])
+    os.utime(project / ("a-old.jsonl" if fork_read_first else "b-new.jsonl"), (base + 500, base + 500))
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 2, "1": 1}
+
+
 def test_a_session_older_than_a_renumbering_is_credited_by_time(env):
     # Started on account 1, switched to 2, then slots 1 and 2 were swapped.
     # The session began on its owner's account, so it is not pinned, and its

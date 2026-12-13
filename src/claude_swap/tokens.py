@@ -113,8 +113,13 @@ also holds: a resumed or forked session copies earlier records with their
 message ids and send times, so its copies never start it, whichever file is
 read first. A session whose every request another also holds starts at its
 first request. A request several sessions hold counts as sent in each of
-them whose start is not after it, and goes to their owner's identity when
-all of those sessions are credited to the same one, else by time.
+them that had started by its send time, or in each of them when none had
+(a fork whose original went on sending), and goes to their owner's
+identity when all of those sessions are credited to the same one, else by
+time. A session that holds nothing but copies reads the same whether it is
+a resume that sent nothing or an original that stopped and was resumed;
+taken as the latter, it decides its copies alone when the sessions holding
+them besides it started later.
 
 Known limitation: when a running Claude Code adopts a switch
 -------------------------------------------------------------
@@ -2239,16 +2244,14 @@ class Ledger:
             if holders is None:
                 tag = pinned.get(request.session)
                 return (tag, True) if tag is not None else by_time(request)
-            owner = None
-            for session in (request.session, *holders):
-                start = starts.get(session)
-                if start is None or start > request.sent_ts:
-                    continue  # a copy there: that session began after it
-                tag = pinned.get(session)
-                if tag is None or (owner is not None and tag != owner):
-                    return by_time(request)
-                owner = tag
-            return (owner, True) if owner is not None else by_time(request)
+            # A copy: the sessions that had started by its send time could
+            # have sent it, or all that hold it when none had.
+            every = (request.session, *holders)
+            started = [s for s in every if s in starts and starts[s] <= request.sent_ts]
+            tags = {pinned.get(session) for session in started or every}
+            if len(tags) == 1 and None not in tags:
+                return tags.pop(), True
+            return by_time(request)
 
         return timeline, credit
 
