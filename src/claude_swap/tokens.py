@@ -18,8 +18,8 @@ never stored, returned or logged. A line is parsed only to read those fields.
 
 Transcript paths are not stored either. They contain the home directory, and
 Claude Code's project folder names spell out the full working directory
-(``-Users-<name>-code-app``). The on-disk cache remembers each file under a
-hash of its path instead (see :func:`_file_key`). Accounts are stored as
+(``-Users-<name>-code-app``). The ledger file remembers each transcript under
+a hash of its path instead (see :func:`_file_key`). Accounts are stored as
 hashes of their identity (:func:`identity_tag`), never as an email, and the
 login a session runs under as hashes of its account and organization ids
 (:func:`_login_hash`), never as the ids.
@@ -174,15 +174,19 @@ pause longer than Claude Code's ``cleanupPeriodDays`` moves ``historyFrom``
 up to the cleanup line: a transcript written during the pause may have been
 deleted unread.
 
-The ledger has a file of its own, one per ``projects/`` folder read
-(:func:`_ledger_names`), so the transcripts of another ``CLAUDE_CONFIG_DIR``
-keep a history apart. The default profile's first load starts from the
-version 3 ledger earlier builds share (:data:`LEGACY_CACHE_FILENAME`), read
-only and never written. That ledger kept only sent and received tokens per
-account and hour; those hours stay as ``unsplit`` sums before
-``modelsFrom``. They count in every sum over all models, while a sum
-restricted to a model that reaches back before ``modelsFrom`` is
-incomplete. A file of its own that this build cannot read is renamed aside
+The hourly sums exist nowhere else once Claude Code has deleted the
+transcripts behind them, so the ledger is kept in the backup root's
+``history/`` (:data:`CACHE_FILENAME`), never in ``cache/``, which a
+migration of the backup root may wipe. Each ``projects/`` folder read has a
+ledger of its own (:func:`_ledger_names`), so the transcripts of another
+``CLAUDE_CONFIG_DIR`` keep a history apart. Without a ledger file, the
+first refreshes build it from the transcripts, back to Claude Code's
+cleanup line. The ledger ``cswap tokens`` of the 1.6.0 release keeps in
+``cache/tokens_ledger.json`` is neither read nor written. A ledger can also
+hold hourly sums of sent and received tokens with no model, as ``unsplit``
+sums before ``modelsFrom``. They count in every sum over all models, while
+a sum restricted to a model that reaches back before ``modelsFrom`` is
+incomplete. A ledger file this build cannot read is renamed aside
 (``.unusable-<mtime>``) rather than written over, and one a later build
 wrote is left alone, its figures shown as failed.
 
@@ -243,34 +247,24 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import NamedTuple
 
-from claude_swap.fsutil import atomic_write_bytes
+from claude_swap.fsutil import atomic_write_bytes, make_private_dir
 from claude_swap.locking import FileLock
-from claude_swap.paths import get_claude_config_home, get_default_claude_config_home
+from claude_swap.paths import (
+    get_claude_config_home,
+    get_default_claude_config_home,
+    get_history_dir,
+)
 
 _logger = logging.getLogger("claude-swap")
 
-# The on-disk ledger of the default profile's transcripts, inside cswap's own
-# cache directory. A file of its own, so a build that writes
-# tokens_ledger.json can neither read nor discard it. Another projects/
-# folder has its own ledger (_ledger_names).
-CACHE_FILENAME = "tokens_ledger.fork.json"
-LOCK_FILENAME = "tokens_ledger.fork.lock"
-# The file earlier builds and upstream's write: a version 3 ledger there
-# starts this one, and is never written.
-LEGACY_CACHE_FILENAME = "tokens_ledger.json"
-_LEGACY_VERSION = 3
-# Bump when the cached layout changes. A cache with another version is
-# ignored and rebuilt from the transcripts.
-#   1 - first release
-#   2 - requests gained ``sent_ts`` and ``msg_id``; files keyed by a path hash
-#   3 - account events and hourly per-identity sums; read offsets survive a
-#       deadline; scan state (scannedAt, ingestFrom, historyFrom, pending)
-#   4 - a file of its own; hourly sums per model with four counts, version
-#       3's sums as ``unsplit``, ``modelsFrom``
-#   5 - each session's owner (hashed) and start, the sessions each request
-#       was read in when more than one, and per file its session, its first
-#       time and its owner
-CACHE_VERSION = 5
+# The ledger of the default profile's transcripts and its lock, in the backup
+# root's history/ (paths.get_history_dir). Another projects/ folder has a
+# ledger of its own (_ledger_names).
+CACHE_FILENAME = "tokens.json"
+LOCK_FILENAME = ".tokens.lock"
+# The layout _save_cache writes; bump it when that changes. A file of another
+# version is not read (_load_cache).
+CACHE_VERSION = 1
 
 # How long requests are kept one by one: a full weekly window plus a day of
 # slack for a window that reset late.
@@ -283,7 +277,7 @@ HISTORY_DAYS = 400
 HISTORY_S = HISTORY_DAYS * 86400
 
 # Minimum seconds between two transcript scans, across processes (the stamp
-# is in the cache). The watch screen redraws often, and a shell may run
+# is in the ledger file). The watch screen redraws often, and a shell may run
 # several cswap commands in a row.
 REFRESH_MIN_S = 15.0
 
@@ -366,7 +360,7 @@ class _Request(NamedTuple):
     """One API request as kept in the ledger.
 
     Stored on disk as a plain JSON list in this field order, so the order is
-    part of the cache format: change it only together with
+    part of the ledger file's layout: change it only together with
     :data:`CACHE_VERSION`.
     """
 
@@ -491,10 +485,10 @@ class Coverage:
     every file was listed and read to its end); ``history_from`` is the
     earliest time the ledger can account for (None until the first full
     walk; raised after a pause longer than Claude Code's cleanup period, or
-    when a damaged cache lost a row); ``scanned_at`` is when the last scan
-    started (None when there has been none); ``models_from`` is the earliest
-    time from which every hour keeps its model and token counts (module
-    docstring, "Older history"; None while ``history_from`` is)."""
+    when a damaged ledger file lost a row); ``scanned_at`` is when the last
+    scan started (None when there has been none); ``models_from`` is the
+    earliest time from which every hour keeps its model and token counts
+    (module docstring, "Older history"; None while ``history_from`` is)."""
 
     scanned_at: float | None
     pending_until: float | None
@@ -979,13 +973,13 @@ def _five_hour_windows(
 
 
 def _file_key(path: Path) -> str:
-    """The cache's name for a transcript: a hash of its path, never the path.
+    """The ledger's name for a transcript: a hash of its path, never the path.
 
     The path holds the user name twice (the home directory, and the project
-    folder Claude Code names after the full working directory), and the cache
-    should not. Only "have I read this file before, and how far" is needed,
-    so a stable digest does the job. 16 hex digits (64 bits) cannot collide
-    across the few thousand transcripts a machine keeps.
+    folder Claude Code names after the full working directory), and the
+    ledger file should not. Only "have I read this file before, and how
+    far" is needed, so a stable digest does the job. 16 hex digits (64 bits)
+    cannot collide across the few thousand transcripts a machine keeps.
     """
     return hashlib.sha256(str(path).encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
@@ -1000,7 +994,7 @@ def _ledger_names(projects_dir: Path) -> tuple[str, str]:
     if projects_dir == Path(os.path.realpath(get_default_claude_config_home() / "projects")):
         return CACHE_FILENAME, LOCK_FILENAME
     stem = CACHE_FILENAME.removesuffix(".json") + "." + _file_key(projects_dir)
-    return f"{stem}.json", f"{stem}.lock"
+    return f"{stem}.json", f".{stem}.lock"
 
 
 def _floor_hour(ts: float) -> float:
@@ -1176,12 +1170,8 @@ class Ledger:
         self.config_home = Path(config_dir) if config_dir is not None else get_claude_config_home()
         self.projects_dir = Path(os.path.realpath(self.config_home / "projects"))
         cache_name, lock_name = _ledger_names(self.projects_dir)
-        self.cache_path = backup_root / "cache" / cache_name
-        self.lock_path = backup_root / "cache" / lock_name
-        # A version 3 ledger holds the default profile's transcripts alone.
-        self.legacy_path = (
-            backup_root / "cache" / LEGACY_CACHE_FILENAME if cache_name == CACHE_FILENAME else None
-        )
+        self.cache_path = get_history_dir(backup_root) / cache_name
+        self.lock_path = get_history_dir(backup_root) / lock_name
         self.clock = clock
         self._five_hour_resets = five_hour_resets
 
@@ -1202,7 +1192,7 @@ class Ledger:
         self._pending_until: float | None = None
         self._pending_bytes: int = 0
         self._cache_mtime_ns: int | None = None
-        # A file of its own this build must neither read nor write over
+        # A ledger file this build must neither read nor write over
         # (_load_cache): every refresh fails and nothing is saved.
         self._foreign = False
         # The roster of the last refresh: what queries credit by unless given one.
@@ -1239,8 +1229,8 @@ class Ledger:
         # Identity tag -> {"YYYY-MM-DDTHH": {model: [input, cache read, cache
         # write, output]}} for requests older than ``_ingest_from``.
         self._hours: dict[str, dict[str, dict[str, list[int]]]] = {}
-        # Identity tag -> {"YYYY-MM-DDTHH": [sent, received]}: the hours before
-        # ``_models_from``, from a version 3 ledger (module docstring, "Older history").
+        # Identity tag -> {"YYYY-MM-DDTHH": [sent, received]}: hourly sums
+        # with no model, before ``_models_from`` (module docstring, "Older history").
         self._unsplit: dict[str, dict[str, list[int]]] = {}
         # Identity tag -> its stored 5-hour windows, oldest first (module
         # docstring, "Past 5-hour windows").
@@ -1260,33 +1250,31 @@ class Ledger:
 
         self._load_cache()
 
-    # -- on-disk cache ----------------------------------------------------
+    # -- the ledger file --------------------------------------------------
 
     def _load_cache(self) -> None:
         """Load the previous run's ledger, leaving out what is damaged.
 
-        Without a ledger of its own yet, start from the version 3 one of
-        earlier builds (:meth:`_migrate`). A file of its own this build
-        cannot read is set aside (:meth:`_set_aside`), and the start is as
-        without one; one of a later build is neither read nor written. Within
-        a readable file, an entry of the wrong shape is dropped. A file entry
-        or prompt costs nothing to lose: the next scan reads the transcript
-        again from byte 0, counted once by message id, and so rebuilds a lost
-        session or copy entry (:meth:`_restore_sessions`). An account event is
-        read again from the log while its line is there; once the line has
-        rotated out, losing it re-credits the requests around it. A request
-        row or hourly sum exists nowhere else, so when one is dropped
-        ``historyFrom`` moves to the file's last save, and every figure whose
-        span began before it is a lower bound instead of a silently low
-        number. The scan-state numbers are all or nothing: if one is damaged,
-        the ledger forgets how far it read, and while it holds rows or sums,
-        nothing before the last save counts as complete either.
+        A file this build cannot read is set aside (:meth:`_set_aside`), and
+        the ledger starts as without one, from the transcripts. One of a
+        later build is neither read nor written. Within a readable file, an
+        entry of the wrong shape is dropped. A file entry or prompt costs
+        nothing to lose: the next scan reads the transcript again from byte 0,
+        counted once by message id, and so rebuilds a lost session or copy
+        entry (:meth:`_restore_sessions`). An account event is read again
+        from the log while its line is there; once the line has rotated out,
+        losing it re-credits the requests around it. A request row or hourly
+        sum exists nowhere else, so when one is dropped ``historyFrom`` moves
+        to the file's last save, and every figure whose span began before it
+        is a lower bound instead of a silently low number. The scan-state
+        numbers are all or nothing: if one is damaged, the ledger forgets how
+        far it read, and while it holds rows or sums, nothing before the last
+        save counts as complete either.
         """
         try:
             stat = self.cache_path.stat()
             raw = json.loads(self.cache_path.read_bytes())
         except FileNotFoundError:
-            self._migrate()
             return
         except (OSError, ValueError, RecursionError):
             raw = None
@@ -1295,8 +1283,8 @@ class Ledger:
             if _is_number(version) and version > CACHE_VERSION:
                 self._foreign = True
                 _logger.warning("token ledger written by a later build: not read, not replaced")
-            elif self._set_aside():
-                self._migrate()
+            else:
+                self._set_aside()
             return
         self._cache_mtime_ns = stat.st_mtime_ns
         lost = self._restore(raw)
@@ -1304,25 +1292,24 @@ class Ledger:
         self._hours, lost_hours = _model_hours(raw.get("hours"))
         self._unsplit, lost_unsplit = _unsplit_hours(raw.get("unsplit"))
         self._windows = _stored_windows(raw.get("windows"))
-        whole = self._restore_scan_state(raw, raw.get("modelsFrom"))
+        whole = self._restore_scan_state(raw)
         self._mark_losses(lost or lost_hours or lost_unsplit, whole, stat.st_mtime)
         self._reindex()
 
-    def _set_aside(self) -> bool:
+    def _set_aside(self) -> None:
         """Rename the ledger file this build cannot read, so no save replaces
-        it. False, and nothing is saved from then on, when it cannot be moved."""
+        it; when it cannot be moved, nothing is saved from then on."""
         name = self.cache_path.name
         try:
             stamp = self.cache_path.stat().st_mtime_ns
             os.rename(self.cache_path, self.cache_path.with_name(f"{name}.unusable-{stamp}"))
         except FileNotFoundError:
-            return True  # another process moved it first
+            return  # another process moved it first
         except OSError as e:
             self._foreign = True
             _logger.warning("token ledger unreadable and not moved aside: %s", type(e).__name__)
-            return False
+            return
         _logger.warning("token ledger unreadable, moved aside as %s.unusable-%s", name, stamp)
-        return True
 
     def _mark_losses(self, lost: bool, whole: bool, saved_at: float) -> None:
         """Move ``historyFrom`` to the file's last save when a loaded row or
@@ -1331,44 +1318,10 @@ class Ledger:
         if lost or (not whole and (self._requests or self._hours or self._unsplit)):
             self._raise_history_from(saved_at)
 
-    def _migrate(self) -> None:
-        """Start from the version 3 ledger of earlier builds, read only.
-
-        Everything carries over as it was. Its hourly sums, which have no
-        model, become the ``unsplit`` hours, and ``modelsFrom`` is the first
-        hour it still held request by request. The file is never written, so
-        a build that reads it finds it as this one left it. Only the default
-        profile's ledger starts from it.
-        """
-        if self.legacy_path is None:
-            return
-        try:
-            stat = self.legacy_path.stat()
-            raw = json.loads(self.legacy_path.read_bytes())
-        except (OSError, ValueError, RecursionError):
-            return
-        # The fork's version 3 holds events and hours; upstream's has sessions instead.
-        if (
-            not isinstance(raw, dict)
-            or raw.get("version") != _LEGACY_VERSION
-            or not {"events", "hours"} <= raw.keys()
-        ):
-            return
-        lost = self._restore(raw)
-        self._unsplit, lost_unsplit = _unsplit_hours(raw.get("hours"))
-        self._hours = {}
-        self._windows = {}
-        self._sessions, self._copies = {}, {}
-        whole = self._restore_scan_state(raw, None)
-        if self._models_from is not None:
-            self._models_from = max(self._models_from, self._ingest_from)
-        self._mark_losses(lost or lost_unsplit, whole, stat.st_mtime)
-        self._reindex()
-
     def _restore(self, raw: dict) -> bool:
         """The requests, files, prompts and account events of a loaded
-        ledger, which versions 3 and 4 store alike, checked as
-        :meth:`_load_cache` says; True when a request row was dropped."""
+        ledger, checked as :meth:`_load_cache` says; True when a request row
+        was dropped."""
         rows = raw.get("requests") or []
         if not isinstance(rows, list):
             rows = [rows]
@@ -1412,12 +1365,13 @@ class Ledger:
             self._files = {key: info for key, info in self._files.items() if info["s"] not in damaged}
         self._sessions, self._copies = sessions, copies
 
-    def _restore_scan_state(self, raw: dict, models_from: object) -> bool:
+    def _restore_scan_state(self, raw: dict) -> bool:
         """The scan state of a loaded ledger, all or nothing, read after its
         hourly sums; False when it was damaged and forgotten. ``modelsFrom``
         is kept no earlier than the history start and the hour after the
         newest unsplit sum."""
         times = [raw.get(key) for key in ("scannedAt", "pendingUntil", "historyFrom", "ingestFrom")]
+        models_from = raw.get("modelsFrom")
         pending = raw.get("pendingBytes") or 0
         whole = (
             all(t is None or _is_time(t) for t in (*times, models_from))
@@ -1492,13 +1446,13 @@ class Ledger:
             "copies": self._copies,
         }
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            make_private_dir(self.cache_path.parent)
             atomic_write_bytes(
                 self.cache_path, json.dumps(data, separators=(",", ":")).encode("utf-8")
             )
             self._cache_mtime_ns = self.cache_path.stat().st_mtime_ns
         except OSError as e:
-            # The ledger is a cache. Losing it means a rescan next time.
+            # The last save stays as it was, and the next refresh reads on from it.
             _logger.debug("token ledger save failed: %s", e)
             return False
         return True
@@ -1550,7 +1504,7 @@ class Ledger:
         if self._foreign:
             return False
         if not self.projects_dir.is_dir():
-            return True  # Claude Code never ran here: no lock, no cache file
+            return True  # Claude Code never ran here: no lock, no ledger file
         if not self._scan_lock.acquire(blocking=False):
             return True
         try:
@@ -1565,6 +1519,8 @@ class Ledger:
             ):
                 self._ingest_events()
                 return True
+            # Before the lock, which would create the folder with the umask's mode.
+            make_private_dir(self.lock_path.parent)
             lock = FileLock(self.lock_path, timeout=0)
             if not lock.acquire(timeout=0):
                 return True

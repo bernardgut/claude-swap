@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import random
+import stat
 import sys
 import threading
 import time
@@ -394,7 +395,7 @@ def test_no_text_or_path_is_stored(env):
                (now - 19, "Added account 3: zebra@added.example (org: personal)"))
     _write(project / "s.jsonl", [_user(now - 10, "zebra-prompt-text"), _reply(now - 9, "m1")])
     _ledger(backup, config)
-    cached = (backup / "cache" / tokens.CACHE_FILENAME).read_text()
+    cached = (backup / "history" / tokens.CACHE_FILENAME).read_text()
     # Neither the prompt nor the reply ("secret reply" in _reply).
     assert "zebra-prompt-text" not in cached and "secret" not in cached
     # The cwd is reduced to its folder name ("myproject").
@@ -419,7 +420,7 @@ def test_a_session_started_in_the_home_directory_shows_as_tilde(env, monkeypatch
         {**_user(now - 10), "cwd": "/home/zebrauser"}, _reply(now - 9, "m1"),
     ])
     assert _ledger(backup, config).prompts()[0].project == "~"
-    assert "zebrauser" not in (backup / "cache" / tokens.CACHE_FILENAME).read_text()
+    assert "zebrauser" not in (backup / "history" / tokens.CACHE_FILENAME).read_text()
 
 
 def test_requests_are_credited_to_the_account_active_at_the_time(env):
@@ -489,7 +490,7 @@ def test_missing_projects_dir_is_harmless(tmp_path):
     ledger = tokens.Ledger(tmp_path, config_dir=tmp_path / "nothing")
     ledger.refresh(ROSTER, force=True)
     assert ledger.prompts() == []
-    assert not (tmp_path / "cache").exists()  # no cache file and no lock file
+    assert not (tmp_path / "history").exists()  # no ledger file and no lock file
 
 
 def test_transcripts_and_the_cleanup_period_follow_claude_config_dir(temp_home, monkeypatch):
@@ -535,7 +536,7 @@ def test_a_profile_that_links_projects_knows_each_transcript_under_one_key(temp_
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
     by_profile = tokens.Ledger(backup)
     assert by_profile.projects_dir == by_default.projects_dir
-    assert by_profile.cache_path == by_default.cache_path == backup / "cache" / tokens.CACHE_FILENAME
+    assert by_profile.cache_path == by_default.cache_path == backup / "history" / tokens.CACHE_FILENAME
     by_profile.refresh(ROSTER, force=True)
     assert by_profile._files == by_default._files
 
@@ -761,7 +762,7 @@ def test_a_copy_keeps_the_earliest_send_time_whatever_the_read_order(env):
     for order in ((base + 101, base + 201), (base + 201, base + 101)):
         os.utime(project / "first.jsonl", (order[0], order[0]))
         os.utime(project / "copy.jsonl", (order[1], order[1]))
-        for stale in (backup / "cache").glob("*"):
+        for stale in (backup / "history").glob("*"):
             stale.unlink()
         totals = _ledger(backup, config).totals(0)
         assert set(totals) == {"1"}
@@ -988,7 +989,7 @@ def test_a_plain_add_counts_also_where_an_older_ledger_stored_it_as_a_renumberin
     _log_lines(backup, *zip((base + 100, base + 300, base + 500), lines))
     _three_prompts(project, base)
     _ledger(backup, config)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text(encoding="utf-8"))
     raw["events"] = [[e[0], "add", *e[2:]] if e[1] == "addlive" else e for e in raw["events"]]
     cache.write_text(json.dumps(raw), encoding="utf-8")
@@ -1153,7 +1154,7 @@ def test_session_owners_survive_the_cache(env):
     reloaded = tokens.Ledger(backup, config_dir=config)  # from the cache, no rescan
     assert set(reloaded.totals(0, roster)) == {"2"}
     # The ledger keeps hashes of the owner's ids, never the ids.
-    cached = (backup / "cache" / tokens.CACHE_FILENAME).read_text()
+    cached = (backup / "history" / tokens.CACHE_FILENAME).read_text()
     assert "acct-2" not in cached and "org-1" not in cached
 
 
@@ -1277,7 +1278,7 @@ def test_a_damaged_sessions_cache_is_dropped_and_rebuilt(env, sessions):
     backup, config, project = env
     now = time.time()
     _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     cache.parent.mkdir()
     cache.write_text(json.dumps({
         "version": tokens.CACHE_VERSION, "files": {"k": None}, "requests": [["x"] * 10],
@@ -1297,7 +1298,7 @@ def test_a_damaged_session_entry_is_rebuilt_from_its_transcript(env):
     _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
     roster = _with_logins()
     _ledger(backup, config, roster)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text())
     raw["sessions"]["run"] = "damaged"
     cache.write_text(json.dumps(raw))
@@ -1326,7 +1327,7 @@ def test_a_damaged_session_or_copy_of_a_saved_ledger_is_read_again(env, damage, 
     roster = _with_logins({**LOGINS, ("acct-3", "org-1"): "3"}, active="3")
     totals = _ledger(backup, config, roster).totals(0, roster)
     assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 1, "1": 1}
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text())
     damage(raw)
     cache.write_text(json.dumps(raw))
@@ -1341,7 +1342,7 @@ def test_a_file_entry_that_names_no_session_is_dropped_with_its_damaged_session(
     _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
     roster = _with_logins()
     _ledger(backup, config, roster)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text())
     [info] = raw["files"].values()
     info["s"] = None
@@ -1362,7 +1363,7 @@ def test_a_damaged_file_entry_of_a_session_awaiting_its_reply_is_read_again(env,
     _write(project / "run.jsonl", [_owner("acct-2"), _user(base + 100)])
     roster = _with_logins()
     _ledger(backup, config, roster)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text())
     [info] = raw["files"].values()
     info[field] = value
@@ -1377,7 +1378,7 @@ def test_an_emptied_copy_entry_is_dropped_and_every_transcript_read_again(env):
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     _ledger(backup, config)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text())
     raw["copies"] = {"m1": []}
     cache.write_text(json.dumps(raw))
@@ -1655,42 +1656,6 @@ def test_only_default_login_requests_near_a_switch_are_uncertain(env):
     assert totals["3"]["uncertain_calls"] == 1
 
 
-def test_a_version_4_cache_is_rescanned_so_owners_are_read(env):
-    # Version 4 kept no owners, and its files were read to their end.
-    backup, config, project = env
-    now = time.time()
-    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
-    roster = _with_logins()
-    _ledger(backup, config, roster)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
-    raw = json.loads(cache.read_text())
-    for key in ("sessions", "copies"):
-        raw.pop(key, None)
-    for info in raw["files"].values():
-        for key in ("s", "first", "owner"):
-            info.pop(key, None)
-    cache.write_text(json.dumps({**raw, "version": 4}))
-    assert set(_ledger(backup, config, roster).totals(0, roster)) == {"2"}
-    assert list((backup / "cache").glob(tokens.CACHE_FILENAME + ".unusable-*"))
-
-
-def test_a_version_3_file_is_read_again_so_owners_are_read(env):
-    # Version 3 file entries name no session, start or owner.
-    backup, config, project = env
-    now = time.time()
-    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
-    roster = _with_logins()
-    _ledger(backup, config, roster)
-    raw = _as_version_3(backup, {})
-    for key in ("sessions", "copies"):
-        raw.pop(key)
-    for info in raw["files"].values():
-        for key in ("s", "first", "owner"):
-            info.pop(key)
-    (backup / "cache" / tokens.LEGACY_CACHE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
-    assert set(_ledger(backup, config, roster).totals(0, roster)) == {"2"}
-
-
 def test_tokens_command_json_credits_run_sessions(temp_home, mock_claude_config, monkeypatch, capsys):
     from claude_swap import cli
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -1877,7 +1842,7 @@ def test_a_cancelled_refresh_saves_nothing(env):
     cancel.set()
     ledger = tokens.Ledger(backup, config_dir=config)
     ledger.refresh(ROSTER, cancel=cancel, force=True)
-    assert not (backup / "cache" / tokens.CACHE_FILENAME).exists()
+    assert not (backup / "history" / tokens.CACHE_FILENAME).exists()
 
 
 def test_the_refresh_thread_finishes_and_can_be_waited_for(env):
@@ -2384,7 +2349,7 @@ def test_a_damaged_cache_entry_is_dropped_and_the_ledger_reads_on(env, damage, c
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     cache.parent.mkdir()
     base = {"version": tokens.CACHE_VERSION, "files": {}, "requests": [], "prompts": {},
             "events": [], "hours": {}, "sessions": {}, "copies": {}}
@@ -2402,7 +2367,7 @@ def test_a_damaged_read_state_is_dropped_and_the_file_read_again_without_countin
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
     _ledger(backup, config)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text(encoding="utf-8"))
     for info in raw["files"].values():
         info["off"] = "x"
@@ -2425,7 +2390,7 @@ def test_a_dropped_request_or_hourly_sum_leaves_the_figures_before_it_incomplete
                                  _user(now - 10), _reply(now - 9, "m2", inp=1)])
     ledger = _ledger(backup, config, clock=_clock(now))
     assert ledger.coverage().covers(now - 25 * DAY)
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(cache.read_text(encoding="utf-8"))
     if lost == "request":
         raw["requests"][0][7] = "x"
@@ -2456,24 +2421,25 @@ def test_a_saved_ledger_loads_back_whole(env):
     for name in ("_requests", "_hours", "_windows", "_files", "_prompts", "_events", "_sessions", "_copies"):
         assert getattr(loaded, name) == getattr(saved, name), name
     assert loaded.coverage() == saved.coverage()
-    # The same with hourly sums carried over from a version 3 file.
-    _as_version_3(backup, {ROSTER.tags()["2"]: {tokens._hour_key(old - DAY): [7, 8]}})
+    # The same with an unsplit hour, after a fold.
+    _with_unsplit(backup, {ROSTER.tags()["2"]: {tokens._hour_key(old - DAY): [7, 8]}})
     later = now + 9 * DAY
-    migrated = _ledger(backup, config, clock=_clock(later))
-    assert migrated._unsplit and migrated._hours and migrated._windows and migrated.coverage().models_from
+    folded = _ledger(backup, config, clock=_clock(later))
+    assert folded._unsplit and folded._hours and folded._windows and folded.coverage().models_from
     loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(later))
-    for name in ("_requests", "_hours", "_unsplit", "_windows", "_files", "_prompts", "_events"):
-        assert getattr(loaded, name) == getattr(migrated, name), name
-    assert loaded.coverage() == migrated.coverage()
+    for name in ("_requests", "_hours", "_unsplit", "_windows", "_files", "_prompts", "_events",
+                 "_sessions", "_copies"):
+        assert getattr(loaded, name) == getattr(folded, name), name
+    assert loaded.coverage() == folded.coverage()
 
 
 def test_a_cache_from_an_older_version_is_rebuilt(env):
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
-    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache = backup / "history" / tokens.CACHE_FILENAME
     cache.parent.mkdir()
-    cache.write_text(json.dumps({"version": 2, "files": {}, "requests": [[1, 2]], "prompts": {}}))
+    cache.write_text(json.dumps({"version": 0, "files": {}, "requests": [[1, 2]], "prompts": {}}))
     assert _ledger(backup, config).prompts()[0].sent == 42
 
 
@@ -2523,37 +2489,36 @@ def test_the_json_report_uses_camel_case_keys_and_an_iso_time():
     }]
 
 
-# -- A file of its own, with hourly sums per model ------------------------------
+# -- The ledger in history/, with hourly sums per model --------------------------
 
 
-def _as_version_3(backup, hours, history_from=None):
-    """Turn the saved ledger into the version 3 file earlier builds share,
-    with ``hours`` as its [sent, received] sums, and remove the fork's file."""
-    own = backup / "cache" / tokens.CACHE_FILENAME
+def _with_unsplit(backup, hours, history_from=None, models_from=None):
+    """Store ``hours`` as the saved ledger's unsplit [sent, received] sums,
+    with the history and model starts given, and return its contents."""
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
-    for key in ("modelsFrom", "unsplit", "windows"):
-        raw.pop(key, None)
-    raw.update(version=3, hours=hours)
+    raw["unsplit"] = hours
     if history_from is not None:
         raw["historyFrom"] = history_from
-    (backup / "cache" / tokens.LEGACY_CACHE_FILENAME).write_text(json.dumps(raw), encoding="utf-8")
-    own.unlink()
+    if models_from is not None:
+        raw["modelsFrom"] = models_from
+    own.write_text(json.dumps(raw), encoding="utf-8")
     return raw
 
 
-def _v3_credited(raw, roster):
-    """The request rows of a version 3 file, each with the account the
-    stored account changes credit it to."""
+def _credited_rows(raw, roster):
+    """The request rows of a saved ledger, each with the account its stored
+    account changes credit it to."""
     events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
     timeline = tokens._build_timeline(events, roster)
     return [(timeline.at(row.sent_ts), row) for row in (tokens._Request(*r) for r in raw["requests"])]
 
 
-def _v3_counts(raw, spans, roster):
-    """What the version 3 build summed over each span of a version 3 file:
-    rows credited by the stored account changes, the [sent, received] hours
-    for a span without a model filter that starts before ingestFrom, and a
-    filtered one there incomplete."""
+def _saved_counts(raw, spans, roster):
+    """What a saved ledger whose hours are all unsplit holds over each span,
+    summed without the ledger's code: rows credited by its stored account
+    changes, the unsplit hours for a span without a model filter that starts
+    before ingestFrom, and a filtered one there incomplete."""
     events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
     timeline = tokens._build_timeline(events, roster)
     rows = [tokens._Request(*row) for row in raw["requests"]]
@@ -2572,7 +2537,7 @@ def _v3_counts(raw, spans, roster):
                 count.complete = False
             else:
                 start_key = tokens._hour_key(span.start)
-                for key, (sent, received) in raw["hours"].get(span.tag, {}).items():
+                for key, (sent, received) in raw["unsplit"].get(span.tag, {}).items():
                     if key >= start_key:
                         count.sent += sent
                         count.received += received
@@ -2581,81 +2546,150 @@ def _v3_counts(raw, spans, roster):
     return counts
 
 
-def test_the_ledger_has_a_file_of_its_own():
-    # Builds of upstream's code write another layout into tokens_ledger.json
-    # and discard a version they do not know, so the fork's history must
-    # stay out of that file.
-    assert tokens.CACHE_FILENAME == "tokens_ledger.fork.json"
-    assert tokens.LOCK_FILENAME == "tokens_ledger.fork.lock"
-    assert tokens.LEGACY_CACHE_FILENAME == "tokens_ledger.json"
-
-
-def test_a_ledger_of_another_layout_in_the_shared_file_is_left_alone(env):
+def test_the_ledger_and_its_lock_are_in_history_not_in_the_cache(env):
+    # Claude Code deletes the transcripts behind the hourly sums, so the
+    # ledger stays out of cache/, which a migration may wipe.
     backup, config, project = env
     now = time.time()
-    shared = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
-    shared.parent.mkdir()
-    shared.write_text(json.dumps({"version": 4, "files": {}, "requests": [], "prompts": {}, "sessions": {}}),
-                      encoding="utf-8")
-    before = shared.read_bytes()
-    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     ledger = _ledger(backup, config)
-    assert [p.sent for p in ledger.prompts()] == [42]
-    assert shared.read_bytes() == before
-    assert json.loads((backup / "cache" / tokens.CACHE_FILENAME).read_text())["version"] == tokens.CACHE_VERSION
-    assert (backup / "cache" / tokens.LOCK_FILENAME).exists()
+    history = backup / "history"
+    assert (ledger.cache_path, ledger.lock_path) == (history / "tokens.json", history / ".tokens.lock")
+    assert sorted(path.name for path in history.iterdir()) == [".tokens.lock", "tokens.json"]
+    assert json.loads(ledger.cache_path.read_text(encoding="utf-8"))["version"] == tokens.CACHE_VERSION == 1
+    assert not (backup / "cache").exists()
+    # Another config home's ledger lies beside it, named by a hash of its projects/.
+    profile = config.parent / "profile"
+    (profile / "projects").mkdir(parents=True)
+    key = tokens._file_key((profile / "projects").resolve())
+    elsewhere = tokens.Ledger(backup, config_dir=profile)
+    assert (elsewhere.cache_path, elsewhere.lock_path) == (
+        history / f"tokens.{key}.json", history / f".tokens.{key}.lock")
 
 
-def test_a_version_3_ledger_is_carried_over_on_first_load_and_left_as_it_was(env):
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_the_history_folder_and_the_ledger_are_readable_by_this_user_only(env):
+    # Under a umask that leaves new files readable by others, as the lock
+    # would create the folder if it came first.
     backup, config, project = env
     now = time.time()
-    _log_switches(backup, (now - 3000, "1", "2"))
-    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1", inp=90, out=7),
-                                 _user(now - 50), _reply(now - 49, "m2", inp=10)])
-    built = _ledger(backup, config, clock=_clock(now))
-    ingest = built.coverage().ingest_from
-    tag = ROSTER.tags()["2"]
-    cell = {tag: {tokens._hour_key(ingest - 5 * 3600): [5000, 45]}}
-    raw = _as_version_3(backup, cell, history_from=ingest - DAY)
-    legacy = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
-    before = legacy.read_bytes()
-
-    carried = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    for name in ("_requests", "_files", "_prompts", "_events"):
-        assert getattr(carried, name) == getattr(built, name), name
-    assert (carried._unsplit, carried._hours) == (cell, {})
-    coverage = carried.coverage()
-    assert (coverage.scanned_at, coverage.ingest_from, coverage.history_from) == (
-        raw["scannedAt"], ingest, ingest - DAY)
-    assert coverage.models_from == ingest
-    [count] = carried.span_totals([tokens.Span(tag, ingest - DAY)], ROSTER)
-    assert (count.sent, count.received, count.complete) == (5100, 57, True)
-
-    carried.refresh(ROSTER, force=True)
-    assert (backup / "cache" / tokens.CACHE_FILENAME).exists()
-    assert legacy.read_bytes() == before
-    legacy.write_text("{}", encoding="utf-8")
-    again = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert again._unsplit == cell and again.coverage().models_from == ingest
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    umask = os.umask(0o022)
+    try:
+        ledger = _ledger(backup, config)
+    finally:
+        os.umask(umask)
+    assert stat.S_IMODE(ledger.cache_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(ledger.cache_path.stat().st_mode) == 0o600
+    # A folder another program opened up is narrowed again by the next refresh.
+    ledger.cache_path.parent.chmod(0o755)
+    _ledger(backup, config)
+    assert stat.S_IMODE(ledger.cache_path.parent.stat().st_mode) == 0o700
 
 
-def test_an_unreadable_own_file_is_set_aside_and_the_earlier_ledger_carried_over(env, caplog):
-    # Its bytes stay for whoever can read them; the earlier ledger's history
-    # carries over, and a pause past the cleanup line would mark what it
-    # could not have read.
+def _released_ledger(now):
+    """The ledger ``cswap tokens`` of the 1.6.0 release keeps in
+    ``cache/tokens_ledger.json``, with made-up ids and a request of 500
+    tokens no transcript here holds."""
+    row = [now - 9, now - 10, "old", "old:1", "claude-opus-5-5", "m-old", 500, 0, 0, 1]
+    return {"version": 4, "files": {"0123456789abcdef": {"ino": 1, "off": 99, "n": 1, "last": "old:1"}},
+            "requests": [row], "prompts": {"old:1": [now - 10, "old", "myproject"]},
+            "sessions": {"old": ["made-up-account", "made-up-org", now - 10, now - 11]}}
+
+
+def test_the_ledger_of_the_1_6_0_release_is_never_opened_and_stays_byte_identical(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    released = backup / "cache" / "tokens_ledger.json"
+    released.parent.mkdir()
+    released.write_text(json.dumps(_released_ledger(now)), encoding="utf-8")
+    before = (released.read_bytes(), released.stat().st_mtime_ns)
+    opened = []
+    read_bytes = type(released).read_bytes
+
+    def spy(path):
+        opened.append(path)
+        return read_bytes(path)
+
+    old = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100),
+                                 _user(now - 10), _reply(now - 9, "m2", inp=7)])
+    with monkeypatch.context() as spying:
+        spying.setattr(type(released), "read_bytes", spy)
+        ledger = _ledger(backup, config, clock=_clock(now))
+        reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    # Read to the end, folded, saved and loaded back.
+    assert ledger.coverage().complete and ledger._hours
+    assert reloaded.cache_path in opened and released not in opened
+    [count] = reloaded.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == 107
+    assert (released.read_bytes(), released.stat().st_mtime_ns) == before
+
+
+def _hours_ledger(now):
+    """A version 3 ledger with account events and hourly sums: a request of
+    5,000 tokens and an hourly sum of 7,000 that no transcript here holds."""
+    hour = tokens._hour_key(now - 20 * DAY)
+    return {"version": 3, "scannedAt": now - 60, "ingestFrom": tokens._floor_hour(now - 8 * DAY),
+            "historyFrom": tokens._floor_hour(now - 40 * DAY), "pendingUntil": None, "pendingBytes": 0,
+            "files": {}, "prompts": {}, "events": [], "hours": {ROSTER.tags()["1"]: {hour: [7000, 7]}},
+            "requests": [[now - 9, now - 10, "gone", None, "claude-opus-5-5", "m-gone", 5000, 0, 0, 1]]}
+
+
+@pytest.mark.parametrize("held", [_released_ledger, _hours_ledger], ids=["released", "version-3"])
+def test_a_first_run_builds_the_ledger_from_the_transcripts_alone(env, monkeypatch, held):
+    # Without history/tokens.json, the runs read the transcripts within their
+    # budget, each going on where the last one stopped, back to Claude Code's
+    # cleanup line. cache/tokens_ledger.json is not read, whatever it holds.
+    backup, config, project = env
+    now = time.time()
+    released = backup / "cache" / "tokens_ledger.json"
+    released.parent.mkdir()
+    released.write_text(json.dumps(held(now)), encoding="utf-8")
+    before = released.read_bytes()
+    stale = now - 35 * DAY
+    _write(project / "stale.jsonl", [_user(stale), _reply(stale + 1, "m0", inp=100)])
+    os.utime(project / "stale.jsonl", (stale + 1, stale + 1))
+    records = []
+    for i in range(20):
+        at = now - 20 * DAY + i * DAY
+        records += [_user(at, f"p{i}"), _reply(at + 1, f"m{i}", inp=i + 1)]
+    _write(project / "s.jsonl", records)
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    first = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert (first._requests, first._hours, first._unsplit, first.coverage().scanned_at) == ([], {}, {}, None)
+    first.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    assert not first.coverage().complete
+    for _ in range(100):
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))  # the next command
+        ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+        if ledger.coverage().complete:
+            break
+    coverage = ledger.coverage()
+    assert coverage.complete and coverage.history_from == tokens._floor_hour(now - 30 * DAY)
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == sum(range(1, 21))
+    assert released.read_bytes() == before
+
+
+def test_an_unreadable_ledger_file_is_set_aside_and_the_ledger_built_again(env, caplog):
+    # Its bytes stay for whoever can read them.
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
     _ledger(backup, config, clock=_clock(now))
-    _as_version_3(backup, {})
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     own.write_text("not json", encoding="utf-8")
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    [aside] = (backup / "cache").glob(tokens.CACHE_FILENAME + ".unusable-*")
+    [aside] = (backup / "history").glob(tokens.CACHE_FILENAME + ".unusable-*")
     assert aside.read_text(encoding="utf-8") == "not json" and not own.exists()
-    assert [r.sent for r in ledger._requests] == [42]
-    assert "moved aside" in caplog.text
+    assert ledger._requests == [] and "moved aside" in caplog.text
     ledger.refresh(ROSTER, force=True)
+    assert [r.sent for r in ledger._requests] == [42]
     assert json.loads(own.read_text(encoding="utf-8"))["version"] == tokens.CACHE_VERSION
 
 
@@ -2663,7 +2697,7 @@ def test_a_ledger_of_a_later_build_is_neither_read_nor_replaced(env, caplog):
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     own.parent.mkdir()
     later = json.dumps({"version": tokens.CACHE_VERSION + 1, "hours": {"t": {"2026-01-01T00": 1}}})
     own.write_text(later, encoding="utf-8")
@@ -2679,17 +2713,17 @@ def test_an_unreadable_own_file_that_cannot_be_moved_is_left_alone(env):
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
-    cache = backup / "cache"
-    cache.mkdir()
-    own = cache / tokens.CACHE_FILENAME
+    history = backup / "history"
+    history.mkdir()
+    own = history / tokens.CACHE_FILENAME
     own.write_text("not json", encoding="utf-8")
-    cache.chmod(0o500)
+    history.chmod(0o500)
     try:
         ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
         assert not ledger.refresh(ROSTER, force=True)
         assert own.read_text(encoding="utf-8") == "not json"
     finally:
-        cache.chmod(0o700)
+        history.chmod(0o700)
 
 
 def test_folded_hours_keep_each_model_and_its_four_counts(env):
@@ -2743,7 +2777,8 @@ def test_unsplit_hours_count_in_totals_and_leave_model_sums_incomplete(env):
     _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, model="claude-fable-5-1")])
     ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
     tag = ROSTER.tags()["1"]
-    _as_version_3(backup, {tag: {tokens._hour_key(ingest - 2 * 3600): [1000, 1]}}, history_from=ingest - DAY)
+    _with_unsplit(backup, {tag: {tokens._hour_key(ingest - 2 * 3600): [1000, 1]}},
+                  history_from=ingest - DAY, models_from=ingest)
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     every, fable, later = ledger.span_totals([
         tokens.Span(tag, ingest - DAY), tokens.Span(tag, ingest - DAY, "fable"), tokens.Span(tag, ingest, "fable"),
@@ -2762,7 +2797,7 @@ def test_an_unsplit_hour_on_the_end_hour_belongs_to_the_next_span(env):
     tag = ROSTER.tags()["1"]
     cut = ingest - 2 * 3600
     hours = {tokens._hour_key(cut - 3600): [1000, 7], tokens._hour_key(cut): [50000, 3]}
-    _as_version_3(backup, {tag: hours}, history_from=ingest - DAY)
+    _with_unsplit(backup, {tag: hours}, history_from=ingest - DAY, models_from=ingest)
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     counts = ledger.span_totals([
         tokens.Span(tag, ingest - DAY, end=cut), tokens.Span(tag, cut), tokens.Span(tag, ingest - DAY),
@@ -2785,10 +2820,10 @@ def test_a_first_build_keeps_every_hour_by_model(env):
     assert (count.sent, count.complete) == (10, True)
 
 
-def test_the_migration_and_the_first_fold_keep_every_figure(env, monkeypatch):
-    # The version 3 ledger an earlier build kept raw rows for 45 days; this
-    # build moves it into its own file and folds every row older than eight
-    # days at once. No span the views ask for may change. 600 requests.
+def test_a_first_fold_of_weeks_of_rows_keeps_every_figure(env, monkeypatch):
+    # A ledger that kept raw rows for 45 days, with unsplit hours before
+    # them, folds every row older than eight days at once. No span the views
+    # ask for may change. 600 requests.
     backup, config, project = env
     now = time.time()
     monkeypatch.setattr(tokens, "RETENTION_S", 45 * DAY)
@@ -2809,22 +2844,22 @@ def test_the_migration_and_the_first_fold_keep_every_figure(env, monkeypatch):
     hours = {tags["1"]: {tokens._hour_key(ingest - 30 * 3600): [20000, 20]},
              tags["2"]: {tokens._hour_key(ingest - 2 * DAY): [20000, 20],
                          tokens._hour_key(ingest - 3600): [20000, 20]}}
-    raw = _as_version_3(backup, hours, history_from=ingest - 3 * DAY)
+    raw = _with_unsplit(backup, hours, history_from=ingest - 3 * DAY, models_from=ingest)
     monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
     starts = [0.0, raw["historyFrom"], tokens._floor_hour(now - 31 * DAY), tokens._floor_hour(now - 20 * DAY),
               now - 7 * DAY, now - 5 * 3600,
               ingest - 30 * 3600, ingest - 2 * DAY + 1800]  # at an unsplit hour, and inside one
     spans = [tokens.Span(tag, start, fragment) for tag in tags.values() for start in starts
              for fragment in (None, "fable")]
-    expected = _v3_counts(raw, spans, ROSTER)
+    expected = _saved_counts(raw, spans, ROSTER)
 
-    migrated = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert migrated.span_totals(spans, ROSTER) == expected
-    migrated.refresh(ROSTER, force=True)  # folds at eight days
-    coverage = migrated.coverage()
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert loaded.span_totals(spans, ROSTER) == expected
+    loaded.refresh(ROSTER, force=True)  # folds at eight days
+    coverage = loaded.coverage()
     assert coverage.ingest_from == tokens._floor_hour(now - 8 * DAY)
     assert (coverage.history_from, coverage.models_from) == (raw["historyFrom"], ingest)
-    assert migrated.span_totals(spans, ROSTER) == expected
+    assert loaded.span_totals(spans, ROSTER) == expected
     reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     assert reloaded.span_totals(spans, ROSTER) == expected
     total = sum(c.sent for c in reloaded.span_totals([tokens.Span(t, 0.0) for t in tags.values()], ROSTER))
@@ -2833,8 +2868,8 @@ def test_the_migration_and_the_first_fold_keep_every_figure(env, monkeypatch):
     by_model = [key for cells in reloaded._hours.values() for key in cells]
     assert max(unsplit) < tokens._hour_key(ingest) <= min(by_model)
     # Each 5-hour window holds every request of its account sent inside it.
-    credited = _v3_credited(raw, ROSTER)
-    assert reloaded._windows and reloaded._windows == migrated._windows
+    credited = _credited_rows(raw, ROSTER)
+    assert reloaded._windows and reloaded._windows == loaded._windows
     for tag, windows in reloaded._windows.items():
         assert all(a.end <= b.start for a, b in zip(windows, windows[1:]))
         assert windows[0].start >= ingest
@@ -2851,7 +2886,7 @@ def test_damaged_hours_are_dropped_on_load_and_leave_the_figures_before_them_inc
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     _ledger(backup, config, clock=_clock(now))
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     raw["hours"] = {"t": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4], "bad": [1, 2]}, "x": 5}}
     raw["unsplit"] = {"t": {"2026-11-10T10": [7, 8], "2026-11-10T11": "?"}}
@@ -2870,8 +2905,7 @@ def test_damaged_hours_are_dropped_on_load_and_leave_the_figures_before_them_inc
     {"hours": {"T": {"2026-13-01T00": {"claude-opus-5-5": [1, 2, 3, 4]}}}},
     {"hours": [1]},
     {"hours": {"T": {"2026-11-20T10": [1, 2, 3, 4]}}},
-    {"legacy-hours": {"T": {"2026-11-10T10": "?"}}},
-], ids=["unsplit-cell", "unsplit-tag", "model", "hour-key", "hours-list", "model-cells", "legacy-cell"])
+], ids=["unsplit-cell", "unsplit-tag", "model", "hour-key", "hours-list", "model-cells"])
 def test_each_lost_sum_on_its_own_moves_the_history_start(env, damage):
     # A sum exists nowhere else: losing any one of them marks the figures
     # before the file's last save as lower bounds.
@@ -2882,14 +2916,10 @@ def test_each_lost_sum_on_its_own_moves_the_history_start(env, damage):
     tag = ROSTER.tags()["1"]
     damage = json.loads(json.dumps(damage).replace('"T"', json.dumps(tag)))
     saved_at = now - 2 * DAY
-    if "legacy-hours" in damage:
-        _as_version_3(backup, damage["legacy-hours"])
-        path = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
-    else:
-        path = backup / "cache" / tokens.CACHE_FILENAME
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        raw.update(damage)
-        path.write_text(json.dumps(raw), encoding="utf-8")
+    path = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.update(damage)
+    path.write_text(json.dumps(raw), encoding="utf-8")
     os.utime(path, (saved_at, saved_at))
     assert tokens.Ledger(backup, config_dir=config, clock=_clock(now)).coverage().history_from == saved_at
 
@@ -2904,7 +2934,7 @@ def test_the_model_start_moves_with_the_history_start(env):
     later = now + 31 * DAY  # a pause longer than Claude Code's cleanup period
     coverage = _ledger(backup, config, clock=_clock(later)).coverage()
     assert coverage.models_from == coverage.history_from == tokens._floor_hour(later - 30 * DAY)
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     raw["unsplit"] = {"t": {tokens._hour_key(later - 3600): [7, 8]}}
     raw["modelsFrom"] = None
@@ -2919,12 +2949,12 @@ def test_no_unsplit_hour_counts_by_model_whatever_the_scan_state_says(env):
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
     tag = ROSTER.tags()["1"]
-    _as_version_3(backup, {tag: {tokens._hour_key(ingest + 2 * 3600): [7, 8]}})
-    migrated = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert migrated.coverage().models_from == ingest + 3 * 3600
-    migrated.refresh(ROSTER, force=True)
+    _with_unsplit(backup, {tag: {tokens._hour_key(ingest + 2 * 3600): [7, 8]}})
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert loaded.coverage().models_from == ingest + 3 * 3600
+    loaded.refresh(ROSTER, force=True)
     # A forgotten scan state moves the history start to the last save.
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     raw.update(unsplit={tag: {tokens._hour_key(now - 3600): [7, 8]}}, scannedAt="damaged")
     own.write_text(json.dumps(raw), encoding="utf-8")
@@ -2946,7 +2976,7 @@ def test_a_forgotten_scan_state_reads_nothing_twice_and_marks_the_sums_it_cannot
     _write(path, [_user(old), _reply(old + 1, "m1", inp=1000)])
     os.utime(path, (old + 1, old + 1))
     _ledger(backup, config, clock=_clock(now))
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     raw.update(files={}, requests=[], scannedAt="damaged")
     own.write_text(json.dumps(raw), encoding="utf-8")
@@ -2960,7 +2990,7 @@ def test_a_dropped_row_before_the_first_walk_still_moves_the_history_start(env):
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     _ledger(backup, config, clock=_clock(now))
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     raw.update(historyFrom=None, requests=raw["requests"] + [["damaged"]])
     own.write_text(json.dumps(raw), encoding="utf-8")
@@ -2974,7 +3004,7 @@ def test_a_scan_state_time_past_any_date_is_forgotten_like_a_damaged_one(env):
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     _ledger(backup, config, clock=_clock(now))
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     raw.update(scannedAt=1e20)
     own.write_text(json.dumps(raw), encoding="utf-8")
@@ -2982,19 +3012,6 @@ def test_a_scan_state_time_past_any_date_is_forgotten_like_a_damaged_one(env):
     assert loaded.coverage().scanned_at is None
     loaded.refresh(ROSTER)
     assert loaded.coverage().scanned_at == now
-
-
-def test_upstreams_version_3_layout_is_not_carried_over(env):
-    backup, config, project = env
-    now = time.time()
-    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
-    shared = backup / "cache" / tokens.LEGACY_CACHE_FILENAME
-    shared.parent.mkdir()
-    row = [now - 9, now - 10, "s", None, "claude-opus-5-5", "m0", 500, 0, 0, 1]
-    shared.write_text(json.dumps({"version": 3, "files": {}, "requests": [row], "prompts": {},
-                                  "sessions": {}}), encoding="utf-8")
-    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert ledger._requests == []
 
 
 def test_requests_are_kept_one_by_one_for_eight_days(env):
@@ -3113,8 +3130,8 @@ def test_closed_spans_equal_a_recount_and_add_up_to_the_open_span(env):
     _write(project / "s.jsonl", records)
     built = _ledger(backup, config, clock=_clock(now))
     assert built.coverage().ingest_from == ingest and built._requests and built._hours
-    # Slot 1's hours before the split keep only sent and received, as a version 3 ledger left them.
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    # Slot 1's hours before the split keep only sent and received, as unsplit sums.
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     cells, unsplit = raw["hours"][tags["1"]], {}
     for key in [key for key in cells if key < tokens._hour_key(split)]:
@@ -3235,7 +3252,7 @@ def test_damaged_windows_are_dropped_on_load_and_move_no_history_start(env):
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
     built = _ledger(backup, config, clock=_clock(now))
-    own = backup / "cache" / tokens.CACHE_FILENAME
+    own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     good = [X, X + 5 * H, "rebuilt", None, {"claude-opus-5-5": [1, 0, 0, 1]}]
     raw["windows"] = {

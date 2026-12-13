@@ -142,10 +142,21 @@ def get_backup_root() -> Path:
     return get_legacy_backup_root()
 
 
+HISTORY_DIRNAME = "history"
+
+
+def get_history_dir(backup_root: Path) -> Path:
+    """Return the backup root's ``history/``: what cswap keeps that cannot be
+    fetched or read again, the token ledger (``tokens.py``) and the usage
+    readings (``usage_readings.py``). Unlike ``cache/``, it is never wiped to
+    make room for a migration."""
+    return backup_root / HISTORY_DIRNAME
+
+
 # Names that any prior cswap run may have created in the backup root without
 # user data being present (logger output, update-check + usage cache). The
 # migration treats a target containing only these as effectively empty, since
-# wiping them loses no real state.
+# wiping them loses no real state. HISTORY_DIRNAME is not one of them.
 _THROWAWAY_NAMES = {"cache"}
 _THROWAWAY_PREFIXES = ("claude-swap.log",)
 

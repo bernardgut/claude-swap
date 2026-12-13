@@ -35,7 +35,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 **Storage and platform.** Leaf modules that the core calls.
 
 - `credentials.py`: `CredentialStore`, which decides Keychain or file and reads and writes both. `macos_keychain.py` wraps the `security` tool.
-- `paths.py`: resolves Claude Code's config and credential paths the way Claude Code does, and the backup root.
+- `paths.py`: resolves Claude Code's config and credential paths the way Claude Code does, and the backup root and its `history/`.
 - `claude_locks.py`: Claude Code's lock protocol. `locking.py`: cswap's own `FileLock`.
 - `process_detection.py`: finds running Claude Code instances. `spawn.py`: runs helper processes without `fork()`.
 - `fsutil.py`: atomic writes and link helpers. It imports nothing from the package.
@@ -67,8 +67,8 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `cache/usage_readings/` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`) |
-| `cache/tokens_ledger.fork.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed. The transcripts of another `CLAUDE_CONFIG_DIR` have a ledger of their own, `tokens_ledger.fork.<hash of the folder>.json` |
-| `cache/tokens_ledger.json` | `tokens.py` | The version 4 ledger written by `cswap tokens` of the 1.6.0 release. `tokens.py` never writes it, and reads it only while `tokens_ledger.fork.json` is missing, taking over the history of a version 3 ledger with `events` and `hours` |
+| `history/tokens.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed. The transcripts of another `CLAUDE_CONFIG_DIR` have a ledger of their own, `tokens.<hash of the folder>.json` |
+| `cache/tokens_ledger.json` | none | The ledger `cswap tokens` of the 1.6.0 release keeps. Nothing reads, writes or deletes it |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
@@ -94,7 +94,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 
 `list_accounts` and `status` start one `tokens.Refresh` thread right after the account list is built, so the transcripts are read while usage is collected over the network. The thread stops reading at a deadline counted from the start the CLI passes as `token_budget_from` for `list`, `status` and a switch (`tokens.deadline_for`); a switcher built without one, as the menu bar, the TUI and `cswap auto` hold, starts no refresh. The thread saves where it got to, and the next command continues; `_token_counts` waits a moment past that deadline, then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`.
 
-The ledger's lock (`cache/tokens_ledger.fork.lock`) is a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the cache holds. While it folds, the ledger reads the 5-hour resets `usage_readings` recorded (`five_hour_resets`, which takes no lock) to place each past 5-hour window.
+The ledger's lock (`history/.tokens.lock`) is a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the ledger already holds. While it folds, the ledger reads the 5-hour resets `usage_readings` recorded (`five_hour_resets`, which takes no lock) to place each past 5-hour window.
 
 Read next: the module docstrings of `tokens.py` and `token_windows.py`. The rules as users see them are in [tokens.md](tokens.md).
 

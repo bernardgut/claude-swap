@@ -16968,23 +16968,17 @@ class TestTokenFigures:
             switcher.list_accounts()
         out = capsys.readouterr().out
         assert "↑" not in out and "since" not in out
-        cache = switcher.backup_dir / "cache"
-        assert not (cache / tokens.CACHE_FILENAME).exists()
-        assert not (cache / tokens.LEGACY_CACHE_FILENAME).exists()
+        assert not (switcher.backup_dir / "history" / tokens.CACHE_FILENAME).exists()
 
-    @pytest.mark.parametrize("name, version", [
-        (tokens.CACHE_FILENAME, tokens.CACHE_VERSION),
-        (tokens.LEGACY_CACHE_FILENAME, tokens._LEGACY_VERSION),
-    ], ids=["own", "earlier"])
     def test_a_damaged_ledger_cache_does_not_stop_the_list(
-        self, name, version, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
         now = time.time()
         self._transcript(temp_home, now)
         switcher = self._switcher(sample_sequence_data, now)
-        cache = switcher.backup_dir / "cache" / name
+        cache = switcher.backup_dir / "history" / tokens.CACHE_FILENAME
         cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({"version": version, "prompts": {"p": None}}), encoding="utf-8")
+        cache.write_text(json.dumps({"version": tokens.CACHE_VERSION, "prompts": {"p": None}}), encoding="utf-8")
         with self._patched(switcher, now):
             switcher.list_accounts()
         assert "· ↑2.1k ↓30 since" in capsys.readouterr().out

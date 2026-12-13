@@ -5,9 +5,6 @@ Opt-in and never part of CI: run with
     CSWAP_LIVE_TOKENS=1 CSWAP_LIVE_CLAUDE_DIR=~/.claude \\
     CSWAP_LIVE_DATA_DIR=~/.local/share/claude-swap uv run pytest tests/test_tokens_live.py -n 0 -v -s
 
-L9 runs only with ``CSWAP_LIVE_SNAPSHOT`` set to a copy of a version 3
-``tokens_ledger.json``.
-
 The real paths come from the environment only; nothing here falls back to
 the home directory, so the suite's temporary-home isolation stays intact.
 They are read and never written: every ledger built here lives under the
@@ -20,12 +17,9 @@ email, a path or any transcript content. The roster comes from
 
 from __future__ import annotations
 
-import bisect
-import hashlib
 import json
 import os
 import re
-import shutil
 import statistics
 import time
 from datetime import datetime, timezone
@@ -40,8 +34,6 @@ CLAUDE_DIR = os.environ.get("CSWAP_LIVE_CLAUDE_DIR", "")
 DATA_DIR = os.environ.get("CSWAP_LIVE_DATA_DIR", "")
 # Optional log stamp (YYYY-MM-DD HH:MM:SS,mmm) where L8 splits its count.
 SWITCHES_UNTIL = os.environ.get("CSWAP_LIVE_SWITCHES_UNTIL", "")
-# Optional copy of a version 3 tokens_ledger.json for L9.
-SNAPSHOT = os.environ.get("CSWAP_LIVE_SNAPSHOT", "")
 
 pytestmark = [
     pytest.mark.live,
@@ -442,192 +434,6 @@ def test_l8_report_switches_that_leave_another_account_than_the_credited_one(tmp
     )
     print(f"L8 identities: {len(leaving)} switches leave a slot, {len(differ)} leave another account "
           f"than the one credited just before ({unknown} involve an unknown or removed account)")
-
-
-# -- L9: the move to the fork's file and the first fold (install gate) -----------
-
-
-def _v3_totals(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> list[tokens.Count]:
-    """What the version 3 build summed over each span of a version 3 file:
-    rows credited by its stored account changes, its hourly sums for a span
-    without a model filter that starts before ingestFrom, and such a span
-    with a filter incomplete. A span's end leaves out the rows sent at or
-    after it and the hours from the one that holds it, as span_totals does."""
-    events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
-    timeline = tokens._build_timeline(events, roster)
-    by_tag: dict[str, list[tokens._Request]] = {}
-    for row in raw["requests"]:
-        request = tokens._Request(*row)
-        by_tag.setdefault(timeline.at(request.sent_ts), []).append(request)
-    coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
-                               raw["historyFrom"], raw["ingestFrom"])
-    counts = []
-    for span in spans:
-        count = tokens.Count()
-        for request in by_tag.get(span.tag, ()):
-            if (request.sent_ts >= span.start and (span.end is None or request.sent_ts < span.end)
-                    and (span.fragment is None or span.fragment in (request.model or ""))):
-                count.sent += request.sent
-                count.received += request.output_tokens
-        if span.start < raw["ingestFrom"]:
-            if span.fragment is not None:
-                count.complete = False
-            else:
-                start_key = tokens._hour_key(span.start)
-                end_key = tokens._hour_key(span.end) if span.end is not None else None
-                for key, (sent, received) in (raw["hours"].get(span.tag) or {}).items():
-                    if key >= start_key and (end_key is None or key < end_key):
-                        count.sent += sent
-                        count.received += received
-        count.complete = count.complete and coverage.covers(span.start)
-        counts.append(count)
-    return counts
-
-
-def _sum_into(models: dict, request: tokens._Request) -> None:
-    """Add a request's four counts under its model, as a recount of the ledger's sums."""
-    counts = models.setdefault(request.model or "?", [0, 0, 0, 0])
-    counts[0] += request.input_tokens
-    counts[1] += request.cache_read
-    counts[2] += request.cache_write
-    counts[3] += request.output_tokens
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-@pytest.mark.skipif(not SNAPSHOT, reason="opt-in: CSWAP_LIVE_SNAPSHOT")
-def test_l9_the_move_to_the_fork_file_and_the_first_fold_keep_every_figure(tmp_path, roster, usage_rows):
-    # (1) The snapshot, copied; its scan time is the frozen clock.
-    cache = tmp_path / "cache"
-    cache.mkdir(mode=0o700)
-    legacy = cache / tokens.LEGACY_CACHE_FILENAME
-    shutil.copyfile(Path(os.path.expanduser(SNAPSHOT)), legacy)
-    legacy.chmod(0o600)
-    legacy_sha = _sha256(legacy)
-    mb_before = legacy.stat().st_size / 1e6
-    raw = json.loads(legacy.read_bytes())
-    assert raw["version"] == 3 and raw["historyFrom"] is not None
-    now = raw["scannedAt"]
-
-    # (2) Every span list and status ask for, and each identity's whole history.
-    plans_path = _data_dir() / "cache" / "subscription_plans.json"
-    plans = json.loads(plans_path.read_text(encoding="utf-8")) if plans_path.exists() else {}
-    billing_day = settings.load_token_settings(_data_dir()).billing_day
-    spans: list[tokens.Span] = []
-    for slot, tag in roster.tags().items():
-        row = usage_rows[slot]
-        slot_spans, _anchor = token_windows.account_spans(
-            tag, row.get("lastGood"), row.get("fetchedAt"),
-            subscription.billing_anchor(plans.get(roster.slots[slot])), billing_day, now,
-        )
-        spans.extend(slot_spans.values())
-    events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
-    timeline = tokens._build_timeline(events, roster)
-    credited: dict[str, list[tokens._Request]] = {}
-    for row in raw["requests"]:
-        request = tokens._Request(*row)
-        credited.setdefault(timeline.at(request.sent_ts), []).append(request)
-    identities = set(credited) | set(raw["hours"])
-    for tag in sorted(identities):
-        spans += [tokens.Span(tag, 0.0), tokens.Span(tag, raw["historyFrom"])]
-    # Each model family from the fold line on, which the folded hours must keep apart.
-    families = sorted({r.model.removeprefix("claude-").split("-")[0] for rows in credited.values() for r in rows if r.model})
-    for tag in sorted(credited):
-        spans += [tokens.Span(tag, raw["ingestFrom"], family) for family in families]
-
-    # (3) What the version 3 build showed.
-    before = _v3_totals(raw, spans, roster)
-
-    # (4) The first load moves the ledger over without changing a figure.
-    started = time.monotonic()
-    led = tokens.Ledger(tmp_path, config_dir=tmp_path / "no-claude", log_path=tmp_path / "no.log",
-                        clock=lambda: now)
-    load_s = time.monotonic() - started
-    assert led.span_totals(spans, roster) == before
-    coverage = led.coverage()
-    assert (coverage.scanned_at, coverage.pending_until, coverage.pending_bytes, coverage.history_from,
-            coverage.ingest_from) == (raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
-                                      raw["historyFrom"], raw["ingestFrom"])
-    assert coverage.models_from == max(raw["ingestFrom"], raw["historyFrom"])
-
-    # (5) The first fold at eight days, the save and a reload change none either.
-    started = time.monotonic()
-    led._fold(now, roster)
-    fold_s = time.monotonic() - started
-    started = time.monotonic()
-    assert led._save_cache()
-    save_s = time.monotonic() - started
-    assert led.span_totals(spans, roster) == before
-    reloaded = tokens.Ledger(tmp_path, config_dir=tmp_path / "no-claude", log_path=tmp_path / "no.log",
-                             clock=lambda: now)
-    assert reloaded.span_totals(spans, roster) == before
-    after = reloaded.coverage()
-    assert after.history_from == raw["historyFrom"]
-    assert after.models_from == coverage.models_from
-    assert after.ingest_from == tokens._floor_hour(now - tokens.RETENTION_S)
-    assert _sha256(legacy) == legacy_sha
-
-    # (6) Nothing is counted twice, and the hours keep their order.
-    whole = reloaded.span_totals([tokens.Span(tag, 0.0) for tag in sorted(identities)], roster)
-    assert sum(count.sent for count in whole) == (
-        sum(tokens._Request(*row).sent for row in raw["requests"])
-        + sum(cell[0] for cells in raw["hours"].values() for cell in cells.values())
-    )
-    ids = [request.msg_id for request in reloaded._requests if request.msg_id]
-    assert len(ids) == len(set(ids))
-    unsplit = [key for cells in reloaded._unsplit.values() for key in cells]
-    by_model = [key for cells in reloaded._hours.values() for key in cells]
-    models_key, ingest_key = tokens._hour_key(after.models_from), tokens._hour_key(after.ingest_from)
-    assert all(key < models_key for key in unsplit)
-    assert all(models_key <= key < ingest_key for key in by_model)
-    # The folded hours hold each folded request's four counts under its model,
-    # recounted here without the ledger's code.
-    folded: dict[str, dict] = {}
-    for tag, rows in credited.items():
-        for r in rows:
-            if r.sent_ts < after.ingest_from:
-                hour = time.strftime("%Y-%m-%dT%H", time.gmtime(r.sent_ts))
-                _sum_into(folded.setdefault(tag, {}).setdefault(hour, {}), r)
-    assert reloaded._hours == folded
-    # Each window: five hours long, opening at the ten-minute floor of its
-    # first request or where the window before it reset, holding exactly the
-    # requests of its account sent inside it; a series starts at a request
-    # that follows five quiet hours.
-    for tag, windows in reloaded._windows.items():
-        assert all(a.end <= b.start for a, b in zip(windows, windows[1:]))
-        assert windows[0].start >= raw["ingestFrom"]
-        rows = sorted(credited.get(tag, ()), key=lambda r: r.sent_ts)
-        times = [r.sent_ts for r in rows]
-        before_end = None
-        for window in windows:
-            assert window.end - window.start == tokens.FIVE_HOUR_S and window.source == "rebuilt"
-            inside = rows[bisect.bisect_left(times, window.start):bisect.bisect_left(times, window.end)]
-            assert inside
-            recount: dict[str, list[int]] = {}
-            for r in inside:
-                _sum_into(recount, r)
-            assert window.models == recount
-            first = inside[0].sent_ts
-            assert window.start == max(int(first // 600 * 600), before_end or 0)
-            if before_end is None:
-                earlier = times[:bisect.bisect_left(times, first)]
-                if earlier:
-                    assert first - earlier[-1] >= tokens.FIVE_HOUR_S
-                else:
-                    assert first - tokens.FIVE_HOUR_S >= raw["historyFrom"]
-                    stretch = range(int(first - tokens.FIVE_HOUR_S) // 3600 * 3600, int(min(first, raw["ingestFrom"])), 3600)
-                    hours = {time.strftime("%Y-%m-%dT%H", time.gmtime(h)) for h in stretch}
-                    assert not hours & set(raw["hours"].get(tag, {}))
-            before_end = window.end
-
-    # (7) Counts and timings only.
-    print(f"\nL9: {len(roster.slots)} slots, {len(spans)} spans, {len(raw['requests'])} rows, "
-          f"{len(raw['requests']) - len(reloaded._requests)} folded, {len(by_model)} model cells, "
-          f"{len(unsplit)} unsplit cells, {sum(len(w) for w in reloaded._windows.values())} windows; "
-          f"load {load_s:.2f}s, fold {fold_s:.2f}s, save {save_s:.2f}s; "
-          f"{mb_before:.1f} MB -> {reloaded.cache_path.stat().st_size / 1e6:.1f} MB")
 
 
 # -- L10: the previous billing period, recounted --------------------------------

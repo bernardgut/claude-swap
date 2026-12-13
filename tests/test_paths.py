@@ -308,6 +308,38 @@ class TestMigrateLegacyBackupDir:
         assert (legacy / "sequence.json").read_text() == '{"src": "legacy"}'
         assert (target / "sequence.json").read_text() == '{"src": "target"}'
 
+    def test_target_holding_the_token_history_still_collides(self, isolated_home: Path):
+        """The token ledger cannot be rebuilt once Claude Code deletes the
+        transcripts behind it, so a target holding it besides the cache and
+        the log is refused, not wiped."""
+        import json
+        import time
+
+        from claude_swap import tokens
+
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "cache").mkdir(parents=True)
+        (target / "cache" / "update_check.json").write_text("{}")
+        (target / "claude-swap.log").write_text("noise")
+        project = isolated_home / ".claude" / "projects" / "-home-x-app"
+        project.mkdir(parents=True)
+        sent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        reply = {"type": "assistant", "timestamp": sent, "message": {
+            "id": "m1", "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}}}
+        (project / "s.jsonl").write_text(json.dumps(reply) + "\n")
+        ledger = tokens.Ledger(target, config_dir=isolated_home / ".claude")
+        assert ledger.refresh(tokens.Roster({}), force=True)
+        saved = ledger.cache_path.read_bytes()
+
+        with pytest.raises(MigrationError, match="Refusing to merge"):
+            migrate_legacy_backup_dir(target)
+        assert ledger.cache_path.read_bytes() == saved
+        assert (legacy / "sequence.json").read_text() == '{"src": "legacy"}'
+
     def test_resumes_after_interrupted_move(self, isolated_home: Path):
         """Flag present + legacy still there = previous run was interrupted.
 
