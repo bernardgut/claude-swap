@@ -291,6 +291,27 @@ def test_a3_s_model_start_is_carried_no_earlier_than_the_hour_after_its_newest_u
     assert not opus.complete
 
 
+def test_a_ledger_a3_saved_before_its_first_complete_read_keeps_model_figures_before_an_unsplit_hour_lower_bounds(env):
+    # A3 saved its ledger with no history start, so this build keeps no
+    # modelsFrom, and the first complete read would set both to the history
+    # floor, thirty days back, before the unsplit hour eleven days back. As
+    # A3 keeps its model start past that hour, a model's figure from twenty
+    # days back stays a lower bound.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now) | {"historyFrom": None, "modelsFrom": None, "hours": {}, "windows": {},
+                             "unsplit": {ONE: {tokens._hour_key(now - 11 * DAY): [1000, 10]}}}
+    source = _put_a3(backup, raw)
+    os.utime(source, (now - 3 * H, now - 3 * H))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.refresh(ROSTER, force=True) and ledger.coverage().complete
+    assert ledger.coverage().history_from == source.stat().st_mtime
+    assert ledger.coverage().models_from >= tokens._floor_hour(now - 11 * DAY) + H
+    [opus, every] = ledger.span_totals(
+        [tokens.Span(ONE, now - 20 * DAY, "opus"), tokens.Span(ONE, now - 20 * DAY)], ROSTER)
+    assert not opus.complete and every.sent == 1000 + 1110 + 222
+
+
 @pytest.mark.parametrize("damage, slot_one", [
     (lambda unsplit, now: unsplit[ONE].update({"not-an-hour": [1, 2]}), 2416),
     (lambda unsplit, now: unsplit[ONE].update({tokens._hour_key(now - 36 * DAY): [1]}), 2416),

@@ -40,8 +40,11 @@ as input and its received tokens as output, so every total over all models
 stays A3's while the cache split of those hours is unknown
 (:func:`_take_unsplit`). ``modelsFrom`` is carried no earlier than the
 hour after the newest of them, as A3 loads it, so a sum restricted to a
-model that reaches back before it stays a lower bound. A damaged unsplit
-hour is left out and moves ``historyFrom`` to A3's last save, as A3 marks
+model that reaches back before it stays a lower bound. This build drops
+``modelsFrom`` where there is no history start, so when A3 saved its
+ledger before its first complete read, with no ``historyFrom``, taking
+unsplit hours over moves the history start to A3's last save. A damaged
+unsplit hour is left out and moves ``historyFrom`` there too, as A3 marks
 a loss.
 
 A3's read offsets are not carried. This build's entry for a transcript also
@@ -179,8 +182,8 @@ def _without_replaced_adds(events: object) -> object:
 def _take_unsplit(unsplit: object, data: dict, saved_at: float) -> None:
     """Add A3's ``unsplit`` hours to the hourly sums ``data`` carries, as
     cells of the model ``?``, and move ``modelsFrom`` and, for a damaged
-    hour, ``historyFrom`` as the module docstring says. ``saved_at`` is when
-    A3 last saved its ledger."""
+    hour or a ledger with no history start, ``historyFrom`` as the module
+    docstring says. ``saved_at`` is when A3 last saved its ledger."""
     if unsplit is None:
         return
     from claude_swap import tokens
@@ -219,7 +222,8 @@ def _take_unsplit(unsplit: object, data: dict, saved_at: float) -> None:
     if newest and (models_from is None or tokens._is_number(models_from)):
         data["modelsFrom"] = max(models_from or 0.0, newest)
     history_from = data.get("historyFrom")
-    if lost and (history_from is None or tokens._is_number(history_from)):
+    moved = lost or (bool(taken) and history_from is None)
+    if moved and (history_from is None or tokens._is_number(history_from)):
         data["historyFrom"] = max(history_from or 0.0, saved_at)
 
 
