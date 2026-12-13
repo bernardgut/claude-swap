@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import random
+import shutil
 import stat
 import sys
 import threading
@@ -494,6 +495,26 @@ def test_missing_projects_dir_is_harmless(tmp_path):
     ledger.refresh(ROSTER, force=True)
     assert ledger.prompts() == []
     assert not (tmp_path / "history").exists()  # no ledger file and no lock file
+
+
+def test_a_ledger_whose_projects_folder_is_gone_reads_the_account_changes_logged_since(env):
+    # Slot 2 was active when the request was sent. The folder then went away,
+    # and the two slots were swapped: the request the ledger kept follows its
+    # account to slot 1, as with the folder there, and nothing is written.
+    backup, config, project = env
+    base = time.time() - 1000
+    switched = (base + 100, "Switched from account 1 to 2")
+    _log_lines(backup, switched)
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1")])
+    before = tokens.Roster({"1": "two@x\n", "2": "one@x\n", "3": "three@x\n"}, active="2")
+    assert [p.account for p in _ledger(backup, config, before).prompts()] == ["2"]
+    shutil.rmtree(config / "projects")
+    _log_lines(backup, switched, (base + 500, "Swapped slots: 1 (a@x) <-> 2 (b@x)"))
+    saved = (backup / "history" / tokens.CACHE_FILENAME).read_bytes()
+    ledger = tokens.Ledger(backup, config_dir=config)  # the next command
+    assert ledger.refresh(ROSTER, force=True)
+    assert [p.account for p in ledger.prompts()] == ["1"]
+    assert (backup / "history" / tokens.CACHE_FILENAME).read_bytes() == saved
 
 
 def test_transcripts_and_the_cleanup_period_follow_claude_config_dir(temp_home, monkeypatch):

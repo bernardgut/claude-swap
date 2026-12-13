@@ -1513,18 +1513,23 @@ class Ledger:
         read at the next piece and skips the save. Throttled to one scan per
         :data:`REFRESH_MIN_S` across processes unless ``force`` or the last
         scan left files unread or unlisted. If another thread or process is
-        already scanning, returns at once. Never raises: the counts are
-        informational, so an error is logged and False returned; what the
-        scan read before it is not saved, and the figures are not to be shown.
+        already scanning, returns at once. Without Claude Code's ``projects/``
+        folder it reads only the account changes logged, so what the ledger
+        holds is credited as with the folder, and writes nothing. Never
+        raises: the counts are informational, so an error is logged and False
+        returned; what the scan read before it is not saved, and the figures
+        are not to be shown.
         """
         self._roster = roster
         if self._foreign:
             return False
-        if not self.projects_dir.is_dir():
-            return True  # Claude Code never ran here: no lock, no ledger file
         if not self._scan_lock.acquire(blocking=False):
             return True
         try:
+            if not self.projects_dir.is_dir():
+                # Claude Code never ran here, or its folder is gone: no lock, no ledger file.
+                self._ingest_events()
+                return True
             self._reload_if_changed()
             now = self.clock()
             if (
