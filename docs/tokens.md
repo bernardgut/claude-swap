@@ -37,7 +37,7 @@ Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, 30
 
 ## Settings
 
-- The figures are off by default; `cswap config set tokens.show true` turns them on. Off, the views and `--json` are exactly as without them, and no transcript is read. `cswap tokens` reads the transcripts whatever `tokens.show` says, since reading them is what it is for.
+- The figures are off by default; `cswap config set tokens.show true` turns them on. Off, the views and `--json` are exactly as without them, no transcript is read, and no usage reading is kept in `history/` to compare with them later. `cswap tokens` reads the transcripts whatever `tokens.show` says, since reading them is what it is for.
 - `cswap config set tokens.billingDay 14` starts the billing period on the 14th for accounts without a usable subscription date: none in the profile, a subscription not begun yet, or a lapsed plan.
 
 ## Not visible here

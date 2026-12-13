@@ -15,6 +15,7 @@ import pytest
 from claude_swap.exceptions import TransferError
 from claude_swap.models import Platform
 from claude_swap.oauth import credential_fingerprint
+from claude_swap.settings import set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.transfer import export_accounts, import_accounts
 from claude_swap.usage_store import FetchRecord
@@ -2240,6 +2241,7 @@ class TestImportUsage:
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com", "org-a")
         _seed_account(s, 2, "bob@example.com")
+        set_setting(s.backup_dir, "tokens.show", "true")
         now = float(int(time.time()))
         s._usage_store.clock = lambda: now
         s._usage_store.record(
@@ -2263,10 +2265,22 @@ class TestImportUsage:
 
         s = _linux_switcher(temp_home)
         _seed_account(s, "x1", "carol@example.com")
+        set_setting(s.backup_dir, "tokens.show", "true")
         self._import(s, temp_home, _usage_document(_usage_row("carol@example.com", pct=42.0)))
 
         [row] = usage_readings.read_rows(s.backup_dir, 0, float("inf"))
         assert row.slot is None and row.five_hour.pct == 42.0
+
+    def test_adopted_readings_are_not_recorded_while_the_token_figures_are_off(
+        self, temp_home: Path
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", "org-a")
+        self._import(s, temp_home, _usage_document(_usage_row("alice@example.com", "org-a", pct=42.0)))
+
+        stored = s._usage_store.entries({"1": ("alice@example.com", "org-a")})["1"]
+        assert stored.last_good["five_hour"]["pct"] == 42.0
+        assert not (s.backup_dir / "history").exists()
 
     def test_a_window_without_a_figure_is_adopted(self, temp_home: Path, capsys):
         # ``list --json`` prints ``"pct": null`` for a window reported without a

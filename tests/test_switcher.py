@@ -16240,13 +16240,19 @@ class TestReadingRecorder:
     """Each reading the collector stores goes to the usage reading recorder."""
 
     @staticmethod
-    def _switcher(temp_home: Path):
-        """Alice and bob with live tokens, the usage store's clock frozen."""
+    def _switcher(temp_home: Path, show: bool = True):
+        """Alice and bob with live tokens, the usage store's clock frozen.
+
+        With ``show`` the token figures are on, which the recorder needs;
+        without, ``tokens.show`` keeps its default, off.
+        """
         from tests.test_transfer import _linux_switcher, _live_creds, _seed_account
 
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com", "org-a", creds=_live_creds("alice"))
         _seed_account(s, 2, "bob@example.com", creds=_live_creds("bob"))
+        if show:
+            set_setting(s.backup_dir, "tokens.show", "true")
         clock = {"now": float(int(time.time()))}
         s._usage_store.clock = lambda: clock["now"]
         return s, clock
@@ -16322,6 +16328,14 @@ class TestReadingRecorder:
         assert entries["2"].last_error == "http-429"
         rows = usage_readings.read_rows(s.backup_dir, 0, clock["now"])
         assert [r.tag for r in rows] == [tokens.identity_tag("alice@example.com", "org-a")]
+
+    def test_nothing_is_recorded_while_the_token_figures_are_off(self, temp_home: Path):
+        s, _clock = self._switcher(temp_home, show=False)
+        with self._fetch():
+            payload = s.list_accounts(json_output=True)
+
+        assert [a["usageStatus"] for a in payload["accounts"]] == ["ok", "ok"]
+        assert not (s.backup_dir / "history").exists()
 
     def test_a_recorder_that_cannot_write_leaves_the_collected_usage_unchanged(
         self, temp_home: Path
@@ -17469,8 +17483,8 @@ class TestTokenBudgetOrigin:
         figures._transcript(temp_home, now)
         switcher = figures._switcher(sample_sequence_data, now, budget=False)
         with figures._patched(switcher, now), \
-             patch("claude_swap.tokens.ledger_for", side_effect=AssertionError("ledger opened")), \
-             patch("claude_swap.switcher.load_token_settings", side_effect=AssertionError("settings read")):
+             patch("claude_swap.tokens.transcripts_present", side_effect=AssertionError("transcripts looked for")), \
+             patch("claude_swap.tokens.ledger_for", side_effect=AssertionError("ledger opened")):
             switcher.list_accounts()
             switcher.status()
             out = capsys.readouterr().out

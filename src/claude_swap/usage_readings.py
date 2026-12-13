@@ -59,13 +59,14 @@ adds nothing and is skipped, unless that row is stamped more than
 
 Who writes
 ----------
-The usage collector (``switcher._collect_usage_entries``) hands over each
-reading ``UsageStore.record`` accepted with no error and no sentinel, after
-the store's lock is released, stamped with a clock read taken just before
-the store stamps ``fetchedAt``. ``cswap import-usage`` hands over the
-readings ``UsageStore.adopt`` took, stamped the same way less each
-reading's age. A pass that serves every account from the store writes
-nothing.
+Rows are written only while the token figures are on (``tokens.show``),
+since they are kept to compare with them. The usage collector
+(``switcher._collect_usage_entries``) then hands over each reading
+``UsageStore.record`` accepted with no error and no sentinel, after the
+store's lock is released, stamped with a clock read taken just before the
+store stamps ``fetchedAt``. ``cswap import-usage`` hands over the readings
+``UsageStore.adopt`` took, stamped the same way less each reading's age. A
+pass that serves every account from the store writes nothing.
 
 Best effort
 -----------

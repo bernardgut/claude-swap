@@ -113,7 +113,7 @@ from claude_swap.paths import (
     migrate_legacy_backup_dir,
 )
 from claude_swap.process_detection import get_running_instances
-from claude_swap import poll_policy, usage_readings
+from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
     load_settings,
@@ -7243,18 +7243,22 @@ class ClaudeAccountSwitcher:
             # whose claims it cleared; only fresh readings are kept.
             recorded_at = store.clock()
             accepted = store.record(records, identities, claims, plans)
-            usage_readings.record(
-                self.backup_dir,
-                [
-                    usage_readings.Reading(
-                        num, *identities[num], record.usage, recorded_at,
-                        pre[num].fetched_at,
-                    )
-                    for num, record in records.items()
-                    if num in accepted and record.error is None and record.sentinel is None
-                ],
-                recorded_at,
-            )
+            # Kept to compare with the token figures, so only while those are on.
+            if load_token_settings(self.backup_dir).show:
+                from claude_swap import usage_readings
+
+                usage_readings.record(
+                    self.backup_dir,
+                    [
+                        usage_readings.Reading(
+                            num, *identities[num], record.usage, recorded_at,
+                            pre[num].fetched_at,
+                        )
+                        for num, record in records.items()
+                        if num in accepted and record.error is None and record.sentinel is None
+                    ],
+                    recorded_at,
+                )
             accepted_records = {
                 num: record for num, record in records.items() if num in accepted
             }

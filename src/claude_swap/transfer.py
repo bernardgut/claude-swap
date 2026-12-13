@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from claude_swap import __version__, usage_readings
+from claude_swap import __version__
 from claude_swap.credentials import looks_like_api_key
 from claude_swap.exceptions import (
     ConfigError,
@@ -25,6 +25,7 @@ from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
 from claude_swap.models import Platform, get_timestamp, normalize_alias
 from claude_swap.oauth import credential_fingerprint
+from claude_swap.settings import load_token_settings
 
 if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -796,16 +797,20 @@ def import_usage(
     # rows have no prev.
     now = switcher._usage_store.clock()
     adopted = switcher._usage_store.adopt(readings, identities, hold_s=hold_s)
-    usage_readings.record(
-        switcher.backup_dir,
-        [
-            usage_readings.Reading(
-                num, *identities[num], readings[num][0], now - readings[num][1]
-            )
-            for num in sorted(adopted)
-        ],
-        now,
-    )
+    # As in the usage collector, only while the token figures are on.
+    if load_token_settings(switcher.backup_dir).show:
+        from claude_swap import usage_readings
+
+        usage_readings.record(
+            switcher.backup_dir,
+            [
+                usage_readings.Reading(
+                    num, *identities[num], readings[num][0], now - readings[num][1]
+                )
+                for num in sorted(adopted)
+            ],
+            now,
+        )
     for num, (email, _org_uuid) in identities.items():
         if num in adopted:
             _eprint(f"Adopted usage for {email} → slot {num}")
