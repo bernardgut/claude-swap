@@ -218,7 +218,8 @@ def _carry_history(target: Path, legacy: Path) -> None:
 
 
 def _wipe_throwaway_artifacts(target: Path) -> None:
-    """Remove cache dir / log files so shutil.move can land on target."""
+    """Remove cache dir / log files / a lock-only history/ so shutil.move
+    can land on target."""
     try:
         entries = list(target.iterdir())
     except (FileNotFoundError, NotADirectoryError):
