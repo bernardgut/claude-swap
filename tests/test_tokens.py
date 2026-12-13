@@ -2112,6 +2112,30 @@ def test_short_model():
     assert tokens.short_model(None) == "?"
 
 
+def test_the_json_report_uses_camel_case_keys_and_an_iso_time():
+    from claude_swap import cli
+    totals = {"1": {"sent": 30, "received": 5, "calls": 2, "prompts": 1, "cache_read": 20,
+                    "uncertain_calls": 1, "uncertain_sent": 15}}
+    prompt = tokens.Prompt(
+        key="s:1", session="s", project="myproject", account="1",
+        ts=datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc).timestamp(),
+        calls=2, sent=30, received=5, cache_read=20, peak_context=18,
+        models={"claude-opus-5-5": 2},
+        accounts={"1": {"calls": 2, "sent": 30, "received": 5}},
+    )
+    out = cli._tokens_json(24, totals, [prompt])
+    assert out["totals"] == {"1": {
+        "sent": 30, "received": 5, "calls": 2, "prompts": 1, "cacheRead": 20,
+        "uncertainCalls": 1, "uncertainSent": 15,
+    }}
+    assert out["prompts"] == [{
+        "ts": "2026-12-01T09:30:00Z", "account": "1",
+        "accounts": {"1": {"calls": 2, "sent": 30, "received": 5}},
+        "project": "myproject", "calls": 2, "sent": 30, "received": 5,
+        "cacheRead": 20, "peakContext": 18, "models": {"claude-opus-5-5": 2},
+    }]
+
+
 # -- A file of its own, with hourly sums per model ------------------------------
 
 
