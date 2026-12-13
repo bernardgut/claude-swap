@@ -5,35 +5,48 @@ Opt-in and never part of CI: run with
     CSWAP_LIVE_TOKENS=1 CSWAP_LIVE_CLAUDE_DIR=~/.claude \\
     CSWAP_LIVE_DATA_DIR=~/.local/share/claude-swap uv run pytest tests/test_tokens_live.py -n 0 -v -s
 
+``CSWAP_LIVE_CLAUDE_DIR`` names the Claude Code config home cswap reads:
+``$CLAUDE_CONFIG_DIR`` when that is set, else ``~/.claude``. L9 runs only
+with ``CSWAP_LIVE_SNAPSHOT`` set to a copy of the fork build A3's
+``cache/tokens_ledger.fork.json``.
+
 The real paths come from the environment only; nothing here falls back to
 the home directory, so the suite's temporary-home isolation stays intact.
 They are read and never written: every ledger built here lives under the
 test's temporary directory, and the conftest guard refuses writes anywhere
 near the real store. Output names slots, counts, sums and dates; never an
 email, a path or any transcript content. The roster comes from
-``cache/usage.json`` (the rows carry an email and organization id);
-``sequence.json`` is not read.
+``cache/usage.json`` (the rows carry an email and organization id) and holds
+no stored login, so L1 to L10 credit every request by the account changes
+in the log, as A3 does. L11 adds the stored logins of ``sequence.json``
+(account and organization ids) and reports what crediting a ``cswap run``
+session by its ``session-owner`` record changes.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import statistics
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from claude_swap import settings, subscription, token_windows, tokens
+from claude_swap import fork_adopt, settings, subscription, token_windows, tokens, usage_readings
 
 LIVE = os.environ.get("CSWAP_LIVE_TOKENS") == "1"
 CLAUDE_DIR = os.environ.get("CSWAP_LIVE_CLAUDE_DIR", "")
 DATA_DIR = os.environ.get("CSWAP_LIVE_DATA_DIR", "")
 # Optional log stamp (YYYY-MM-DD HH:MM:SS,mmm) where L8 splits its count.
 SWITCHES_UNTIL = os.environ.get("CSWAP_LIVE_SWITCHES_UNTIL", "")
+# Optional copy of A3's tokens_ledger.fork.json for L9.
+SNAPSHOT = os.environ.get("CSWAP_LIVE_SNAPSHOT", "")
 
 pytestmark = [
     pytest.mark.live,
@@ -126,9 +139,8 @@ def _oracle_requests(led: tokens.Ledger, t0: float, since: float | None = None) 
     As in the ledger's one read, copies sent before the history start are
     never seen, the rest are merged, and only then does a request sent
     before ``since`` (the fold line unless given) leave the raw rows."""
-    projects = Path(os.path.realpath(_claude_dir())) / "projects"
     found: dict[str, list] = {}
-    for path in projects.rglob("*.jsonl"):
+    for path in led.projects_dir.rglob("*.jsonl"):
         info = led._files.get(tokens._file_key(path))
         if info is None or not info.get("off"):
             continue
@@ -182,17 +194,20 @@ def test_l1_the_ledger_matches_an_independent_recount(ledger, t0, roster):
     assert set(oracle) == set(mine), f"{len(set(oracle) ^ set(mine))} message ids differ"
     differing = [k for k in oracle if (oracle[k][0], oracle[k][1], oracle[k][2], oracle[k][3]) != mine[k]]
     assert not differing, f"{len(differing)} requests differ in send time, size or model"
-    # The per-span sums follow from the same requests through the timeline.
+    # The figures sum the same requests, each credited through the timeline:
+    # the roster holds no stored login, so no session is credited to its
+    # owner. A span ends where every request sent before it is settled.
     timeline = ledger._timeline(roster)
+    end = t0 - SETTLE_S - tokens._MAX_REQUEST_S
     spans, keys = [], []
     for slot, tag in roster.tags().items():
         for name, start in (("7d", t0 - 7 * 86400), ("5h", t0 - 5 * 3600)):
-            spans.append(tokens.Span(tag, start)); keys.append((slot, name))
+            spans.append(tokens.Span(tag, start, end=end)); keys.append((slot, name))
     counts = ledger.span_totals(spans, roster)
     for (slot, name), span, count in zip(keys, spans, counts):
-        expect_sent = sum(v[1] for k, v in oracle.items() if v[0] >= span.start and timeline.at(v[0]) == span.tag)
-        settled_sent = sum(r.sent for r in ledger._requests if r.msg_id in oracle and r.sent_ts >= span.start and timeline.at(r.sent_ts) == span.tag)
-        assert expect_sent == settled_sent, f"slot {slot} {name}: oracle {expect_sent} vs ledger {settled_sent}"
+        expect = [v for v in oracle.values() if span.start <= v[0] < end and timeline.at(v[0]) == span.tag]
+        assert (count.sent, count.received) == (sum(v[1] for v in expect), sum(v[2] for v in expect)), (
+            f"slot {slot} {name}: the figure and the recount differ")
 
 
 # -- L2: resumable pieces equal one pass -------------------------------------
@@ -218,6 +233,12 @@ def test_l2_bounded_slices_equal_the_one_shot_read(tmp_path, ledger, roster, t0)
     assert _settled(piece, t0) == _settled(ledger, t0)
     assert piece._hours == ledger._hours
     assert piece._windows == ledger._windows and ledger._windows
+    # Owners, starts and copies do not depend on where the slices cut the read.
+    both = set(piece._sessions) & set(ledger._sessions)
+    differ = [s for s in both if piece._sessions[s] != ledger._sessions[s]]
+    assert not differ, f"{len(differ)} of {len(both)} sessions differ"
+    copied = [m for m in _settled(ledger, t0) if piece._copies.get(m) != ledger._copies.get(m)]
+    assert not copied, f"{len(copied)} settled requests differ in the sessions holding them"
     timeline = ledger._timeline(roster)
     since = t0 - 7 * 86400
     for tag in roster.tags().values():
@@ -329,10 +350,15 @@ def test_l6_report_which_slots_have_a_subscription_anchor(roster):
 # -- L7: privacy ----------------------------------------------------------------
 
 
-def test_l7_the_live_cache_holds_no_email_or_path(ledger, usage_rows):
-    cached = ledger.cache_path.read_text(encoding="utf-8")
-    assert not any(row["email"] in cached for row in usage_rows.values()), "an email is in the cache"
-    assert str(Path.home()) not in cached and "/home/" not in cached and "@" not in cached
+def test_l7_the_ledgers_and_readings_hold_no_email_or_path(ledger, usage_rows):
+    # This test's ledger, and the files cswap keeps in the data folder's history/.
+    kept = sorted(p for p in (_data_dir() / "history").glob("*") if p.is_file() and not p.name.startswith("."))
+    for path in [ledger.cache_path, *kept]:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        assert not any(row["email"] in text for row in usage_rows.values()), f"an email is in {path.name}"
+        assert "/home/" not in text and "/Users/" not in text and "@" not in text, (
+            f"a home path or an @ is in {path.name}")
+    print(f"\nL7: this test's ledger and {len(kept)} files in history/")
 
 
 # -- L8: switches the crediting does not follow (report) ------------------------
@@ -436,6 +462,222 @@ def test_l8_report_switches_that_leave_another_account_than_the_credited_one(tmp
           f"than the one credited just before ({unknown} involve an unknown or removed account)")
 
 
+# -- L9: the takeover of A3's ledger and readings (install gate) -----------------
+
+
+def _a3_rows(raw: dict) -> list[tokens._Request]:
+    return [tokens._Request(*row) for row in raw["requests"] if tokens._valid_request(row)]
+
+
+def _a3_models_from(raw: dict) -> float:
+    """``modelsFrom`` as A3 loads it: no earlier than the history start and
+    the hour after the newest unsplit sum."""
+    unsplit, _lost = tokens._unsplit_hours(raw.get("unsplit"))
+    return max(raw["modelsFrom"], raw["historyFrom"], tokens.Ledger._after_newest_hour(unsplit))
+
+
+def _a3_counts(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> list[tokens.Count]:
+    """What A3 sums over each span of its ledger, counted without the
+    ledger's code: rows credited by the stored account changes, the hourly
+    sums of the models a filter selects and the unsplit sums for a span
+    without one, from the hour that holds the start up to the one that holds
+    the end, and a filtered span that starts before modelsFrom incomplete."""
+    events = sorted((tokens._Event(*row) for row in raw["events"] if tokens._valid_event(row)), key=lambda e: e.ts)
+    timeline = tokens._build_timeline(events, roster)
+    by_tag: dict[str, list[tokens._Request]] = defaultdict(list)
+    for request in _a3_rows(raw):
+        by_tag[timeline.at(request.sent_ts)].append(request)
+    hours, _lost = tokens._model_hours(raw["hours"])
+    unsplit, _lost = tokens._unsplit_hours(raw.get("unsplit"))
+    models_from = _a3_models_from(raw)
+    coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
+                               raw["historyFrom"], raw["ingestFrom"], models_from)
+    counts = []
+    for span in spans:
+        count = tokens.Count()
+        for request in by_tag.get(span.tag, ()):
+            if (request.sent_ts >= span.start and (span.end is None or request.sent_ts < span.end)
+                    and (span.fragment is None or span.fragment in (request.model or ""))):
+                count.sent += request.sent
+                count.received += request.output_tokens
+        if span.start < raw["ingestFrom"]:
+            low = tokens._hour_key(span.start)
+            high = tokens._hour_key(span.end) if span.end is not None else None
+            for key, models in (hours.get(span.tag) or {}).items():
+                if key >= low and (high is None or key < high):
+                    for model, (inp, read, write, out) in models.items():
+                        if span.fragment is None or span.fragment in model:
+                            count.sent += inp + read + write
+                            count.received += out
+            if span.fragment is None:
+                for key, (sent, received) in (unsplit.get(span.tag) or {}).items():
+                    if key >= low and (high is None or key < high):
+                        count.sent += sent
+                        count.received += received
+            elif span.start < models_from:
+                count.complete = False
+        count.complete = count.complete and coverage.covers(span.start)
+        counts.append(count)
+    return counts
+
+
+def _a3_totals(raw: dict, roster: tokens.Roster) -> dict[str, dict]:
+    """A3's per-slot totals of every raw row, counted without the ledger's code."""
+    events = sorted((tokens._Event(*row) for row in raw["events"] if tokens._valid_event(row)), key=lambda e: e.ts)
+    timeline = tokens._build_timeline(events, roster)
+    slot_of = roster.slot_of()
+    totals: dict[str, dict] = {}
+    prompts: dict[str, set] = defaultdict(set)
+    for request in _a3_rows(raw):
+        account = slot_of.get(timeline.at(request.sent_ts), "?")
+        row = totals.setdefault(account, dict.fromkeys(
+            ("sent", "received", "calls", "prompts", "cache_read", "uncertain_calls", "uncertain_sent"), 0))
+        row["sent"] += request.sent
+        row["received"] += request.output_tokens
+        row["calls"] += 1
+        row["cache_read"] += request.cache_read
+        if timeline.just_after_switch(request.sent_ts):
+            row["uncertain_calls"] += 1
+            row["uncertain_sent"] += request.sent
+        prompts[account].add(request.prompt_key or f"{request.session}:0")
+    for account, keys in prompts.items():
+        totals[account]["prompts"] = len(keys)
+    return totals
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _utc_day(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+@pytest.mark.skipif(not SNAPSHOT, reason="opt-in: CSWAP_LIVE_SNAPSHOT")
+def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_coverage_and_windows(
+    tmp_path, roster, usage_rows, monkeypatch
+):
+    # (1) The snapshot and A3's readings, copied into a backup root of their own.
+    root = tmp_path / "root"
+    a3 = root / "cache" / fork_adopt.LEDGER_FILENAME
+    a3.parent.mkdir(parents=True, mode=0o700)
+    shutil.copyfile(Path(os.path.expanduser(SNAPSHOT)), a3)
+    a3.chmod(0o600)
+    a3_sha, mb = _sha256(a3), a3.stat().st_size / 1e6
+    raw = json.loads(a3.read_bytes())
+    assert raw["version"] == fork_adopt.LEDGER_VERSION and raw["historyFrom"] is not None
+    assert raw["pendingUntil"] is None and raw["pendingBytes"] == 0, (
+        "the snapshot was saved mid-read: copy it again once cswap list shows no lower bound")
+    # A clean snapshot: a dropped entry would move historyFrom, and the figures with it.
+    assert len(_a3_rows(raw)) == len(raw["requests"])
+    assert not tokens._model_hours(raw["hours"])[1] and not tokens._unsplit_hours(raw.get("unsplit"))[1]
+    now = raw["scannedAt"]
+    readings = _data_dir() / "cache" / fork_adopt.READINGS_DIRNAME
+    if readings.is_dir():
+        shutil.copytree(readings, root / "cache" / fork_adopt.READINGS_DIRNAME)
+
+    # (2) Every span list and status ask for at the snapshot's time, each
+    # identity's whole history, the model families from the model start on
+    # and from an hour before it, and the history up to the fold line.
+    plans_path = _data_dir() / "cache" / "subscription_plans.json"
+    plans = json.loads(plans_path.read_text(encoding="utf-8")) if plans_path.exists() else {}
+    billing_day = settings.load_token_settings(_data_dir()).billing_day
+    spans: list[tokens.Span] = []
+    for slot, tag in roster.tags().items():
+        row = usage_rows[slot]
+        slot_spans, _anchor = token_windows.account_spans(
+            tag, row.get("lastGood"), row.get("fetchedAt"),
+            subscription.billing_anchor(plans.get(roster.slots[slot])), billing_day, now,
+        )
+        spans.extend(slot_spans.values())
+    events = sorted((tokens._Event(*row) for row in raw["events"] if tokens._valid_event(row)), key=lambda e: e.ts)
+    timeline = tokens._build_timeline(events, roster)
+    rows = _a3_rows(raw)
+    identities = sorted({timeline.at(r.sent_ts) for r in rows} | set(raw["hours"]) | set(raw.get("unsplit") or {}))
+    models_from = _a3_models_from(raw)
+    families = sorted({r.model.removeprefix("claude-").split("-")[0] for r in rows if r.model})
+    for tag in identities:
+        spans += [tokens.Span(tag, 0.0), tokens.Span(tag, raw["historyFrom"]),
+                  tokens.Span(tag, raw["historyFrom"], end=raw["ingestFrom"])]
+        spans += [tokens.Span(tag, start, family) for family in families
+                  for start in (models_from - 3600, models_from, raw["ingestFrom"])]
+    before = _a3_counts(raw, spans, roster)
+
+    # (3) The first load of the default profile's ledger takes it over and
+    # reads no transcript: every figure, total, the coverage and the windows
+    # are A3's.
+    # As for cswap, the config home read is the default profile's, the one
+    # whose ledger takes A3's over.
+    monkeypatch.setattr(tokens, "get_default_claude_config_home", _claude_dir)
+    started = time.monotonic()
+    led = tokens.Ledger(root, config_dir=_claude_dir(), log_path=root / "no.log", clock=lambda: now)
+    load_s = time.monotonic() - started
+    assert led.cache_path == root / "history" / tokens.CACHE_FILENAME and led.cache_path.exists()
+    assert led.span_totals(spans, roster) == before
+    assert led.totals(0.0, roster) == _a3_totals(raw, roster)
+    assert led.coverage() == tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
+                                             raw["historyFrom"], raw["ingestFrom"], models_from)
+    assert led._windows == tokens._stored_windows(raw["windows"])
+    assert (led._hours, led._unsplit) == (tokens._model_hours(raw["hours"])[0], tokens._unsplit_hours(raw.get("unsplit"))[0])
+    # A3's readings, copied byte for byte.
+    copied = root / "cache" / fork_adopt.READINGS_DIRNAME
+    months = sorted(path.name for path in copied.glob("usage-*.jsonl")) if readings.is_dir() else []
+    for name in months:
+        assert (root / "history" / name).read_bytes() == (copied / name).read_bytes(), name
+    if (copied / fork_adopt.READINGS_STATE_FILENAME).exists():
+        assert (root / "history" / usage_readings.STATE_FILENAME).read_bytes() == (
+            copied / fork_adopt.READINGS_STATE_FILENAME).read_bytes()
+
+    # (4) The reads after the install, each within a command's budget, read
+    # every transcript again. The clock keeps the fold line where A3 left
+    # it, and the log adds no account change, so the settled rows, the
+    # hours, the windows and every figure closed before the settle line
+    # stay A3's, with no request counted twice.
+    clock = raw["ingestFrom"] + tokens.RETENTION_S
+    slices, longest, first_pending = 0, 0.0, None
+    for _ in range(1500):  # a busy machine reads less per slice
+        piece = tokens.Ledger(root, config_dir=_claude_dir(), log_path=root / "no.log", clock=lambda: clock)
+        started = time.monotonic()
+        piece.refresh(roster, deadline=time.monotonic() + tokens.SCAN_BUDGET_S, force=True)
+        longest = max(longest, time.monotonic() - started)
+        slices += 1
+        if first_pending is None:
+            first_pending = piece.coverage().pending_bytes
+        if piece.coverage().complete:
+            break
+    assert piece.coverage().complete
+    assert longest <= tokens.SCAN_BUDGET_S + 1.5, "a slice ran more than 1.5 s over its budget"
+    after = piece.coverage()
+    assert (after.history_from, after.ingest_from, after.models_from) == (
+        raw["historyFrom"], raw["ingestFrom"], models_from)
+    a3_settled = {r.msg_id: (r.sent_ts, r.sent, r.output_tokens, r.model)
+                  for r in rows if r.msg_id and r.ts <= now - SETTLE_S}
+    mine = _settled(piece, now)
+    missing, extra = set(a3_settled) - set(mine), set(mine) - set(a3_settled)
+    differ = [k for k in set(a3_settled) & set(mine) if a3_settled[k] != mine[k]]
+    assert not (missing or extra or differ), (
+        f"{len(missing)} rows missing, {len(extra)} more, {len(differ)} differ")
+    unnamed = [r for r in piece._requests if not r.msg_id and r.ts <= now - SETTLE_S]
+    assert len(unnamed) == sum(1 for r in rows if not r.msg_id and r.ts <= now - SETTLE_S)
+    assert (piece._hours, piece._unsplit, piece._windows) == (led._hours, led._unsplit, led._windows)
+    end = now - SETTLE_S - tokens._MAX_REQUEST_S
+    closed = [tokens.Span(s.tag, s.start, s.fragment, end if s.end is None else min(s.end, end))
+              for s in spans if s.start < end]
+    assert [(c.sent, c.received) for c in piece.span_totals(closed, roster)] == [
+        (c.sent, c.received) for c in _a3_counts(raw, closed, roster)]
+    assert _sha256(a3) == a3_sha
+
+    # (5) Counts, dates and timings only.
+    print(f"\nL9: {len(roster.slots)} slots, {len(spans)} spans, {len(rows)} rows, "
+          f"{sum(len(c) for c in led._hours.values())} model cells, "
+          f"{sum(len(c) for c in led._unsplit.values())} unsplit cells, "
+          f"{sum(len(w) for w in led._windows.values())} windows, {len(months)} reading months; "
+          f"historyFrom {_utc_day(raw['historyFrom'])}, modelsFrom {_utc_day(models_from)}, "
+          f"ingestFrom {_utc_day(raw['ingestFrom'])}; {mb:.1f} MB taken over in {load_s:.2f}s; "
+          f"read again in {slices} slices of {tokens.SCAN_BUDGET_S:.0f} s "
+          f"({(first_pending or 0) / 1e6:.0f} MB still unread after the first), longest {longest:.2f}s")
+
+
 # -- L10: the previous billing period, recounted --------------------------------
 
 
@@ -472,3 +714,28 @@ def test_l10_the_previous_period_matches_a_recount_inside_the_transcript_window(
     print(f"\nL10: {len(slots)} of {len(roster.slots)} slots have a previous period inside the transcript "
           f"window ({whole_periods} wholly inside); {sum(c.sent for c in counts[0::4])} tokens sent there, "
           f"recounted equal")
+
+
+# -- L11: sessions on their own login (report) ------------------------------------
+
+
+def test_l11_report_what_crediting_run_sessions_by_their_owner_changes(ledger, roster):
+    from claude_swap.switcher import _stored_logins
+
+    sequence = _data_dir() / "sequence.json"
+    if not sequence.exists():
+        pytest.skip("no sequence.json")
+    logins = _stored_logins(json.loads(sequence.read_text(encoding="utf-8")))
+    with_logins = tokens.Roster(roster.slots, roster.active, logins)
+    timeline = ledger._timeline(roster)
+    pinned, _starts = ledger._pins(with_logins, timeline, dict(ledger._sessions))
+    owned = sum(1 for meta in ledger._sessions.values() if meta[tokens._OWNER_ACCOUNT] is not None)
+    credit = ledger._crediting(with_logins)[1]
+    moved = [r for r in ledger._requests if credit(r)[0] != timeline.at(r.sent_ts)]
+    # With the stored logins, every raw request still lands on exactly one identity.
+    tags = {credit(r)[0] for r in ledger._requests}
+    spans = [tokens.Span(tag, ledger._ingest_from) for tag in tags]
+    assert sum(c.sent for c in ledger.span_totals(spans, with_logins)) == sum(r.sent for r in ledger._requests)
+    print(f"\nL11: {len(logins)} stored logins; {len(ledger._sessions)} sessions, {owned} name an owner, "
+          f"{len(pinned)} credited to it; {len(moved)} of {len(ledger._requests)} raw requests "
+          f"({sum(r.sent for r in moved)} tokens sent) leave the account the log names")
