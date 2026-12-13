@@ -164,6 +164,10 @@ NAMED_CHANGES = {
          "worst-aged--list.txt", "worst-aged--list--108.txt", "worst-aged--list--96.txt",
          "worst-aged--status.txt", "worst-aged--status--105.txt", "worst-aged--status--93.txt"},
     ),
+    "usable-at": (
+        "main's list --json gives a row at a limit its usableAt.",
+        {"fleet--list.json"},
+    ),
 }
 
 

@@ -13,7 +13,7 @@ fleet--list--102.txt 2782cf8d887e a22bb18 no-trailing-blanks previous-period
 fleet--list--140.txt 177e4df1d9f8 a22bb18 no-trailing-blanks previous-period
 fleet--list--80.txt ac73c9f6b284 a22bb18 no-trailing-blanks previous-period
 fleet--list--90.txt ac73c9f6b284 a22bb18 no-trailing-blanks previous-period
-fleet--list.json a62d2fe0e47d a22bb18 accounts-estimated previous-period
+fleet--list.json 99ddd2a8c3e2 a22bb18 accounts-estimated previous-period usable-at
 fleet--list.txt ac73c9f6b284 a22bb18 no-trailing-blanks previous-period
 fleet--status--140.txt b9c982191183 a22bb18 previous-period
 fleet--status--84.txt 984667725e75 a22bb18 previous-period

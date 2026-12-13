@@ -792,6 +792,7 @@
           "resetsAt": "2026-12-10T09:40:00Z"
         }
       },
+      "usableAt": "2026-12-11T08:40:00Z",
       "tokens": {
         "anchor": "calendar",
         "period": {
