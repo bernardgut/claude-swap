@@ -683,7 +683,7 @@ def _slot_record(acct: Acct) -> dict:
 
 
 def _line(record: dict) -> str:
-    # Compact, as Claude Code writes it: the ledger finds prompts by '"type":"user"'.
+    # Compact, as Claude Code 2.1.287 writes it: the ledger finds prompts by '"type":"user"'.
     return json.dumps(record, separators=(",", ":")) + "\n"
 
 
