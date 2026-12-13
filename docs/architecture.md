@@ -67,7 +67,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `cache/usage_readings/` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`) |
-| `cache/tokens_ledger.fork.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed |
+| `cache/tokens_ledger.fork.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed. The transcripts of another `CLAUDE_CONFIG_DIR` have a ledger of their own, `tokens_ledger.fork.<hash of the folder>.json` |
 | `cache/tokens_ledger.json` | `tokens.py` | The version 4 ledger written by `cswap tokens` of the 1.6.0 release. `tokens.py` never writes it, and reads it only while `tokens_ledger.fork.json` is missing, taking over the history of a version 3 ledger with `events` and `hours` |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |

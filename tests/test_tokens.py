@@ -98,10 +98,12 @@ def _utc():
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, temp_home):
+    """A backup root, the default profile's config home in a temporary home,
+    and a project folder in it."""
     backup = tmp_path / "cswap"
     backup.mkdir()
-    config = tmp_path / "claude"
+    config = temp_home / ".claude"
     project = config / "projects" / "-home-x-myproject"
     project.mkdir(parents=True)
     return backup, config, project
@@ -474,12 +476,17 @@ def test_transcripts_and_the_cleanup_period_follow_claude_config_dir(temp_home, 
     ledger.refresh(ROSTER, force=True)
     assert [p.sent for p in ledger.prompts()] == [42]
     assert ledger.coverage().history_from == tokens._history_floor(ledger.coverage().scanned_at, 10 * DAY)
+    # A ledger built without a home takes the variable too, and the shared
+    # ledger is the set home's.
+    assert tokens.Ledger(temp_home / "cswap").projects_dir == (profile / "projects").resolve()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    assert tokens.ledger_for(temp_home / "cswap") is not ledger
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
 def test_a_profile_that_links_projects_knows_each_transcript_under_one_key(temp_home, monkeypatch):
     # A `cswap run` profile links projects/ to the default one; whichever
-    # home is set, a transcript is read once.
+    # home is set, a transcript is read once, into the default's ledger.
     shared = temp_home / ".claude" / "projects" / "-home-x-myproject"
     shared.mkdir(parents=True)
     now = time.time()
@@ -493,8 +500,61 @@ def test_a_profile_that_links_projects_knows_each_transcript_under_one_key(temp_
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
     by_profile = tokens.Ledger(backup)
     assert by_profile.projects_dir == by_default.projects_dir
+    assert by_profile.cache_path == by_default.cache_path == backup / "cache" / tokens.CACHE_FILENAME
     by_profile.refresh(ROSTER, force=True)
     assert by_profile._files == by_default._files
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+def test_a_profile_that_links_projects_keeps_its_own_cleanup_period(temp_home, monkeypatch):
+    # Claude Code run under the profile deletes by the profile's settings.
+    shared = temp_home / ".claude" / "projects" / "-home-x-myproject"
+    shared.mkdir(parents=True)
+    now = time.time()
+    _write(shared / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    profile = temp_home / "profile"
+    profile.mkdir()
+    os.symlink(temp_home / ".claude" / "projects", profile / "projects")
+    (profile / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 10}), encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    monkeypatch.setattr(tokens, "_LEDGERS", {})
+    ledger = tokens.ledger_for(temp_home / "cswap")
+    ledger.refresh(ROSTER, force=True)
+    coverage = ledger.coverage()
+    assert coverage.history_from == tokens._history_floor(coverage.scanned_at, 10 * DAY)
+
+
+def test_a_scan_under_another_config_home_keeps_to_its_own_ledger(temp_home, monkeypatch):
+    # The default profile cannot read a transcript of nine days ago yet. A
+    # refresh under another CLAUDE_CONFIG_DIR reads a projects/ of its own;
+    # it neither forgets the default's files nor folds past that request.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    backup = temp_home / "cswap"
+    now = time.time()
+    old = now - 9 * DAY
+    default = temp_home / ".claude" / "projects" / "-home-x-myproject"
+    default.mkdir(parents=True)
+    _write(default / "a.jsonl", [_user(old), _reply(old + 1, "m0", inp=1000)])
+    os.utime(default / "a.jsonl", (now - 60, now - 60))
+    _write(default / "b.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    profile = temp_home / "profile"
+    other = profile / "projects" / "-home-x-other"
+    other.mkdir(parents=True)
+    _write(other / "o.jsonl", [_user(now - 20), _reply(now - 19, "o1", inp=5)])
+    span = tokens.Span(ROSTER.tags()["1"], now - 10 * DAY)
+    with monkeypatch.context() as denied:
+        _deny(denied, "a.jsonl")
+        tokens.Ledger(backup, clock=_clock(now)).refresh(ROSTER, force=True)
+        denied.setenv("CLAUDE_CONFIG_DIR", str(profile))
+        elsewhere = tokens.Ledger(backup, clock=_clock(now))
+        elsewhere.refresh(ROSTER, force=True)
+    [count] = elsewhere.span_totals([span], ROSTER)
+    assert (count.sent, count.complete) == (5, True)
+    ledger = tokens.Ledger(backup, clock=_clock(now))
+    assert ledger.cache_path.name == tokens.CACHE_FILENAME != elsewhere.cache_path.name
+    ledger.refresh(ROSTER, force=True)
+    [count] = ledger.span_totals([span], ROSTER)
+    assert (count.sent, count.complete) == (1007, True)
 
 
 # -- Edge cases raised in review of #612 (zyuzka) ----------------------------

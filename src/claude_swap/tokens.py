@@ -167,15 +167,17 @@ pause longer than Claude Code's ``cleanupPeriodDays`` moves ``historyFrom``
 up to the cleanup line: a transcript written during the pause may have been
 deleted unread.
 
-The ledger has a file of its own (:data:`CACHE_FILENAME`). Its first load
-starts from the version 3 ledger earlier builds share
-(:data:`LEGACY_CACHE_FILENAME`), read only and never written. That ledger kept
-only sent and received tokens per account and hour; those hours stay as
-``unsplit`` sums before ``modelsFrom``. They count in every sum over all
-models, while a sum restricted to a model that reaches back before
-``modelsFrom`` is incomplete. A file of its own that this build cannot read
-is renamed aside (``.unusable-<mtime>``) rather than written over, and one a
-later build wrote is left alone, its figures shown as failed.
+The ledger has a file of its own, one per ``projects/`` folder read
+(:func:`_ledger_names`), so the transcripts of another ``CLAUDE_CONFIG_DIR``
+keep a history apart. The default profile's first load starts from the
+version 3 ledger earlier builds share (:data:`LEGACY_CACHE_FILENAME`), read
+only and never written. That ledger kept only sent and received tokens per
+account and hour; those hours stay as ``unsplit`` sums before
+``modelsFrom``. They count in every sum over all models, while a sum
+restricted to a model that reaches back before ``modelsFrom`` is
+incomplete. A file of its own that this build cannot read is renamed aside
+(``.unusable-<mtime>``) rather than written over, and one a later build
+wrote is left alone, its figures shown as failed.
 
 Past 5-hour windows
 -------------------
@@ -235,12 +237,14 @@ from typing import NamedTuple
 
 from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
-from claude_swap.paths import get_claude_config_home
+from claude_swap.paths import get_claude_config_home, get_default_claude_config_home
 
 _logger = logging.getLogger("claude-swap")
 
-# The on-disk ledger, inside cswap's own cache directory. A file of its own,
-# so a build that writes tokens_ledger.json can neither read nor discard it.
+# The on-disk ledger of the default profile's transcripts, inside cswap's own
+# cache directory. A file of its own, so a build that writes
+# tokens_ledger.json can neither read nor discard it. Another projects/
+# folder has its own ledger (_ledger_names).
 CACHE_FILENAME = "tokens_ledger.fork.json"
 LOCK_FILENAME = "tokens_ledger.fork.lock"
 # The file earlier builds and upstream's write: a version 3 ledger there
@@ -972,6 +976,19 @@ def _file_key(path: Path) -> str:
     return hashlib.sha256(str(path).encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
+def _ledger_names(projects_dir: Path) -> tuple[str, str]:
+    """The ledger and lock file names for the transcripts under
+    ``projects_dir``, a real path: :data:`CACHE_FILENAME` and
+    :data:`LOCK_FILENAME` for the default profile's folder, else the same
+    with a hash of the folder (as :func:`_file_key` names a transcript), so a
+    refresh under another ``CLAUDE_CONFIG_DIR`` neither forgets this folder's
+    files nor folds past a request it has not read yet."""
+    if projects_dir == Path(os.path.realpath(get_default_claude_config_home() / "projects")):
+        return CACHE_FILENAME, LOCK_FILENAME
+    stem = CACHE_FILENAME.removesuffix(".json") + "." + _file_key(projects_dir)
+    return f"{stem}.json", f"{stem}.lock"
+
+
 def _floor_hour(ts: float) -> float:
     return float(int(ts // _HOUR_S) * _HOUR_S)
 
@@ -1124,7 +1141,8 @@ class Ledger:
     ``CLAUDE_CONFIG_DIR`` when that is set, else ``~/.claude``, as Claude
     Code itself chooses (``paths.get_claude_config_home``). ``projects/`` is
     resolved to its real path, so a profile that links it, as ``cswap run``
-    does, names each transcript as the default profile does. ``log_path`` is
+    does, names each transcript as the default profile does and shares its
+    ledger file; another folder has a file of its own. ``log_path`` is
     ``claude-swap.log``; ``clock`` is the wall clock, replaceable in tests.
     ``five_hour_resets(since, until)`` gives, per identity tag, the resets of
     the recorded 5-hour readings whose windows opened in ``[since, until)``
@@ -1140,12 +1158,16 @@ class Ledger:
         clock=time.time,
         five_hour_resets: Callable[[float, float], dict[str, list[float]]] | None = None,
     ):
-        self.cache_path = backup_root / "cache" / CACHE_FILENAME
-        self.lock_path = backup_root / "cache" / LOCK_FILENAME
-        self.legacy_path = backup_root / "cache" / LEGACY_CACHE_FILENAME
         self.log_path = log_path or (backup_root / "claude-swap.log")
         self.config_home = Path(config_dir) if config_dir is not None else get_claude_config_home()
         self.projects_dir = Path(os.path.realpath(self.config_home / "projects"))
+        cache_name, lock_name = _ledger_names(self.projects_dir)
+        self.cache_path = backup_root / "cache" / cache_name
+        self.lock_path = backup_root / "cache" / lock_name
+        # A version 3 ledger counted the default profile's transcripts alone.
+        self.legacy_path = (
+            backup_root / "cache" / LEGACY_CACHE_FILENAME if cache_name == CACHE_FILENAME else None
+        )
         self.clock = clock
         self._five_hour_resets = five_hour_resets
 
@@ -1275,16 +1297,17 @@ class Ledger:
     def _set_aside(self) -> bool:
         """Rename the ledger file this build cannot read, so no save replaces
         it. False, and nothing is saved from then on, when it cannot be moved."""
+        name = self.cache_path.name
         try:
             stamp = self.cache_path.stat().st_mtime_ns
-            os.rename(self.cache_path, self.cache_path.with_name(f"{CACHE_FILENAME}.unusable-{stamp}"))
+            os.rename(self.cache_path, self.cache_path.with_name(f"{name}.unusable-{stamp}"))
         except FileNotFoundError:
             return True  # another process moved it first
         except OSError as e:
             self._foreign = True
             _logger.warning("token ledger unreadable and not moved aside: %s", type(e).__name__)
             return False
-        _logger.warning("token ledger unreadable, moved aside as %s.unusable-%s", CACHE_FILENAME, stamp)
+        _logger.warning("token ledger unreadable, moved aside as %s.unusable-%s", name, stamp)
         return True
 
     def _mark_losses(self, lost: bool, whole: bool, saved_at: float) -> None:
@@ -1300,8 +1323,11 @@ class Ledger:
         Everything carries over as it was. Its hourly sums, which have no
         model, become the ``unsplit`` hours, and ``modelsFrom`` is the first
         hour it still held request by request. The file is never written, so
-        a build that reads it finds it as this one left it.
+        a build that reads it finds it as this one left it. Only the default
+        profile's ledger starts from it.
         """
+        if self.legacy_path is None:
+            return
         try:
             stat = self.legacy_path.stat()
             raw = json.loads(self.legacy_path.read_bytes())
@@ -2375,7 +2401,7 @@ class Ledger:
 
 
 # One Ledger per (backup root, config home), shared by everything in this process.
-_LEDGERS: dict[tuple[str, str | None], Ledger] = {}
+_LEDGERS: dict[tuple[str, str], Ledger] = {}
 _LEDGERS_LOCK = threading.Lock()
 
 
