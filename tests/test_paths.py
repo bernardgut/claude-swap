@@ -7,6 +7,7 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -66,6 +67,23 @@ def _history_files(root: Path) -> dict[str, bytes]:
     if not history.exists():
         return {}
     return {path.name: path.read_bytes() for path in history.iterdir()}
+
+
+def _two_filesystems(monkeypatch: pytest.MonkeyPatch, *roots: Path) -> None:
+    """Make ``os.rename`` refuse to move anything from one of ``roots`` to
+    another, as across filesystems (EXDEV); ``shutil.move`` then copies."""
+    rename = os.rename
+
+    def root_of(path) -> Path | None:
+        path = Path(path)
+        return next((root for root in roots if root == path or root in path.parents), None)
+
+    def cross_device_rename(src, dst, *args, **kwargs):
+        if root_of(src) != root_of(dst):
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        return rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", cross_device_rename)
 
 
 class TestGetClaudeConfigHome:
@@ -432,6 +450,63 @@ class TestMigrateLegacyBackupDir:
         assert not legacy.exists()
         assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
         assert _history_files(target) == saved
+
+    def test_a_history_carried_across_filesystems_arrives_whole_and_private(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "cache").mkdir(parents=True)
+        (target / "claude-swap.log").write_text("noise")
+        saved = _fill_history(target, isolated_home)
+        _two_filesystems(monkeypatch, target, legacy)
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not legacy.exists()
+        assert _history_files(target) == saved and len(saved) == 5
+        assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
+        if os.name != "nt":
+            assert (target / "history").stat().st_mode & 0o777 == 0o700
+            assert (target / "history" / "tokens.json").stat().st_mode & 0o777 == 0o600
+
+    def test_a_carry_across_filesystems_cut_short_leaves_no_history_behind_and_runs_again(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The copy becomes the legacy root's history/ only once complete, so
+        a disk that fills mid-copy leaves the target's history whole and no
+        second history/ to choose from; the next run removes the unfinished
+        copy and carries the history again."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "cache").mkdir(parents=True)
+        (target / "claude-swap.log").write_text("noise")
+        saved = _fill_history(target, isolated_home)
+        _two_filesystems(monkeypatch, target, legacy)
+        copyfile = shutil.copyfile
+        copied: list[str] = []
+
+        def full_after_one_file(src, dst, *args, **kwargs):
+            if copied:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            copied.append(str(dst))
+            return copyfile(src, dst, *args, **kwargs)
+
+        with monkeypatch.context() as full:
+            full.setattr(shutil, "copyfile", full_after_one_file)
+            with pytest.raises(MigrationError, match="failed"):
+                migrate_legacy_backup_dir(target)
+        assert len(copied) == 1 and _history_files(target) == saved
+        assert not (legacy / "history").exists()
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not legacy.exists()
+        assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert _history_files(target) == saved
+        assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
 
     def test_legacy_history_is_carried_by_the_move(self, isolated_home: Path):
         """A legacy root's history, as in one synced from a Mac, where the
