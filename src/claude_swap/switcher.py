@@ -8032,22 +8032,25 @@ class ClaudeAccountSwitcher:
         for ``cswap tokens``: one bounded refresh (the budget counted from
         this command's start, or from this call for a switcher given no
         origin), then the ledger's own views. Credits by the sequence data's
-        roster. Where Claude Code has no transcripts, nothing is read and the
-        coverage is None. A refresh that fails (a ledger file of a later
-        build, or an error) gives no figures, as list and status show none
-        then."""
+        roster. Where Claude Code has no transcripts, nothing is read, and
+        the ledger reports what earlier reads kept in it; with no ledger
+        either, the coverage is None. A refresh that fails (a ledger file of
+        a later build, or an error) gives no figures, as list and status show
+        none then."""
         from claude_swap import tokens as token_ledger
 
-        if not token_ledger.transcripts_present():
-            return {}, [], None, False
         origin = self._token_budget_from
         if origin is None:
             origin = time.monotonic()
         roster = self.token_roster()
         ledger = token_ledger.ledger_for(self.backup_dir)
+        # Without transcripts the refresh reads nothing and returns at once.
         if not ledger.refresh(roster, deadline=token_ledger.deadline_for(origin), force=True):
             return {}, [], None, True
-        return ledger.totals(since, roster), ledger.prompts(since, roster), ledger.coverage(), False
+        coverage = ledger.coverage()
+        if coverage.scanned_at is None and not token_ledger.transcripts_present():
+            return {}, [], None, False
+        return ledger.totals(since, roster), ledger.prompts(since, roster), coverage, False
 
     def _build_list_payload(
         self,

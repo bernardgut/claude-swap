@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -17045,11 +17046,37 @@ class TestTokenFigures:
     def test_cswap_tokens_without_transcripts_reads_nothing_and_has_no_read_state(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
-        # Claude Code has no projects/ folder here, so no later run adds anything.
+        # Claude Code has no projects/ folder here, and no read ever kept a ledger.
         now = time.time()
         switcher = self._switcher(sample_sequence_data, now)
         assert switcher.token_report(now - 3600) == ({}, [], None, False)
         assert not (switcher.backup_dir / "history").exists()
+
+    def test_cswap_tokens_without_transcripts_reports_what_the_ledger_holds(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict,
+        monkeypatch: pytest.MonkeyPatch, capsys,
+    ):
+        # Claude Code's projects/ folder went away, deleted or on a volume not
+        # mounted: nothing is read, and the report shows what earlier reads
+        # kept, as cswap tokens of the 1.6.0 release shows its stored rows.
+        from claude_swap import cli
+
+        now = time.time()
+        self._transcript(temp_home, now)
+        self._switcher(sample_sequence_data, now)
+        monkeypatch.setattr(tokens, "_LEDGERS", {})
+        cli._tokens_command(["--json"])
+        read = json.loads(capsys.readouterr().out)
+        assert read["totals"]["2"]["sent"] == 2100 and read["tokenScan"]["complete"] is True
+        cli._tokens_command([])
+        report = capsys.readouterr().out
+        assert "#2" in report and "2.1k" in report
+        shutil.rmtree(temp_home / ".claude" / "projects")
+        monkeypatch.setattr(tokens, "_LEDGERS", {})  # the next command
+        cli._tokens_command(["--json"])
+        assert json.loads(capsys.readouterr().out) == read
+        cli._tokens_command([])
+        assert capsys.readouterr().out == report
 
     def test_cswap_tokens_shows_a_ledger_of_a_later_build_as_failed(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict

@@ -627,8 +627,9 @@ def _tokens_json(
             for p in prompts
         ],
     }
-    # Absent when Claude Code has no transcripts here; null fields and
-    # "failed" when the read failed, as in list and status.
+    # Absent when Claude Code has no transcripts here and none were ever
+    # read; null fields and "failed" when the read failed, as in list and
+    # status.
     if coverage is not None or failed:
         out["tokenScan"] = token_scan_to_json(coverage, failed=failed)
     return out
