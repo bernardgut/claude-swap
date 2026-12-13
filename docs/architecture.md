@@ -66,9 +66,9 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
-| `cache/usage_readings/` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`) |
+| `history/usage-YYYY-MM.jsonl`, `history/usage-state.json` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`); each account's last reading |
 | `history/tokens.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed. The transcripts of another `CLAUDE_CONFIG_DIR` have a ledger of their own, `tokens.<hash of the folder>.json` |
-| `cache/tokens_ledger.json` | none | The ledger `cswap tokens` of the 1.6.0 release keeps. Nothing reads, writes or deletes it |
+| `cache/tokens_ledger.json` | none | The ledger `cswap tokens` of the 1.6.0 release keeps; `tokens.py` neither reads nor writes it |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
@@ -86,7 +86,7 @@ A caller only nominates accounts. Whether a request is actually sent is decided 
 
 The fetch runs with no store lock held. `UsageStore.record` then merges the result: a success replaces the last good reading and stores the next poll time from `poll_policy.py`; a failure only updates the backoff fields, so the last good reading keeps being shown.
 
-The collector then hands each new reading to `usage_readings.record`, outside the store lock; `cswap import-usage` does the same for the readings `UsageStore.adopt` took. That module's lock (`cache/usage_readings/.lock`) is a leaf lock, waited for half a second at most.
+The collector then hands each new reading to `usage_readings.record`, outside the store lock; `cswap import-usage` does the same for the readings `UsageStore.adopt` took. That module's lock (`history/.usage.lock`) is a leaf lock, waited for half a second at most.
 
 Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snapshot_source.py`.
 
@@ -155,6 +155,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
 - **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
+- **`cache/` holds only what can be fetched or read again.** The move from `~/.claude-swap-backup` may wipe it. What cannot be rebuilt, the token ledger and the usage readings, lives in `history/` (`paths.get_history_dir`), which only `cswap purge` removes.
 
 ## Tests
 

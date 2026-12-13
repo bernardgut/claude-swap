@@ -3417,7 +3417,7 @@ def test_the_shared_ledger_reads_the_resets_the_recorder_kept(env):
     _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1")])
     reset = datetime.fromtimestamp(at - 1000 + 5 * H, tz=timezone.utc).isoformat()
     reading = usage_readings.Reading("1", "one@x", "", {"five_hour": {"pct": 10, "resets_at": reset}}, at)
-    assert usage_readings.record(backup / "cache", [reading], at) == 1
+    assert usage_readings.record(backup, [reading], at) == 1
     ledger = tokens.ledger_for(backup, config)
     ledger.clock = _clock(now)
     ledger.refresh(ROSTER, force=True)

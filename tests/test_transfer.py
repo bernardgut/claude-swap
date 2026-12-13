@@ -2251,7 +2251,7 @@ class TestImportUsage:
             _usage_row("bob@example.com", pct=50.0, age_s=30.0),
         ))
 
-        [row] = usage_readings.read_rows(s.backup_dir / "cache", 0, now)
+        [row] = usage_readings.read_rows(s.backup_dir, 0, now)
         assert row.tag == identity_tag("alice@example.com", "org-a")
         assert (row.ts, row.slot, row.prev) == (now - 30, 1, None)
         assert row.five_hour.pct == 42.0
@@ -2265,7 +2265,7 @@ class TestImportUsage:
         _seed_account(s, "x1", "carol@example.com")
         self._import(s, temp_home, _usage_document(_usage_row("carol@example.com", pct=42.0)))
 
-        [row] = usage_readings.read_rows(s.backup_dir / "cache", 0, float("inf"))
+        [row] = usage_readings.read_rows(s.backup_dir, 0, float("inf"))
         assert row.slot is None and row.five_hour.pct == 42.0
 
     def test_a_window_without_a_figure_is_adopted(self, temp_home: Path, capsys):

@@ -309,13 +309,13 @@ class TestMigrateLegacyBackupDir:
         assert (target / "sequence.json").read_text() == '{"src": "target"}'
 
     def test_target_holding_the_token_history_still_collides(self, isolated_home: Path):
-        """The token ledger cannot be rebuilt once Claude Code deletes the
-        transcripts behind it, so a target holding it besides the cache and
-        the log is refused, not wiped."""
+        """The token ledger and the usage readings cannot be rebuilt, so a
+        target holding them besides the cache and the log is refused, not
+        wiped."""
         import json
         import time
 
-        from claude_swap import tokens
+        from claude_swap import tokens, usage_readings
 
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
@@ -333,11 +333,15 @@ class TestMigrateLegacyBackupDir:
         (project / "s.jsonl").write_text(json.dumps(reply) + "\n")
         ledger = tokens.Ledger(target, config_dir=isolated_home / ".claude")
         assert ledger.refresh(tokens.Roster({}), force=True)
-        saved = ledger.cache_path.read_bytes()
+        now = time.time()
+        reading = usage_readings.Reading("1", "user@example.com", "", {"five_hour": {"pct": 1.0}}, now)
+        assert usage_readings.record(target, [reading], now) == 1
+        saved = {path: path.read_bytes() for path in (target / "history").iterdir()}
 
         with pytest.raises(MigrationError, match="Refusing to merge"):
             migrate_legacy_backup_dir(target)
-        assert ledger.cache_path.read_bytes() == saved
+        assert {path: path.read_bytes() for path in (target / "history").iterdir()} == saved
+        assert ledger.cache_path in saved and len(saved) == 5
         assert (legacy / "sequence.json").read_text() == '{"src": "legacy"}'
 
     def test_resumes_after_interrupted_move(self, isolated_home: Path):

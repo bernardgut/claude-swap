@@ -2401,9 +2401,7 @@ def ledger_for(backup_root: Path, config_dir: Path | None = None) -> Ledger:
             _LEDGERS[key] = Ledger(
                 backup_root,
                 home,
-                five_hour_resets=functools.partial(
-                    usage_readings.five_hour_resets, backup_root / "cache"
-                ),
+                five_hour_resets=functools.partial(usage_readings.five_hour_resets, backup_root),
             )
         return _LEDGERS[key]
 

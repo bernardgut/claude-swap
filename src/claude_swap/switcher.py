@@ -7244,7 +7244,7 @@ class ClaudeAccountSwitcher:
             recorded_at = store.clock()
             accepted = store.record(records, identities, claims, plans)
             usage_readings.record(
-                self.backup_dir / "cache",
+                self.backup_dir,
                 [
                     usage_readings.Reading(
                         num, *identities[num], record.usage, recorded_at,

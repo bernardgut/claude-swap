@@ -1,6 +1,6 @@
 """The usage reading recorder (usage_readings.py).
 
-Every test writes to a temporary cache directory with made-up accounts.
+Every test writes to a temporary backup root with made-up accounts.
 """
 
 from __future__ import annotations
@@ -60,26 +60,32 @@ def _reading(ts: float, usage, slot: str = "8", prev: float | None = None) -> Re
     return Reading(slot, EMAIL, ORG, usage, ts, prev)
 
 
-def _record(cache, *readings: Reading) -> int:
+def _record(root, *readings: Reading) -> int:
     """Record one pass, its clock at the newest reading."""
-    return usage_readings.record(cache, readings, max(r.ts for r in readings))
+    return usage_readings.record(root, readings, max(r.ts for r in readings))
 
 
-def _month(cache, month: str = "2026-12"):
-    return cache / usage_readings.DIRNAME / f"usage-{month}.jsonl"
+def _dir(root):
+    """The folder the recorder keeps its files in."""
+    return root / "history"
 
 
-def _rows(cache, month: str = "2026-12") -> list[dict]:
-    return [json.loads(line) for line in _month(cache, month).read_bytes().splitlines()]
+def _month(root, month: str = "2026-12"):
+    return _dir(root) / f"usage-{month}.jsonl"
 
 
-def _state(cache) -> bytes:
-    return (cache / usage_readings.DIRNAME / usage_readings.STATE_FILENAME).read_bytes()
+def _rows(root, month: str = "2026-12") -> list[dict]:
+    return [json.loads(line) for line in _month(root, month).read_bytes().splitlines()]
+
+
+def _state(root) -> bytes:
+    return (_dir(root) / usage_readings.STATE_FILENAME).read_bytes()
 
 
 @pytest.fixture
-def cache(tmp_path):
-    return tmp_path / "cache"
+def root(tmp_path):
+    """A backup root, made by the first row written."""
+    return tmp_path / "cswap"
 
 
 @pytest.fixture(autouse=True)
@@ -88,14 +94,14 @@ def _fresh_warnings(monkeypatch):
     monkeypatch.setattr(usage_readings, "_warned_at", {})
 
 
-def test_a_first_reading_writes_one_row_in_the_documented_shape(cache):
+def test_a_first_reading_writes_one_row_in_the_documented_shape(root):
     usage = _usage()
     usage["spend"] = {"used": 1.0, "limit": 10.0, "pct": 10.0, "currency": "USD"}
     reading = _reading(T0, usage, prev=_at("2026-12-14T09:07:01Z"))
 
-    assert usage_readings.record(cache, [reading], T0) == 1
+    assert usage_readings.record(root, [reading], T0) == 1
 
-    assert _month(cache).read_bytes() == (
+    assert _month(root).read_bytes() == (
         b'{"ts":"2026-12-14T09:12:03Z","tag":"' + TAG.encode() + b'","acct":8,'
         b'"h5":61,"h5_reset":"2026-12-14T13:10:00Z","d7":73,'
         b'"d7_reset":"2026-12-15T09:00:00Z",'
@@ -105,29 +111,30 @@ def test_a_first_reading_writes_one_row_in_the_documented_shape(cache):
     # The tag the token ledger credits the account's slot by.
     roster = tokens.Roster({"8": subscription.identity_key(EMAIL, ORG)})
     assert TAG == roster.tags()["8"]
-    directory = cache / usage_readings.DIRNAME
+    directory = _dir(root)
     assert sorted(p.name for p in directory.iterdir()) == [
-        ".lock", "state.json", "usage-2026-12.jsonl",
+        ".usage.lock", "usage-2026-12.jsonl", "usage-state.json",
     ]
     if sys.platform != "win32":
-        assert stat.S_IMODE(_month(cache).stat().st_mode) == 0o600
+        assert stat.S_IMODE(_month(root).stat().st_mode) == 0o600
+        assert stat.S_IMODE((directory / "usage-state.json").stat().st_mode) == 0o600
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
-def test_an_unchanged_reading_waits_for_the_six_hour_heartbeat(cache):
+def test_an_unchanged_reading_waits_for_the_six_hour_heartbeat(root):
     usage = _usage()
-    assert _record(cache, _reading(T0, usage)) == 1
-    assert _record(cache, _reading(T0 + 60, usage)) == 0
-    assert _record(cache, _reading(T0 + HEARTBEAT_S - 1, usage)) == 0
-    assert _record(cache, _reading(T0 + HEARTBEAT_S, usage)) == 1
+    assert _record(root, _reading(T0, usage)) == 1
+    assert _record(root, _reading(T0 + 60, usage)) == 0
+    assert _record(root, _reading(T0 + HEARTBEAT_S - 1, usage)) == 0
+    assert _record(root, _reading(T0 + HEARTBEAT_S, usage)) == 1
 
-    first, heartbeat = _rows(cache)
+    first, heartbeat = _rows(root)
     assert heartbeat.pop("ts") == "2026-12-14T15:12:03Z"
     first.pop("ts")
     assert heartbeat == first
 
 
-def test_a_new_whole_percent_writes_a_row_and_a_fraction_does_not(cache):
+def test_a_new_whole_percent_writes_a_row_and_a_fraction_does_not(root):
     steps = [
         # (5h %, Fable %, rows written)
         (61.234, 99.0, 1),
@@ -138,14 +145,14 @@ def test_a_new_whole_percent_writes_a_row_and_a_fraction_does_not(cache):
     ]
     for n, (h5, fable, rows) in enumerate(steps):
         usage = _usage(h5=(h5, H5_RESET), fable=(fable, D7_RESET))
-        assert _record(cache, _reading(T0 + 60 * n, usage)) == rows, (h5, fable)
+        assert _record(root, _reading(T0 + 60 * n, usage)) == rows, (h5, fable)
 
-    assert [(row["h5"], row["models"]["Fable"]["pct"]) for row in _rows(cache)] == [
+    assert [(row["h5"], row["models"]["Fable"]["pct"]) for row in _rows(root)] == [
         (61.23, 99), (62, 99), (62, 100),
     ]
 
 
-def test_reset_jitter_is_no_change_but_a_new_or_missing_reset_is(cache):
+def test_reset_jitter_is_no_change_but_a_new_or_missing_reset_is(root):
     resets = [
         ("2026-12-14T13:10:00.412+00:00", 1),
         # Sub-second jitter, and a whole minute away: the same reset.
@@ -156,11 +163,11 @@ def test_reset_jitter_is_no_change_but_a_new_or_missing_reset_is(cache):
     ]
     for n, (resets_at, rows) in enumerate(resets):
         usage = _usage(h5=(61.0, resets_at))
-        assert _record(cache, _reading(T0 + 60 * n, usage)) == rows, resets_at
+        assert _record(root, _reading(T0 + 60 * n, usage)) == rows, resets_at
     # No window open: the reset is gone.
-    assert _record(cache, _reading(T0 + 300, _usage(h5=(0.0, None)))) == 1
+    assert _record(root, _reading(T0 + 300, _usage(h5=(0.0, None)))) == 1
 
-    rows = _rows(cache)
+    rows = _rows(root)
     assert [row.get("h5_reset") for row in rows] == [
         "2026-12-14T13:10:00Z", "2026-12-14T18:10:00Z", None,
     ]
@@ -168,24 +175,24 @@ def test_reset_jitter_is_no_change_but_a_new_or_missing_reset_is(cache):
 
 
 
-def test_a_reset_that_appears_on_an_unchanged_figure_writes_a_row(cache):
+def test_a_reset_that_appears_on_an_unchanged_figure_writes_a_row(root):
     # A 5-hour window opens at 0%: only its reset is new.
-    assert _record(cache, _reading(T0, _usage(h5=(0.0, None)))) == 1
-    assert _record(cache, _reading(T0 + 60, _usage(h5=(0.0, H5_RESET)))) == 1
-    assert [row.get("h5_reset") for row in _rows(cache)] == [None, "2026-12-14T13:10:00Z"]
+    assert _record(root, _reading(T0, _usage(h5=(0.0, None)))) == 1
+    assert _record(root, _reading(T0 + 60, _usage(h5=(0.0, H5_RESET)))) == 1
+    assert [row.get("h5_reset") for row in _rows(root)] == [None, "2026-12-14T13:10:00Z"]
 
 
-def test_per_model_windows_that_change_names_write_a_row_each(cache):
+def test_per_model_windows_that_change_names_write_a_row_each(root):
     def scoped(*names):
         return {**_usage(fable=None), "scoped": [{"name": name, **_window(5.0, D7_RESET)} for name in names]}
 
     sequence = [("Fable",), ("Opus",), ("Fable", "Opus"), ("Fable",)]
     for n, names in enumerate(sequence):
-        assert _record(cache, _reading(T0 + 60 * n, scoped(*names))) == 1, names
-    assert [sorted(row["models"]) for row in _rows(cache)] == [sorted(names) for names in sequence]
+        assert _record(root, _reading(T0 + 60 * n, scoped(*names))) == 1, names
+    assert [sorted(row["models"]) for row in _rows(root)] == [sorted(names) for names in sequence]
 
 
-def test_a_window_that_appears_or_disappears_writes_a_row(cache):
+def test_a_window_that_appears_or_disappears_writes_a_row(root):
     steps = [
         _usage(fable=None),
         _usage(),  # Fable appears
@@ -193,10 +200,10 @@ def test_a_window_that_appears_or_disappears_writes_a_row(cache):
         _usage(h5=(None, H5_RESET), d7=None),  # reported without a figure
         _usage(h5=(None, H5_RESET), d7=None),
     ]
-    written = [_record(cache, _reading(T0 + 60 * n, usage)) for n, usage in enumerate(steps)]
+    written = [_record(root, _reading(T0 + 60 * n, usage)) for n, usage in enumerate(steps)]
     assert written == [1, 1, 1, 1, 0]
 
-    rows = _rows(cache)
+    rows = _rows(root)
     assert "models" not in rows[0]
     assert rows[1]["models"] == {"Fable": {"pct": 99, "reset": "2026-12-15T09:00:00Z"}}
     assert "d7" not in rows[2] and "d7_reset" not in rows[2]
@@ -205,27 +212,27 @@ def test_a_window_that_appears_or_disappears_writes_a_row(cache):
     # A scoped entry without a name is no window; one without a figure is null.
     odd = _usage(h5=None, d7=None, fable=None)
     odd["scoped"] = [{"name": "", "pct": 5.0}, {"pct": 5.0}, "junk", {"name": "Opus", "pct": "x"}]
-    assert _record(cache, _reading(T0 + 600, odd)) == 1
-    assert _rows(cache)[-1]["models"] == {"Opus": {"pct": None}}
+    assert _record(root, _reading(T0 + 600, odd)) == 1
+    assert _rows(root)[-1]["models"] == {"Opus": {"pct": None}}
 
 
-def test_a_reading_older_than_the_last_row_is_not_written(cache):
-    assert _record(cache, _reading(T0, _usage())) == 1
+def test_a_reading_older_than_the_last_row_is_not_written(root):
+    assert _record(root, _reading(T0, _usage())) == 1
     # A cswap import-usage reading taken before the row this computer wrote.
     late = _reading(T0 - 30, _usage(h5=(70.0, H5_RESET)))
-    assert usage_readings.record(cache, [late], T0) == 0
+    assert usage_readings.record(root, [late], T0) == 0
     same_time = _reading(T0, _usage(h5=(70.0, H5_RESET)))
-    assert usage_readings.record(cache, [same_time], T0) == 0
-    assert len(_rows(cache)) == 1
+    assert usage_readings.record(root, [same_time], T0) == 0
+    assert len(_rows(root)) == 1
 
 
-def test_a_last_row_stamped_by_a_clock_that_ran_ahead_is_ignored(cache):
+def test_a_last_row_stamped_by_a_clock_that_ran_ahead_is_ignored(root):
     ahead = T0 + 2 * 3600
-    assert usage_readings.record(cache, [_reading(ahead, _usage())], ahead) == 1
+    assert usage_readings.record(root, [_reading(ahead, _usage())], ahead) == 1
     # The clock was set back two hours: the last row lies in the future.
-    assert usage_readings.record(cache, [_reading(T0, _usage())], T0) == 1
-    assert usage_readings.record(cache, [_reading(T0 + 60, _usage())], T0 + 60) == 0
-    assert [row["ts"] for row in _rows(cache)] == [
+    assert usage_readings.record(root, [_reading(T0, _usage())], T0) == 1
+    assert usage_readings.record(root, [_reading(T0 + 60, _usage())], T0 + 60) == 0
+    assert [row["ts"] for row in _rows(root)] == [
         "2026-12-14T11:12:03Z", "2026-12-14T09:12:03Z",
     ]
 
@@ -235,32 +242,32 @@ def test_a_last_row_stamped_by_a_clock_that_ran_ahead_is_ignored(cache):
     {"spend": {"used": 1.0, "limit": 10.0, "pct": 10.0, "currency": "USD"}},
     {"rejected": {"retry_after_s": 60, "resets_at": None}},
 ])
-def test_a_reading_with_no_window_writes_nothing_and_creates_nothing(cache, usage):
-    assert usage_readings.record(cache, [_reading(T0, usage)], T0) == 0
-    assert not cache.exists()
+def test_a_reading_with_no_window_writes_nothing_and_creates_nothing(root, usage):
+    assert usage_readings.record(root, [_reading(T0, usage)], T0) == 0
+    assert not root.exists()
 
 
-def test_rows_carry_no_email_or_organization(cache):
+def test_rows_carry_no_email_or_organization(root):
     readings = [
         Reading("1", "alice@example.com", "made-up-org-0f3a", _usage(), T0),
         Reading("2", "bob@example.com", "", _usage(fable=None), T0, prev=T0 - 300),
     ]
-    assert usage_readings.record(cache, readings, T0) == 2
+    assert usage_readings.record(root, readings, T0) == 2
     later = [Reading(r.slot, r.email, r.org_uuid, r.usage, T0 + HEARTBEAT_S) for r in readings]
-    assert usage_readings.record(cache, later, T0 + HEARTBEAT_S) == 2
+    assert usage_readings.record(root, later, T0 + HEARTBEAT_S) == 2
 
-    files = list((cache / usage_readings.DIRNAME).iterdir())
-    assert {p.name for p in files} == {".lock", "state.json", "usage-2026-12.jsonl"}
+    files = list(_dir(root).iterdir())
+    assert {p.name for p in files} == {".usage.lock", "usage-state.json", "usage-2026-12.jsonl"}
     for path in files:
         content = path.read_bytes()
         for secret in (b"@", b"alice", b"bob", b"example.com", b"made-up-org"):
             assert secret not in content, (path.name, secret)
 
 
-def test_rows_go_to_the_month_of_their_utc_time_and_old_months_are_pruned(cache):
-    directory = cache / usage_readings.DIRNAME
+def test_rows_go_to_the_month_of_their_utc_time_and_old_months_are_pruned(root):
+    directory = _dir(root)
     directory.mkdir(parents=True)
-    for name in ("usage-2025-10.jsonl", "usage-2025-11.jsonl", "usage-notes.jsonl"):
+    for name in ("usage-2025-10.jsonl", "usage-2025-11.jsonl", "usage-notes.jsonl", "tokens.json"):
         (directory / name).write_bytes(b"{}\n")
     new_year = _at("2027-01-01T00:00:00Z")
     readings = [
@@ -268,52 +275,54 @@ def test_rows_go_to_the_month_of_their_utc_time_and_old_months_are_pruned(cache)
         Reading("2", "bob@example.com", "", _usage(), new_year + 30),
     ]
 
-    assert usage_readings.record(cache, readings, new_year + 30) == 2
+    assert usage_readings.record(root, readings, new_year + 30) == 2
 
-    assert [row["ts"] for row in _rows(cache, "2026-12")] == ["2026-12-31T23:59:30Z"]
-    assert [row["ts"] for row in _rows(cache, "2027-01")] == ["2027-01-01T00:00:30Z"]
+    assert [row["ts"] for row in _rows(root, "2026-12")] == ["2026-12-31T23:59:30Z"]
+    assert [row["ts"] for row in _rows(root, "2027-01")] == ["2027-01-01T00:00:30Z"]
     # 2025-10 ended 426 days before, 2025-11 396 days before (HISTORY_DAYS is 400).
     assert tokens.HISTORY_DAYS == 400
     assert not (directory / "usage-2025-10.jsonl").exists()
     assert (directory / "usage-2025-11.jsonl").exists()
     assert (directory / "usage-notes.jsonl").exists()
+    assert (directory / "tokens.json").read_bytes() == b"{}\n"  # the token ledger shares the folder
 
 
-def test_a_full_month_takes_no_more_rows(cache, monkeypatch, caplog):
-    assert _record(cache, _reading(T0, _usage())) == 1
-    state = _state(cache)
+def test_a_full_month_takes_no_more_rows(root, monkeypatch, caplog):
+    assert _record(root, _reading(T0, _usage())) == 1
+    state = _state(root)
     monkeypatch.setattr(usage_readings, "MONTH_CAP_BYTES", 100)
 
     with caplog.at_level(logging.DEBUG, logger="claude-swap"):
-        assert _record(cache, _reading(T0 + 60, _usage(h5=(70.0, H5_RESET)))) == 0
-        assert _record(cache, _reading(T0 + 120, _usage(h5=(71.0, H5_RESET)))) == 0
+        assert _record(root, _reading(T0 + 60, _usage(h5=(70.0, H5_RESET)))) == 0
+        assert _record(root, _reading(T0 + 120, _usage(h5=(71.0, H5_RESET)))) == 0
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings == ["Usage readings not recorded: usage-2026-12.jsonl is full"]
-    assert _state(cache) == state
-    assert len(_rows(cache)) == 1
+    assert _state(root) == state
+    assert len(_rows(root)) == 1
 
 
 @pytest.mark.parametrize("bad", ["time", "identity"])
-def test_a_reading_that_cannot_be_spelled_costs_only_its_own_row(cache, bad):
+def test_a_reading_that_cannot_be_spelled_costs_only_its_own_row(root, bad):
     if bad == "time":
         broken = _reading(1e12, _usage())  # past the last year a datetime spells
     else:
         broken = Reading("9", "\ud800@example.com", ORG, _usage(), T0)  # a lone surrogate
-    written = usage_readings.record(cache, [broken, _reading(T0, _usage())], T0)
+    written = usage_readings.record(root, [broken, _reading(T0, _usage())], T0)
     assert written == 1
-    [row] = _rows(cache)
+    [row] = _rows(root)
     assert row["tag"] == TAG
 
 
 @pytest.mark.parametrize(
-    "case", ["cache-is-a-file", "state-is-garbage", "state-entry-damaged", "tag-raises"]
+    "case", ["history-is-a-file", "state-is-garbage", "state-entry-damaged", "tag-raises"]
 )
-def test_recording_never_raises(cache, monkeypatch, case):
-    directory = cache / usage_readings.DIRNAME
+def test_recording_never_raises(root, monkeypatch, case):
+    directory = _dir(root)
     state_path = directory / usage_readings.STATE_FILENAME
-    if case == "cache-is-a-file":
-        cache.write_text("not a directory")
+    if case == "history-is-a-file":
+        root.mkdir()
+        directory.write_text("not a directory")
     elif case == "state-is-garbage":
         directory.mkdir(parents=True)
         state_path.write_bytes(b"\x00{not json")
@@ -327,9 +336,9 @@ def test_recording_never_raises(cache, monkeypatch, case):
 
         monkeypatch.setattr(usage_readings, "identity_tag", broken)
 
-    written = usage_readings.record(cache, [_reading(T0, _usage())], T0)
+    written = usage_readings.record(root, [_reading(T0, _usage())], T0)
 
-    if case in ("cache-is-a-file", "tag-raises"):
+    if case in ("history-is-a-file", "tag-raises"):
         assert written == 0
         return
     assert written == 1
@@ -338,43 +347,43 @@ def test_recording_never_raises(cache, monkeypatch, case):
     assert entry["w"]["h5"] == [61.0, _at("2026-12-14T13:10:00Z")]
 
 
-def test_an_unwritable_month_file_is_skipped_without_raising(cache):
+def test_an_unwritable_month_file_is_skipped_without_raising(root):
     if sys.platform == "win32" or os.geteuid() == 0:
         pytest.skip("needs file permissions that bind this user")
-    assert _record(cache, _reading(T0, _usage())) == 1
-    state = _state(cache)
-    _month(cache).chmod(0o400)
+    assert _record(root, _reading(T0, _usage())) == 1
+    state = _state(root)
+    _month(root).chmod(0o400)
     try:
-        assert _record(cache, _reading(T0 + 60, _usage(h5=(70.0, H5_RESET)))) == 0
-        assert _state(cache) == state
+        assert _record(root, _reading(T0 + 60, _usage(h5=(70.0, H5_RESET)))) == 0
+        assert _state(root) == state
     finally:
-        _month(cache).chmod(0o600)
-    assert _record(cache, _reading(T0 + 120, _usage(h5=(70.0, H5_RESET)))) == 1
+        _month(root).chmod(0o600)
+    assert _record(root, _reading(T0 + 120, _usage(h5=(70.0, H5_RESET)))) == 1
 
 
-def test_a_held_lock_skips_the_batch_and_the_change_is_written_later(cache):
-    directory = cache / usage_readings.DIRNAME
+def test_a_held_lock_skips_the_batch_and_the_change_is_written_later(root):
+    directory = _dir(root)
     holder = FileLock(directory / usage_readings.LOCK_FILENAME, timeout=0)
     assert holder.acquire()
     try:
         started = time.monotonic()
-        assert _record(cache, _reading(T0, _usage())) == 0
+        assert _record(root, _reading(T0, _usage())) == 0
         assert time.monotonic() - started < 2.0
     finally:
         holder.release()
-    assert not _month(cache).exists()
+    assert not _month(root).exists()
 
-    assert _record(cache, _reading(T0, _usage())) == 1
+    assert _record(root, _reading(T0, _usage())) == 1
 
 
-def test_concurrent_recorders_write_one_row_per_change(cache):
+def test_concurrent_recorders_write_one_row_per_change(root):
     reading = _reading(T0, _usage())
     barrier = threading.Barrier(8)
     written: list[int] = []
 
     def recorder():
         barrier.wait()
-        written.append(usage_readings.record(cache, [reading], T0))
+        written.append(usage_readings.record(root, [reading], T0))
 
     threads = [threading.Thread(target=recorder) for _ in range(8)]
     for thread in threads:
@@ -383,27 +392,27 @@ def test_concurrent_recorders_write_one_row_per_change(cache):
         thread.join()
 
     assert sorted(written) == [0] * 7 + [1]
-    assert len(_rows(cache)) == 1
+    assert len(_rows(root)) == 1
 
 
-def test_a_torn_last_line_is_skipped_and_the_next_row_starts_on_its_own_line(cache):
-    assert _record(cache, _reading(T0, _usage())) == 1
-    with open(_month(cache), "ab") as handle:
+def test_a_torn_last_line_is_skipped_and_the_next_row_starts_on_its_own_line(root):
+    assert _record(root, _reading(T0, _usage())) == 1
+    with open(_month(root), "ab") as handle:
         handle.write(b'{"ts":"2026-12-14T09:13:03Z","tag":"' + TAG[:5].encode())
 
-    assert _record(cache, _reading(T0 + 120, _usage(h5=(70.0, H5_RESET)))) == 1
+    assert _record(root, _reading(T0 + 120, _usage(h5=(70.0, H5_RESET)))) == 1
 
-    first, torn, row, end = _month(cache).read_bytes().split(b"\n")
+    first, torn, row, end = _month(root).read_bytes().split(b"\n")
     assert torn.startswith(b'{"ts":"2026-12-14T09:13:03Z"') and end == b""
     assert json.loads(row)["h5"] == 70
-    rows = usage_readings.read_rows(cache, T0 - 1, T0 + 3600)
+    rows = usage_readings.read_rows(root, T0 - 1, T0 + 3600)
     assert [r.five_hour.pct for r in rows] == [61.0, 70.0]
 
 
 def test_read_rows_returns_the_range_oldest_first(tmp_path):
-    cache = tmp_path / "cache"
-    assert usage_readings.read_rows(cache, 0, 2e9) == []
-    assert usage_readings.first_row_at(cache) is None
+    root = tmp_path / "cswap"
+    assert usage_readings.read_rows(root, 0, 2e9) == []
+    assert usage_readings.first_row_at(root) is None
 
     december = _at("2026-12-01T01:00:00Z")
     november = _at("2026-11-30T23:00:00Z")
@@ -412,13 +421,13 @@ def test_read_rows_returns_the_range_oldest_first(tmp_path):
     bob = Reading("12", "bob@example.com", "made-up-org-0f3a", _usage(h5=None, fable=None), november)
     # Newest first, each in its own pass, as late imports arrive.
     for reading in (alice, carol, bob):
-        assert usage_readings.record(cache, [reading], december) == 1
+        assert usage_readings.record(root, [reading], december) == 1
 
     tags = {
         tokens.identity_tag(r.email, r.org_uuid): name
         for r, name in ((alice, "alice"), (bob, "bob"), (carol, "carol"))
     }
-    rows = usage_readings.read_rows(cache, november, december)
+    rows = usage_readings.read_rows(root, november, december)
     assert [(tags[r.tag], r.ts) for r in rows] == [
         ("bob", november), ("carol", december - 600), ("alice", december),
     ]
@@ -431,15 +440,15 @@ def test_read_rows_returns_the_range_oldest_first(tmp_path):
     assert (bob_row.five_hour, bob_row.seven_day, bob_row.scoped) == (None, week, {})
     assert (bob_row.slot, bob_row.prev) == (12, None)
 
-    assert [tags[r.tag] for r in usage_readings.read_rows(cache, december - 600, december - 600)] == ["carol"]
-    assert [tags[r.tag] for r in usage_readings.read_rows(cache, december - 599, december + 60)] == ["alice"]
-    assert usage_readings.read_rows(cache, november + 1, december - 601) == []
-    assert usage_readings.first_row_at(cache) == november
+    assert [tags[r.tag] for r in usage_readings.read_rows(root, december - 600, december - 600)] == ["carol"]
+    assert [tags[r.tag] for r in usage_readings.read_rows(root, december - 599, december + 60)] == ["alice"]
+    assert usage_readings.read_rows(root, november + 1, december - 601) == []
+    assert usage_readings.first_row_at(root) == november
 
 
 def test_five_hour_resets_lists_each_account_s_distinct_resets_by_window_start(tmp_path):
-    cache = tmp_path / "cache"
-    assert usage_readings.five_hour_resets(cache, 0, 2e9) == {}
+    root = tmp_path / "cswap"
+    assert usage_readings.five_hour_resets(root, 0, 2e9) == {}
 
     def h5(pct, resets_at):
         return _usage(h5=(pct, resets_at), fable=None)
@@ -458,16 +467,16 @@ def test_five_hour_resets_lists_each_account_s_distinct_resets_by_window_start(t
         reading("carol@example.com", "2026-12-01T00:00:00Z", h5(0.0, None)),
         reading("dave@example.com", "2026-12-01T00:00:00Z", _usage(h5=None)),
     ]
-    assert usage_readings.record(cache, readings, _at("2026-12-01T02:30:00Z")) == 7
+    assert usage_readings.record(root, readings, _at("2026-12-01T02:30:00Z")) == 7
     alice, bob = (tokens.identity_tag(e, "") for e in ("alice@example.com", "bob@example.com"))
-    with open(_month(cache), "ab") as handle:
+    with open(_month(root), "ab") as handle:
         handle.write(
             b'{"ts":"2026-12-01T00:40:00Z","tag":"' + alice.encode()
             + b'","h5":31,"h5_reset":"2026-12-01T05:40:00Z"'
         )
 
     everything = usage_readings.five_hour_resets(
-        cache, _at("2026-11-30T00:00:00Z"), _at("2026-12-02T00:00:00Z")
+        root, _at("2026-11-30T00:00:00Z"), _at("2026-12-02T00:00:00Z")
     )
     assert everything == {
         alice: [
@@ -479,14 +488,14 @@ def test_five_hour_resets_lists_each_account_s_distinct_resets_by_window_start(t
     # A window counts by its start, the reset less five hours: since is
     # inclusive, until exclusive.
     assert usage_readings.five_hour_resets(
-        cache, _at("2026-11-30T20:10:00Z"), _at("2026-12-01T02:00:01Z")
+        root, _at("2026-11-30T20:10:00Z"), _at("2026-12-01T02:00:01Z")
     ) == {alice: [_at("2026-12-01T01:10:00Z")], bob: [_at("2026-12-01T03:20:00Z")]}
     assert usage_readings.five_hour_resets(
-        cache, _at("2026-11-30T20:09:59Z"), _at("2026-11-30T22:20:00Z")
+        root, _at("2026-11-30T20:09:59Z"), _at("2026-11-30T22:20:00Z")
     ) == {alice: [_at("2026-12-01T01:09:59Z"), _at("2026-12-01T01:10:00Z")]}
 
 
-def test_polling_stays_under_100_kib_a_day(cache):
+def test_polling_stays_under_100_kib_a_day(root):
     accounts, interval, days = 15, 300, 2
     passes = days * 86400 // interval
     # Sized before anything is built: 8,640 readings of a few hundred bytes.
@@ -502,10 +511,10 @@ def test_polling_stays_under_100_kib_a_day(cache):
             )
             for i in range(accounts)
         ]
-        usage_readings.record(cache, readings, now)
+        usage_readings.record(root, readings, now)
 
     size = sum(
-        p.stat().st_size for p in (cache / usage_readings.DIRNAME).glob("usage-*.jsonl")
+        p.stat().st_size for p in _dir(root).glob("usage-*.jsonl")
     )
     assert 0 < size / days < 100 * 1024
 

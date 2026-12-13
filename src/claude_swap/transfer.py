@@ -797,7 +797,7 @@ def import_usage(
     now = switcher._usage_store.clock()
     adopted = switcher._usage_store.adopt(readings, identities, hold_s=hold_s)
     usage_readings.record(
-        switcher.backup_dir / "cache",
+        switcher.backup_dir,
         [
             usage_readings.Reading(
                 num, *identities[num], readings[num][0], now - readings[num][1]

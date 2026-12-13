@@ -7250,6 +7250,24 @@ class TestPurge:
             call("claude-code", "account-None-user@example.com"),
         ])
 
+    def test_purge_removes_the_token_history_with_the_rest(self, temp_home):
+        """history/ holds what cannot be rebuilt, and purge removes all of
+        cswap's data: the token ledger and the usage readings go too."""
+        from claude_swap import usage_readings
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        now = time.time()
+        reading = usage_readings.Reading("1", "user@example.com", "", {"five_hour": {"pct": 1.0}}, now)
+        assert usage_readings.record(switcher.backup_dir, [reading], now) == 1
+        history = switcher.backup_dir / "history"
+        (history / tokens.CACHE_FILENAME).write_text("{}", encoding="utf-8")
+
+        with patch("builtins.input", return_value="y"):
+            switcher.purge()
+
+        assert not history.exists() and not switcher.backup_dir.exists()
+
 
 # ---------------------------------------------------------------------------
 # Issue #41: tolerate broken slots in switch/switch_to
@@ -16258,7 +16276,7 @@ class TestReadingRecorder:
         record = usage_readings.record
         calls = []
 
-        def spy(cache_dir, readings, now):
+        def spy(backup_root, readings, now):
             # Taken at once only if store.record has released it.
             lock = FileLock(s._usage_store._lock_path, timeout=0)
             free = lock.acquire(timeout=0)
@@ -16266,7 +16284,7 @@ class TestReadingRecorder:
                 lock.release()
             readings = list(readings)
             calls.append((free, readings, now))
-            return record(cache_dir, readings, now)
+            return record(backup_root, readings, now)
 
         with self._fetch(), patch("claude_swap.usage_readings.record", side_effect=spy):
             payload = s.list_accounts(json_output=True)
@@ -16283,9 +16301,13 @@ class TestReadingRecorder:
         # The next pass names the previous reading; an unchanged one adds no row.
         assert later_now == first + 3600
         assert [(r.ts, r.prev) for r in later] == [(first + 3600, first)] * 2
-        rows = usage_readings.read_rows(s.backup_dir / "cache", 0, first + 3600)
+        rows = usage_readings.read_rows(s.backup_dir, 0, first + 3600)
         assert sorted(r.tag for r in rows) == sorted(s.token_roster().tags().values())
         assert [(r.ts, r.five_hour.pct) for r in rows] == [(first, 42.0)] * 2
+        # Beside the token ledger, out of the cache a migration may wipe.
+        month = time.strftime("%Y-%m", time.gmtime(first))
+        assert (s.backup_dir / "history" / f"usage-{month}.jsonl").is_file()
+        assert not (s.backup_dir / "cache" / "usage_readings").exists()
 
     def test_failures_are_not_recorded(self, temp_home: Path):
         from claude_swap import tokens, usage_readings
@@ -16298,7 +16320,7 @@ class TestReadingRecorder:
             {"1": ("alice@example.com", "org-a"), "2": ("bob@example.com", "")}
         )
         assert entries["2"].last_error == "http-429"
-        rows = usage_readings.read_rows(s.backup_dir / "cache", 0, clock["now"])
+        rows = usage_readings.read_rows(s.backup_dir, 0, clock["now"])
         assert [r.tag for r in rows] == [tokens.identity_tag("alice@example.com", "org-a")]
 
     def test_a_recorder_that_cannot_write_leaves_the_collected_usage_unchanged(
@@ -16307,14 +16329,13 @@ class TestReadingRecorder:
         from claude_swap import usage_readings
 
         s, _clock = self._switcher(temp_home)
-        cache = s.backup_dir / "cache"
-        cache.mkdir(parents=True, exist_ok=True)
-        (cache / usage_readings.DIRNAME).write_text("not a directory")
+        s.backup_dir.mkdir(parents=True, exist_ok=True)
+        (s.backup_dir / "history").write_text("not a directory")
         record = usage_readings.record
         written = []
 
-        def spy(cache_dir, readings, now):
-            written.append(record(cache_dir, readings, now))
+        def spy(backup_root, readings, now):
+            written.append(record(backup_root, readings, now))
             return written[-1]
 
         with self._fetch(), patch("claude_swap.usage_readings.record", side_effect=spy):

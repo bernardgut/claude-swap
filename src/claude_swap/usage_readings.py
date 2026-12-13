@@ -8,16 +8,18 @@ changes, so the token figures counted from this computer's transcripts
 
 Files
 -----
-Everything lives in ``cache/usage_readings/`` under the backup root, a
-directory of mode 0700:
+A reading cannot be fetched again once it has changed, so the rows live in
+the backup root's ``history/`` (``paths.get_history_dir``), a directory of
+mode 0700 beside the token ledger, never in ``cache/``, which a migration of
+the backup root may wipe:
 
 * ``usage-YYYY-MM.jsonl`` holds the rows stamped in one UTC month and is only
   ever appended to (mode 0600). The first row of a new month deletes every
   month that ended :data:`tokens.HISTORY_DAYS` or more ago, the history the
   hourly token sums keep.
-* ``state.json`` holds each account's last row, which the next reading is
-  compared with. Losing it costs one extra row per account.
-* ``.lock`` is the writers' lock.
+* ``usage-state.json`` holds each account's last row, which the next reading
+  is compared with. Losing it costs one extra row per account.
+* ``.usage.lock`` is the writers' lock.
 
 A row is one JSON object per line, keys in this order::
 
@@ -68,14 +70,14 @@ Best effort
 -----------
 Recording never raises: an error is logged, as a warning at most once per
 :data:`_WARN_EVERY_S`, and costs that pass's rows; a reading whose time or
-identity cannot be spelled costs only its own. ``.lock`` is a leaf lock,
-never held together with another and waited for at most
+identity cannot be spelled costs only its own. ``.usage.lock`` is a leaf
+lock, never held together with another and waited for at most
 :data:`LOCK_TIMEOUT_S`; a pass that finds it held writes nothing, and the
-change is written by a later pass. Rows are appended before ``state.json``
-is replaced, and both reach the disk, so a crash in between costs at most
-one repeated row. There is at most one row per fetch, and ``poll_policy``
-fetches an account at most once a minute, so :data:`MONTH_CAP_BYTES` stops
-only a runaway writer.
+change is written by a later pass. Rows are appended before
+``usage-state.json`` is replaced, and both reach the disk, so a crash in
+between costs at most one repeated row. There is at most one row per
+fetch, and ``poll_policy`` fetches an account at most once a minute, so
+:data:`MONTH_CAP_BYTES` stops only a runaway writer.
 
 Readers take no lock. A line a writer is still appending, or one a crash
 tore, does not parse and is skipped, and the next row appended to that file
@@ -96,19 +98,19 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from claude_swap.fsutil import make_private_dir
 from claude_swap.locking import FileLock
+from claude_swap.paths import get_history_dir
 from claude_swap.poll_policy import parse_reset_ts
 from claude_swap.settings import atomic_write_json
 from claude_swap.tokens import FIVE_HOUR_S, HISTORY_DAYS, identity_tag
 
 _logger = logging.getLogger("claude-swap")
 
-# Directory under the cache that holds the month files, the state and the lock.
-DIRNAME = "usage_readings"
 # Each account's last row, which the next reading is compared with.
-STATE_FILENAME = "state.json"
+STATE_FILENAME = "usage-state.json"
 # The writers' lock; readers take none.
-LOCK_FILENAME = ".lock"
+LOCK_FILENAME = ".usage.lock"
 # A state file of another version reads as empty, costing one row per account.
 STATE_VERSION = 1
 # An unchanged reading is rewritten this often; a longer gap means nobody read it.
@@ -182,35 +184,36 @@ class Row:
     prev: float | None
 
 
-def record(cache_dir: Path, readings: Iterable[Reading], now: float) -> int:
+def record(backup_root: Path, readings: Iterable[Reading], now: float) -> int:
     """Append a row for each reading that changed, and return how many.
 
-    ``cache_dir`` is the backup root's ``cache`` directory. ``now`` is the
-    caller's clock, which judges a last row stamped ahead of it and the
-    retention. Never raises: an error is logged and costs this pass's rows.
+    ``backup_root`` is cswap's backup root, whose ``history/`` holds the
+    rows. ``now`` is the caller's clock, which judges a last row stamped
+    ahead of it and the retention. Never raises: an error is logged and
+    costs this pass's rows.
     """
     try:
-        return _record(cache_dir, readings, now)
+        return _record(backup_root, readings, now)
     except Exception as exc:
         _warn("error", "Usage readings not recorded: %s", type(exc).__name__)
         _logger.debug("Usage readings not recorded", exc_info=True)
         return 0
 
 
-def read_rows(cache_dir: Path, since: float, until: float) -> list[Row]:
+def read_rows(backup_root: Path, since: float, until: float) -> list[Row]:
     """Return the rows stamped from ``since`` to ``until`` inclusive, oldest first.
 
     A line that does not parse, such as a torn one, is skipped, and so is a
     file that cannot be read. Takes no lock and never raises.
     """
     try:
-        return _read(cache_dir / DIRNAME, since, until)
+        return _read(get_history_dir(backup_root), since, until)
     except Exception:
         _logger.debug("Usage readings not read", exc_info=True)
         return []
 
 
-def first_row_at(cache_dir: Path) -> float | None:
+def first_row_at(backup_root: Path) -> float | None:
     """Return when the kept rows begin: the stamp of the oldest month's first row.
 
     Months that ended :data:`tokens.HISTORY_DAYS` ago are deleted, and a
@@ -219,7 +222,7 @@ def first_row_at(cache_dir: Path) -> float | None:
     recorded. Never raises.
     """
     try:
-        for _month, path in _month_files(cache_dir / DIRNAME):
+        for _month, path in _month_files(get_history_dir(backup_root)):
             try:
                 with open(path, "rb") as handle:
                     for line in handle:
@@ -234,7 +237,7 @@ def first_row_at(cache_dir: Path) -> float | None:
 
 
 def five_hour_resets(
-    cache_dir: Path, since: float, until: float
+    backup_root: Path, since: float, until: float
 ) -> dict[str, list[float]]:
     """Return the recorded 5-hour resets of the windows that start in a time range.
 
@@ -248,7 +251,7 @@ def five_hour_resets(
     """
     try:
         found: dict[str, set[float]] = {}
-        for line in _stamped_lines(cache_dir / DIRNAME, since, until + FIVE_HOUR_S):
+        for line in _stamped_lines(get_history_dir(backup_root), since, until + FIVE_HOUR_S):
             if not line.endswith(b"}\n"):
                 continue  # torn: every row is written whole, with its newline
             match = _TAG_AND_H5_RESET.search(line)
@@ -269,7 +272,7 @@ def five_hour_resets(
 # -- writing ------------------------------------------------------------------
 
 
-def _record(cache_dir: Path, readings: Iterable[Reading], now: float) -> int:
+def _record(backup_root: Path, readings: Iterable[Reading], now: float) -> int:
     """:func:`record` without its guard: take the lock, then write."""
     pending = []
     for reading in readings:
@@ -278,8 +281,8 @@ def _record(cache_dir: Path, readings: Iterable[Reading], now: float) -> int:
             pending.append((reading, windows))
     if not pending:
         return 0
-    directory = cache_dir / DIRNAME
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = get_history_dir(backup_root)
+    make_private_dir(directory)
     lock = FileLock(directory / LOCK_FILENAME, timeout=LOCK_TIMEOUT_S)
     if not lock.acquire():
         _logger.debug("Usage readings: lock busy, the change waits for a later pass")
