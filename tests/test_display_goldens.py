@@ -1027,15 +1027,32 @@ def _check_golden(case: Case, actual: str, update: bool) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "case", CASES, ids=lambda case: f"{case.golden}@{case.columns or f'piped{case.piped_columns}'}"
-)
+def _case_id(case: Case) -> str:
+    return f"{case.golden}@{case.columns or f'piped{case.piped_columns}'}"
+
+
+@pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys):
     update = os.environ.get("CSWAP_GOLDENS_UPDATE") == "1"
     if update and os.environ.get("PYTEST_XDIST_WORKER"):
         # One process sees every case of a golden, so it can tell when two of them differ.
         pytest.fail("CSWAP_GOLDENS_UPDATE runs with -n 0", pytrace=False)
     _check_golden(case, render(case, temp_home, monkeypatch, capsys), update)
+
+
+@pytest.mark.parametrize("case", [case for case in CASES if case.scenario == "wire"], ids=_case_id)
+def test_a_wire_golden_holds_however_slowly_the_cold_read_runs(
+    case, temp_home, frozen, monkeypatch, capsys
+):
+    """The cold read finishes on a clock that ticks a second per read.
+
+    ``render`` counts the read budget from an hour ahead; counted from the
+    switcher's start, it would stop the read within a few ticks and the
+    figures would be lower bounds.
+    """
+    ticks = itertools.count()
+    monkeypatch.setattr(time, "monotonic", lambda: float(next(ticks)))
+    _check_golden(case, render(case, temp_home, monkeypatch, capsys), update=False)
 
 
 def test_every_golden_belongs_to_a_case():
