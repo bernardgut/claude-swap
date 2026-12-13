@@ -7911,7 +7911,9 @@ class ClaudeAccountSwitcher:
             try:
                 logins = _stored_logins(self._get_sequence_data() or {})
             except ClaudeSwitchError:
-                logins = {}  # every session is then credited by the switch log
+                # No login is named: a session keeps the decision the last
+                # refresh recorded for its owner, else goes by the switch log.
+                logins = {}
             return token_ledger.Roster(slots, live, logins)
         if data is None:
             data = self._get_sequence_data_migrated() or {}

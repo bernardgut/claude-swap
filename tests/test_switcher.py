@@ -16984,7 +16984,7 @@ class TestTokenFigures:
             ("acct-1", "org-1"): "1", ("acct-2", ""): "2", ("acct-5", ""): "5",
         }
 
-    def test_a_roster_whose_logins_cannot_be_read_credits_every_session_by_the_log(
+    def test_a_roster_whose_logins_cannot_be_read_keeps_the_live_slot_and_names_no_login(
         self, temp_home: Path
     ):
         switcher = ClaudeAccountSwitcher()
