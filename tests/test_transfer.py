@@ -2229,6 +2229,45 @@ class TestImportUsage:
         assert "Adopted usage for bob@example.com → slot 2" in err
         assert "Done: 1 adopted, 0 kept, 2 skipped" in err
 
+    def test_adopted_readings_are_recorded_at_their_own_time(self, temp_home: Path):
+        """Each reading adopt took is recorded, stamped with the fetchedAt adopt
+        stored; a slot that kept its own newer reading writes no row."""
+        import time
+
+        from claude_swap import usage_readings
+        from claude_swap.tokens import identity_tag
+
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", "org-a")
+        _seed_account(s, 2, "bob@example.com")
+        now = float(int(time.time()))
+        s._usage_store.clock = lambda: now
+        s._usage_store.record(
+            {"2": FetchRecord(usage={"five_hour": {"pct": 7.0}})},
+            {"2": ("bob@example.com", "")},
+        )
+        self._import(s, temp_home, _usage_document(
+            _usage_row("alice@example.com", "org-a", pct=42.0, age_s=30.0),
+            _usage_row("bob@example.com", pct=50.0, age_s=30.0),
+        ))
+
+        [row] = usage_readings.read_rows(s.backup_dir / "cache", 0, now)
+        assert row.tag == identity_tag("alice@example.com", "org-a")
+        assert (row.ts, row.slot, row.prev) == (now - 30, 1, None)
+        assert row.five_hour.pct == 42.0
+        stored = s._usage_store.entries({"1": ("alice@example.com", "org-a")})["1"]
+        assert stored.fetched_at == row.ts
+
+    def test_a_slot_named_otherwise_than_by_a_number_is_still_recorded(self, temp_home: Path):
+        from claude_swap import usage_readings
+
+        s = _linux_switcher(temp_home)
+        _seed_account(s, "x1", "carol@example.com")
+        self._import(s, temp_home, _usage_document(_usage_row("carol@example.com", pct=42.0)))
+
+        [row] = usage_readings.read_rows(s.backup_dir / "cache", 0, float("inf"))
+        assert row.slot is None and row.five_hour.pct == 42.0
+
     def test_a_window_without_a_figure_is_adopted(self, temp_home: Path, capsys):
         # ``list --json`` prints ``"pct": null`` for a window reported without a
         # utilization figure; the document must still import, the window kept.

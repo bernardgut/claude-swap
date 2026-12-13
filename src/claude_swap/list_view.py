@@ -6,7 +6,9 @@ figures by severity, and set the account header and the running instances
 in columns. Output that is piped or captured keeps the plain text layout,
 byte for byte, because scripts and the TUI's captured actions read it. So
 does a window too narrow for the widest row with the shortest bar
-(``BarLayout.fits``), which would otherwise wrap.
+(``BarLayout.fits``), which would otherwise wrap. On a terminal, a header
+too wide with its ``previous:`` figure prints that figure on a line of its
+own, in either layout; piped output keeps it on the header line.
 
 The pieces here are built as Rich ``Text`` and turned into a string by
 ``to_ansi``, which goes through ``printer.colors_enabled`` like every other
@@ -36,7 +38,7 @@ from claude_swap.usage_bars import (
     bar_cells,
     switch_line,
 )
-from claude_swap.usage_rows import UsageRow, pct_text
+from claude_swap.usage_rows import UsageRow, pct_text, shows_cell, token_cell_text
 
 # How close a reset must be before its countdown reads as relief in sight
 # (``countdown_style``): an hour for the 5h window, a day for the others.
@@ -188,6 +190,9 @@ def _append_tail(text: Text, row: UsageRow, palette: Palette, stale: bool) -> No
     text.append(
         pct_text(row), style=pct_style if row.pct is not None else palette.muted
     )
+    if shows_cell(row):
+        text.append("   ")
+        text.append(token_cell_text(row.tokens), style="dim" if stale else "")
     if row.kind == "passed":
         clock = row.reset[1] if row.reset else ""
         text.append(f"   {'reset':<6} {clock}", style=palette.muted)
@@ -280,12 +285,19 @@ def account_header(
     plan: dict | None,
     plan_age: str | None,
     usable_in: str | None = None,
+    tokens: tuple[str, str] | None = None,
+    previous: str | None = None,
 ) -> Text:
-    """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
-    dim, the alias bold in the accent, the email muted (bold when there is
-    no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour).
-    ``usable_in`` (``cswap list --usable-first``) ends the line with
-    ``· usable in 40m`` for an account at its limit."""
+    """Return one account's header in the bar layout.
+
+    `` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra  · ↑9.8G ↓41.2M since Nov 14``:
+    the number dim, the alias bold in the accent, the email muted (bold when
+    there is no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without
+    colour), then the plan, ``· usable in 40m`` for an account at its limit
+    when ``usable_in`` is given (``cswap list --usable-first``) and, when the
+    view shows them, the tokens of the billing period as ``(figures, since)``
+    and those of the period before it as ``  · previous: ↑2.3G ↓17.0M``.
+    """
     text = Text()
     text.append(f"{num:>3}  ", style="dim")
     if alias:
@@ -312,7 +324,32 @@ def account_header(
             text.append(f" ({plan_age})", style="dim")
     if usable_in:
         text.append(f"  · usable in {usable_in}", style=palette.muted)
+    if tokens:
+        figures, since = tokens
+        text.append("  · ", style=palette.muted)
+        text.append(figures)
+        text.append(f" since {since}", style="dim")
+    if previous:
+        text.append("  · ", style=palette.muted)
+        _append_previous(text, previous)
     return text
+
+
+def previous_line(previous: str, indent: int) -> Text:
+    """A header's ``previous:`` figure on a line of its own, ``indent`` columns in."""
+    return _append_previous(Text(" " * indent), previous)
+
+
+def _append_previous(text: Text, previous: str) -> Text:
+    """Append ``previous: ↑2.3G ↓17.0M`` to ``text``: the label dim, the figures unstyled."""
+    text.append("previous: ", style="dim")
+    text.append(previous)
+    return text
+
+
+def visible_width(line: str) -> int:
+    """The columns ``line`` takes on a terminal: its colour codes take none."""
+    return cell_len(Text.from_ansi(line).plain)
 
 
 def _instance_tint(label: str, palette: Palette) -> str:
