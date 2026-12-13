@@ -4,6 +4,8 @@ Transcripts are written to a temporary directory in the shape Claude Code
 2.1.287 writes them. Nothing here reads a real ~/.claude.
 """
 
+import contextlib
+import functools
 import itertools
 import json
 import logging
@@ -2601,6 +2603,24 @@ def test_the_history_folder_and_the_ledger_are_readable_by_this_user_only(env):
     assert stat.S_IMODE(ledger.cache_path.parent.stat().st_mode) == 0o700
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_a_first_refresh_cancelled_before_its_save_leaves_the_history_folder_private(env):
+    # No save narrows the folder then, and the lock is all it holds.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    cancel = threading.Event()
+    cancel.set()
+    umask = os.umask(0o022)
+    try:
+        tokens.Ledger(backup, config_dir=config).refresh(ROSTER, cancel=cancel, force=True)
+    finally:
+        os.umask(umask)
+    history = backup / "history"
+    assert [path.name for path in history.iterdir()] == [tokens.LOCK_FILENAME]
+    assert stat.S_IMODE(history.stat().st_mode) == 0o700
+
+
 def _released_ledger(now):
     """The ledger ``cswap tokens`` of the 1.6.0 release keeps in
     ``cache/tokens_ledger.json``, with made-up ids and a request of 500
@@ -2611,30 +2631,55 @@ def _released_ledger(now):
             "sessions": {"old": ["made-up-account", "made-up-org", now - 10, now - 11]}}
 
 
-def test_the_ledger_of_the_1_6_0_release_is_never_opened_and_stays_byte_identical(env, monkeypatch):
+# The lists the open audit hook adds to while a test listens (_opened_paths).
+_OPEN_LISTENERS: list[list[str]] = []
+
+
+def _note_open(event, args):
+    """Audit hook: add the path of each file opened to every listener."""
+    if event == "open" and _OPEN_LISTENERS and isinstance(args[0], (str, bytes, os.PathLike)):
+        for listener in _OPEN_LISTENERS:
+            listener.append(os.fsdecode(args[0]))
+
+
+@functools.cache
+def _install_open_hook() -> None:
+    """Add :func:`_note_open` once per process; an audit hook cannot be removed."""
+    sys.addaudithook(_note_open)
+
+
+@contextlib.contextmanager
+def _opened_paths():
+    """Yield a list that, once the block has run, holds the real path of each
+    file opened in it by any means: ``open``, ``Path.read_bytes``, ``os.open``."""
+    _install_open_hook()
+    opened: list[str] = []
+    _OPEN_LISTENERS.append(opened)
+    real: list[str] = []
+    try:
+        yield real
+    finally:
+        _OPEN_LISTENERS.remove(opened)
+        real.extend(os.path.realpath(path) for path in opened)
+
+
+def test_the_ledger_of_the_1_6_0_release_is_never_opened_and_stays_byte_identical(env):
     backup, config, project = env
     now = time.time()
     released = backup / "cache" / "tokens_ledger.json"
     released.parent.mkdir()
     released.write_text(json.dumps(_released_ledger(now)), encoding="utf-8")
     before = (released.read_bytes(), released.stat().st_mtime_ns)
-    opened = []
-    read_bytes = type(released).read_bytes
-
-    def spy(path):
-        opened.append(path)
-        return read_bytes(path)
-
     old = now - 20 * DAY
     _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100),
                                  _user(now - 10), _reply(now - 9, "m2", inp=7)])
-    with monkeypatch.context() as spying:
-        spying.setattr(type(released), "read_bytes", spy)
+    with _opened_paths() as opened:
         ledger = _ledger(backup, config, clock=_clock(now))
         reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     # Read to the end, folded, saved and loaded back.
     assert ledger.coverage().complete and ledger._hours
-    assert reloaded.cache_path in opened and released not in opened
+    assert os.path.realpath(reloaded.cache_path) in opened
+    assert os.path.realpath(released) not in opened
     [count] = reloaded.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
     assert count.sent == 107
     assert (released.read_bytes(), released.stat().st_mtime_ns) == before
@@ -2662,7 +2707,7 @@ def test_a_first_run_builds_the_ledger_from_the_transcripts_alone(env, monkeypat
     released.write_text(json.dumps(held(now)), encoding="utf-8")
     before = released.read_bytes()
     stale = now - 35 * DAY
-    _write(project / "stale.jsonl", [_user(stale), _reply(stale + 1, "m0", inp=100)])
+    _write(project / "stale.jsonl", [_user(stale), _reply(stale + 1, "m-stale", inp=100)])
     os.utime(project / "stale.jsonl", (stale + 1, stale + 1))
     records = []
     for i in range(20):
