@@ -532,6 +532,105 @@ class TestMigrateLegacyBackupDir:
         assert _history_files(target) == saved
         assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
 
+    def test_a_carry_refused_on_one_filesystem_moves_nothing(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Only a move across filesystems is copied: any other refusal to
+        rename history/ stops the run with nothing moved or wiped, and the
+        next run carries it."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "cache").mkdir(parents=True)
+        (target / "claude-swap.log").write_text("noise")
+        saved = _fill_history(target, isolated_home)
+        rename = os.rename
+
+        def refused(src, dst, *args, **kwargs):
+            if Path(src) == target / "history":
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return rename(src, dst, *args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "rename", refused)
+            with pytest.raises(MigrationError, match="failed"):
+                migrate_legacy_backup_dir(target)
+        assert _history_files(target) == saved
+        assert sorted(path.name for path in legacy.iterdir()) == ["sequence.json"]
+        assert (target / "claude-swap.log").read_text() == "noise"
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert _history_files(target) == saved
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+    def test_a_copy_of_history_across_filesystems_is_private_while_it_fills(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        saved = _fill_history(target, isolated_home)
+        _two_filesystems(monkeypatch, target, legacy)
+        modes: set[int] = set()
+
+        def noting_the_copy_s_mode(src, dst, *args, **kwargs):
+            modes.add((legacy / ".history.carrying").stat().st_mode & 0o777)
+            return shutil.copy2(src, dst, *args, **kwargs)
+
+        _copying_history_with(monkeypatch, target / "history", noting_the_copy_s_mode)
+        umask = os.umask(0o022)
+        try:
+            assert migrate_legacy_backup_dir(target) is True
+        finally:
+            os.umask(umask)
+        assert modes == {0o700} and _history_files(target) == saved
+
+    @pytest.mark.skipif(os.name == "nt", reason="symlinks are POSIX-only")
+    @pytest.mark.parametrize("unfinished", [False, True], ids=["carried", "after-an-unfinished-copy"])
+    def test_a_linked_history_carried_across_filesystems_arrives_as_the_same_link(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, unfinished: bool
+    ):
+        """What the link names stays where it is; the link a stopped run
+        left as the unfinished copy is removed, not what it names."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        elsewhere = isolated_home / "elsewhere"
+        saved = _fill_history(elsewhere, isolated_home)
+        (target / "history").symlink_to(elsewhere / "history")
+        if unfinished:
+            (legacy / ".history.carrying").symlink_to(elsewhere / "history")
+        _two_filesystems(monkeypatch, target, legacy)
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert os.readlink(target / "history") == str(elsewhere / "history")
+        assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
+        assert _history_files(elsewhere) == saved and len(saved) == 5
+
+    @pytest.mark.skipif(os.name == "nt", reason="symlinks are POSIX-only")
+    def test_a_legacy_history_linked_to_a_folder_of_lock_files_loses_only_the_link(
+        self, isolated_home: Path
+    ):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        locks = isolated_home / "locks"
+        locks.mkdir()
+        (locks / ".tokens.lock").write_text("")
+        (legacy / "history").symlink_to(locks)
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        saved = _fill_history(target, isolated_home)
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not (target / "history").is_symlink() and _history_files(target) == saved
+        assert [path.name for path in locks.iterdir()] == [".tokens.lock"]
+
     @pytest.mark.parametrize("filesystems", [1, 2], ids=["one-filesystem", "two-filesystems"])
     def test_a_move_stopped_between_the_carry_and_the_wipe_is_completed_by_the_next_run(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, filesystems: int
