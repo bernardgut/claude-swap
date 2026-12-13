@@ -96,7 +96,7 @@ With `tokens.show` on, `list_accounts` and `status` start one `tokens.Refresh` t
 
 Every caller passes the ledger a `tokens.Roster` built by `token_roster`: each slot's identity today, the live slot and the stored logins (`_stored_logins`). The ledger replays the logged account changes from it to credit each request to an identity, and credits a `cswap run` session to the identity of the stored login its transcript names.
 
-The ledger's lock (`history/.tokens.lock`) is a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the ledger already holds. While it folds, the ledger reads the 5-hour resets `usage_readings` recorded (`five_hour_resets`, which takes no lock) to place each past 5-hour window.
+Each ledger file has a lock of its own beside it in `history/` (`.tokens.lock`, or `.tokens.<hash>.lock` for `tokens.<hash>.json`), a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the ledger already holds. While it folds, the ledger reads the 5-hour resets `usage_readings` recorded (`five_hour_resets`, which takes no lock) to place each past 5-hour window.
 
 Read next: the module docstrings of `tokens.py` and `token_windows.py`. The rules as users see them are in [tokens.md](tokens.md).
 
