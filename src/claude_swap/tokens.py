@@ -612,13 +612,19 @@ class _Logins:
 
 
 def _parse_iso_timestamp(value) -> float | None:
-    """Turn a transcript timestamp ("2026-11-24T14:15:02.123Z") into Unix time."""
+    """Turn a transcript timestamp ("2026-11-24T14:15:02.123Z") into Unix time.
+
+    None when it is no time the stored ledger can hold (:func:`_is_time`),
+    one before 1970 among them, so the record is skipped as one without a
+    timestamp is.
+    """
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except (ValueError, OverflowError, OSError):
         return None
+    return ts if _is_time(ts) else None
 
 
 def _is_user_prompt(record: dict) -> bool:

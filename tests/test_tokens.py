@@ -230,6 +230,21 @@ def test_a_time_the_platform_cannot_convert_is_no_time(monkeypatch):
     assert tokens._parse_iso_timestamp("0001-01-01T00:00:00Z") is None
 
 
+def test_a_record_dated_before_1970_is_no_time_and_its_transcript_loads_back(env):
+    # A stored ledger holds no time before 1970. A record dated so is no
+    # time, so its transcript's entries load back and it is not read again
+    # from its start.
+    backup, config, project = env
+    now = time.time()
+    assert tokens._parse_iso_timestamp("1969-12-31T23:58:20Z") is None
+    _write(project / "s.jsonl", [{**_user(now - 30), "timestamp": "1969-12-31T23:58:20Z"},
+                                 _user(now - 10), _reply(now - 9, "m1", inp=7)])
+    saved = _ledger(backup, config)
+    loaded = tokens.Ledger(backup, config_dir=config)
+    assert loaded._files == saved._files and loaded._sessions == saved._sessions
+    assert [p.sent for p in loaded.prompts(roster=ROSTER)] == [7]
+
+
 def _deny(monkeypatch, name):
     """Make the transcript called ``name`` fail to open, as one without read
     permission does."""
