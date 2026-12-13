@@ -1,0 +1,216 @@
+"""This machine's token history, taken over from the fork build A3.
+
+A3 (fork-hotfix 45c3d66) keeps the token ledger in
+``cache/tokens_ledger.fork.json``, layout version 4, and the usage readings
+in ``cache/usage_readings/``. This build keeps both in the backup root's
+``history/`` (``tokens.py``, ``usage_readings.py``). Without
+``history/tokens.json``, the first load of the default profile's ledger
+builds it from A3's ledger (:func:`adopt`). A3's readings files are copied
+into ``history/`` by that load or by the recorder's first pass, whichever
+comes first, and only while ``history/`` holds no readings state
+(:func:`copy_readings`).
+
+Neither source is written to, so reinstalling A3 finds both as it left
+them. A ledger file that cannot be read as A3's version 4 is renamed aside,
+as A3 renames one (``.unusable-<mtime>``), and one of a later version is
+left alone; the ledger is then built from the transcripts, as without A3's
+file. A load whose takeover fails otherwise neither scans nor saves, so a
+later load tries again: a ledger built from the transcripts meanwhile would
+keep A3's from ever being taken over.
+
+What the ledger carries over
+----------------------------
+The scan state (``scannedAt``, ``ingestFrom``, ``historyFrom``,
+``modelsFrom``, ``pendingUntil``, ``pendingBytes``), the raw requests,
+prompts and account events, the hourly sums per model, the unsplit hours
+and the stored 5-hour windows. A3 stores them in the layout this build
+reads and checks them alike on load: an entry of the wrong shape is
+dropped, and a dropped row or sum moves ``historyFrom`` to the last save,
+which the built file's modification time keeps as A3's.
+
+A3's read offsets are not carried. This build's entry for a transcript also
+names its session, when it begins and its ``session-owner`` record, which A3
+never read, and the ledger's sessions and copies come from reading each
+transcript from its start. So, as after a damaged session state, every
+transcript modified since ``ingestFrom`` is read again from its start,
+within each refresh's budget, and each request counts once by message id.
+Until that read ends, a figure whose span starts before the newest
+transcript not yet read again is a lower bound.
+
+The token modules are imported inside the functions, so importing this
+module loads none of them (the import rule in docs/architecture.md).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from pathlib import Path
+
+from claude_swap.fsutil import atomic_write_bytes, make_private_dir
+from claude_swap.locking import FileLock
+from claude_swap.paths import get_history_dir
+
+_logger = logging.getLogger("claude-swap")
+
+# A3's ledger in the backup root's cache/, and the layout version it writes.
+LEDGER_FILENAME = "tokens_ledger.fork.json"
+LEDGER_VERSION = 4
+# A3's readings folder in cache/: month files named as this build names them,
+# and the state file this build names usage-state.json.
+READINGS_DIRNAME = "usage_readings"
+READINGS_STATE_FILENAME = "state.json"
+_MONTH_FILE = re.compile(r"usage-([0-9]{4})-(0[1-9]|1[0-2])\.jsonl")
+# The ledger keys A3's version 4 stores as this build does.
+_CARRIED = (
+    "scannedAt", "ingestFrom", "historyFrom", "modelsFrom", "pendingUntil", "pendingBytes",
+    "requests", "prompts", "events", "hours", "unsplit", "windows",
+)
+
+
+def adopt(backup_root: Path, cache_path: Path, lock_path: Path) -> bool:
+    """Build the default profile's ledger file ``cache_path`` from A3's
+    ledger when it does not exist, then copy A3's usage readings.
+
+    Takes the ledger's lock ``lock_path`` without waiting: a process that
+    holds it is scanning or taking over the ledger itself. Never raises; an
+    error is logged. Returns False when taking the ledger over failed, and
+    the caller then neither scans nor saves (module docstring).
+    """
+    taken = True
+    try:
+        _adopt_ledger(backup_root, cache_path, lock_path)
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        taken = False
+        _logger.warning("A3 token ledger not taken over: %s", type(exc).__name__)
+        _logger.debug("A3 token ledger not taken over", exc_info=True)
+    try:
+        _adopt_readings(backup_root)
+    except Exception as exc:  # noqa: BLE001 - the recorder's next pass copies them
+        _logger.warning("A3 usage readings not copied: %s", type(exc).__name__)
+        _logger.debug("A3 usage readings not copied", exc_info=True)
+    return taken
+
+
+def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
+    """:func:`adopt`'s ledger part, without its guard."""
+    source = backup_root / "cache" / LEDGER_FILENAME
+    if os.path.lexists(cache_path) or not os.path.lexists(source):
+        return
+    # Before the lock, which would create the folder with the umask's mode.
+    make_private_dir(cache_path.parent)
+    lock = FileLock(lock_path, timeout=0)
+    if not lock.acquire(timeout=0):
+        return
+    try:
+        if os.path.lexists(cache_path):
+            return  # built by another process meanwhile
+        try:
+            stat = source.stat()
+            raw = json.loads(source.read_bytes())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            raw = None
+        from claude_swap import tokens
+
+        version = raw.get("version") if isinstance(raw, dict) else None
+        if version != LEDGER_VERSION:
+            if tokens._is_number(version) and version > LEDGER_VERSION:
+                _logger.warning("A3 token ledger of a later version: not taken over, left alone")
+            else:
+                _set_aside(source)
+            return
+        data: dict = {"version": tokens.CACHE_VERSION}
+        for key in _CARRIED:
+            if key in raw:
+                data[key] = raw[key]
+        data.update(files={}, sessions={}, copies={})
+        atomic_write_bytes(cache_path, json.dumps(data, separators=(",", ":")).encode("utf-8"))
+        try:
+            os.utime(cache_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        except OSError as exc:
+            # A dropped entry then moves historyFrom to this save instead.
+            _logger.debug("A3 token ledger time not kept: %s", type(exc).__name__)
+        _logger.info("A3 token ledger taken over as %s/%s", cache_path.parent.name, cache_path.name)
+    finally:
+        lock.release()
+
+
+def _set_aside(source: Path) -> None:
+    """Rename A3's ledger file that cannot be read as its version 4, as A3
+    renames one it cannot read, so nothing tries it again."""
+    try:
+        stamp = source.stat().st_mtime_ns
+        os.rename(source, source.with_name(f"{source.name}.unusable-{stamp}"))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _logger.warning("A3 token ledger unreadable and not moved aside: %s", type(exc).__name__)
+        return
+    _logger.warning("A3 token ledger unreadable, moved aside as %s.unusable-%s", source.name, stamp)
+
+
+def _adopt_readings(backup_root: Path) -> None:
+    """Copy A3's readings under the recorder's lock, taken without waiting:
+    a recorder that holds it copies them itself before it writes."""
+    if not _readings_due(backup_root):
+        return
+    from claude_swap import usage_readings
+
+    history = get_history_dir(backup_root)
+    make_private_dir(history)
+    lock = FileLock(history / usage_readings.LOCK_FILENAME, timeout=0)
+    if not lock.acquire(timeout=0):
+        return
+    try:
+        copy_readings(backup_root)
+    finally:
+        lock.release()
+
+
+def _readings_due(backup_root: Path) -> bool:
+    """Whether ``history/`` holds no readings state yet and A3's folder exists."""
+    from claude_swap import usage_readings
+
+    state = get_history_dir(backup_root) / usage_readings.STATE_FILENAME
+    return not os.path.lexists(state) and (backup_root / "cache" / READINGS_DIRNAME).is_dir()
+
+
+def copy_readings(backup_root: Path) -> None:
+    """Copy A3's month files and state into ``history/`` unless its readings
+    state exists there; the caller holds the recorder's lock.
+
+    A month file already there is kept, a copy a stopped pass made, and the
+    state is copied last, so a pass that stops partway is completed by the
+    next one. Never raises: a file that cannot be copied is logged and left
+    out, and the recorder writes on.
+    """
+    try:
+        if not _readings_due(backup_root):
+            return
+        from claude_swap import usage_readings
+
+        source = backup_root / "cache" / READINGS_DIRNAME
+        history = get_history_dir(backup_root)
+        names = sorted(os.listdir(source))
+        make_private_dir(history)
+        for name in names:
+            if _MONTH_FILE.fullmatch(name) and not os.path.lexists(history / name):
+                _copy(source / name, history / name)
+        if READINGS_STATE_FILENAME in names:
+            _copy(source / READINGS_STATE_FILENAME, history / usage_readings.STATE_FILENAME)
+    except Exception as exc:  # noqa: BLE001 - recording goes on without the copy
+        _logger.warning("A3 usage readings not copied: %s", type(exc).__name__)
+        _logger.debug("A3 usage readings not copied", exc_info=True)
+
+
+def _copy(source: Path, target: Path) -> None:
+    """Copy one file by temp file and rename, readable by this user only.
+    A3 caps a month file near 128 MB, which bounds what is held at once."""
+    try:
+        atomic_write_bytes(target, source.read_bytes())
+    except OSError as exc:
+        _logger.warning("A3 usage readings file %s not copied: %s", source.name, type(exc).__name__)

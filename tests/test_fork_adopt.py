@@ -1,0 +1,540 @@
+"""This machine's token history taken over from the fork build A3 (fork_adopt.py).
+
+A3's ledger (``cache/tokens_ledger.fork.json``, version 4) and readings
+(``cache/usage_readings/``) are made up here, with made-up ids, in the
+layout A3 writes. The tests go through ``tokens.Ledger`` and
+``usage_readings.record``, where the takeover happens.
+"""
+
+import dataclasses
+import json
+import os
+import stat
+import sys
+import time
+from datetime import datetime, timezone
+
+import pytest
+
+from claude_swap import tokens, usage_readings
+from claude_swap.locking import FileLock
+from tests.test_tokens import (
+    DAY,
+    ROSTER,
+    _clock,
+    _owner,
+    _reply,
+    _ticking_monotonic,
+    _user,
+    _with_logins,
+    _write,
+)
+
+OPUS, FABLE = "claude-opus-5-5", "claude-fable-5-1"
+ONE, TWO = ROSTER.tags()["1"], ROSTER.tags()["2"]
+H = 3600
+
+
+@pytest.fixture(autouse=True)
+def _utc():
+    """Pin the local zone to UTC: log stamps are local times, and UTC repeats
+    no hour."""
+    if not hasattr(time, "tzset"):
+        yield
+        return
+    with pytest.MonkeyPatch.context() as zone:
+        zone.setenv("TZ", "UTC0")
+        time.tzset()
+        try:
+            yield
+        finally:
+            zone.undo()
+            time.tzset()
+
+
+@pytest.fixture
+def env(tmp_path, temp_home):
+    """A backup root, the default profile's config home and a project folder."""
+    backup = tmp_path / "cswap"
+    backup.mkdir()
+    config = temp_home / ".claude"
+    project = config / "projects" / "-home-x-myproject"
+    project.mkdir(parents=True)
+    return backup, config, project
+
+
+def _a3_path(backup):
+    return backup / "cache" / "tokens_ledger.fork.json"
+
+
+def _put_a3(backup, content):
+    """Write A3's ledger file, a dict as JSON or the bytes given."""
+    path = _a3_path(backup)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode("utf-8"))
+    return path
+
+
+def _log_stamp(ts):
+    return f"{datetime.fromtimestamp(ts):%Y-%m-%d %H:%M:%S},000"
+
+
+def _row(sent_ts, session, prompt, model, msg_id, inp, read, write, out):
+    """A raw request row in the field order of tokens._Request."""
+    return [sent_ts + 2, sent_ts, session, prompt, model, msg_id, inp, read, write, out]
+
+
+def _a3_ledger(now):
+    """A3's ledger: a switch from slot 1 to 2 two days ago, raw rows on both
+    sides of it, hourly sums by model, unsplit sums before modelsFrom, two
+    stored 5-hour windows, and a read offset."""
+    switch = now - 2 * DAY
+    window = int(now - 10 * DAY) // 600 * 600
+    return {
+        "version": 4,
+        "scannedAt": now - 60,
+        "ingestFrom": tokens._floor_hour(now - 8 * DAY),
+        "historyFrom": tokens._floor_hour(now - 40 * DAY),
+        "modelsFrom": tokens._floor_hour(now - 30 * DAY),
+        "pendingUntil": None,
+        "pendingBytes": 0,
+        "files": {"0123456789abcdef": {"ino": 1, "off": 99, "n": 1, "last": "s-b:1", "prev": now - 600}},
+        "requests": [
+            _row(now - 6 * DAY, "s-a", "s-a:1", OPUS, "m1", 100, 1000, 10, 5),
+            _row(now - 3 * DAY, "s-a", "s-a:2", FABLE, "m2", 20, 200, 2, 7),
+            _row(now - DAY, "s-b", "s-b:1", OPUS, "m3", 30, 300, 3, 9),
+            _row(now - 600, "s-b", "s-b:1", FABLE, "m4", 40, 400, 4, 11),
+        ],
+        "prompts": {
+            "s-a:1": [now - 6 * DAY - 5, "s-a", "myproject"],
+            "s-a:2": [now - 3 * DAY - 5, "s-a", "myproject"],
+            "s-b:1": [now - DAY - 5, "s-b", "other"],
+        },
+        "events": [[_log_stamp(switch), "switch", "1", "2", None, switch]],
+        "hours": {
+            ONE: {tokens._hour_key(now - 10 * DAY): {OPUS: [1, 2, 3, 4], FABLE: [5, 6, 7, 8]},
+                  tokens._hour_key(now - 20 * DAY): {OPUS: [10, 20, 30, 40]}},
+            TWO: {tokens._hour_key(now - 12 * DAY): {FABLE: [100, 200, 300, 400]}},
+        },
+        "unsplit": {
+            ONE: {tokens._hour_key(now - 35 * DAY): [1000, 10]},
+            TWO: {tokens._hour_key(now - 33 * DAY): [2000, 20]},
+        },
+        "windows": {
+            ONE: [[window, window + 5 * H, "observed", window + 600, {OPUS: [1, 2, 3, 4]}],
+                  [window + 6 * H, window + 11 * H, "rebuilt", None, {FABLE: [5, 6, 7, 8]}]],
+        },
+    }
+
+
+def _spans(raw, now):
+    """Spans from before the history start to the last five hours, with and
+    without a model filter, and closed ones across the fold line."""
+    spans = []
+    for tag in (ONE, TWO):
+        for start in (0.0, raw["historyFrom"], raw["modelsFrom"] - H, raw["modelsFrom"],
+                      raw["ingestFrom"] - 3 * H, raw["ingestFrom"], now - 2 * DAY, now - 5 * H):
+            spans += [tokens.Span(tag, start, fragment) for fragment in (None, "opus", "fable")]
+        spans.append(tokens.Span(tag, raw["historyFrom"], end=raw["ingestFrom"]))
+        spans.append(tokens.Span(tag, now - 15 * DAY, "opus", end=now - 2 * DAY))
+    return spans
+
+
+def _a3_counts(raw, spans, roster):
+    """What A3 sums over each span of its ledger, counted here without the
+    ledger's code: rows credited by the stored account changes, the hourly
+    sums of the models a filter selects and the unsplit sums for a span
+    without one, from the hour that holds the start up to the one that holds
+    the end, and a filtered span that starts before modelsFrom incomplete."""
+    events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
+    timeline = tokens._build_timeline(events, roster)
+    rows = [tokens._Request(*row) for row in raw["requests"]]
+    coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
+                               raw["historyFrom"], raw["ingestFrom"], raw["modelsFrom"])
+    counts = []
+    for span in spans:
+        count = tokens.Count()
+        for row in rows:
+            if (timeline.at(row.sent_ts) == span.tag and row.sent_ts >= span.start
+                    and (span.end is None or row.sent_ts < span.end)
+                    and (span.fragment is None or span.fragment in row.model)):
+                count.sent += row.sent
+                count.received += row.output_tokens
+        if span.start < raw["ingestFrom"]:
+            low = tokens._hour_key(span.start)
+            high = tokens._hour_key(span.end) if span.end is not None else None
+            for key, models in raw["hours"].get(span.tag, {}).items():
+                if key >= low and (high is None or key < high):
+                    for model, (inp, read, write, out) in models.items():
+                        if span.fragment is None or span.fragment in model:
+                            count.sent += inp + read + write
+                            count.received += out
+            if span.fragment is None:
+                for key, (sent, received) in raw["unsplit"].get(span.tag, {}).items():
+                    if key >= low and (high is None or key < high):
+                        count.sent += sent
+                        count.received += received
+            elif span.start < raw["modelsFrom"]:
+                count.complete = False
+        count.complete = count.complete and coverage.covers(span.start)
+        counts.append(count)
+    return counts
+
+
+def test_a3_s_ledger_taken_over_gives_the_same_sums_totals_coverage_and_windows(env):
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    source = _put_a3(backup, raw)
+    spans = _spans(raw, now)
+    before = _a3_counts(raw, spans, ROSTER)
+    # The whole history of slot 1: unsplit, hourly and raw, sent and received.
+    assert (before[0].sent, before[0].received) == (1000 + 6 + 18 + 60 + 1110 + 222, 10 + 4 + 8 + 40 + 5 + 7)
+    assert any(not count.complete for count in before) and any(count.complete for count in before)
+
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.span_totals(spans, ROSTER) == before
+    assert ledger.coverage() == tokens.Coverage(
+        raw["scannedAt"], None, 0, raw["historyFrom"], raw["ingestFrom"], raw["modelsFrom"])
+    assert ledger._windows == {ONE: [tokens._Window(*row) for row in raw["windows"][ONE]]}
+    assert ledger.totals(0.0, ROSTER) == {
+        "1": {"sent": 1332, "received": 12, "calls": 2, "prompts": 2, "cache_read": 1200,
+              "uncertain_calls": 0, "uncertain_sent": 0},
+        "2": {"sent": 777, "received": 20, "calls": 2, "prompts": 1, "cache_read": 700,
+              "uncertain_calls": 0, "uncertain_sent": 0},
+    }
+    assert [(p.key, p.account, p.calls, p.sent, p.project) for p in ledger.prompts(0.0, ROSTER)] == [
+        ("s-a:1", "1", 1, 1110, "myproject"), ("s-a:2", "1", 1, 222, "myproject"),
+        ("s-b:1", "2", 2, 777, "other")]
+
+    # The file built in history/ stands on its own, with A3's last save as its time.
+    built = backup / "history" / tokens.CACHE_FILENAME
+    saved = json.loads(built.read_bytes())
+    assert (saved["version"], saved["files"], saved["sessions"], saved["copies"]) == (
+        tokens.CACHE_VERSION, {}, {}, {})
+    assert built.stat().st_mtime_ns == source.stat().st_mtime_ns
+    reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert reloaded.span_totals(spans, ROSTER) == before
+    assert reloaded.coverage() == ledger.coverage()
+
+
+def test_a_dropped_row_moves_the_history_start_to_a3_s_last_save(env):
+    # As A3 marks a loss on its own file: the spans before that save are lower bounds.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    raw["requests"].append(["not", "a", "row"])
+    source = _put_a3(backup, raw)
+    os.utime(source, (now - 3 * H, now - 3 * H))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.coverage().history_from == source.stat().st_mtime > raw["historyFrom"]
+    assert len(ledger._requests) == 4
+
+
+def _transcripts(project, now):
+    """A default-login session and its resume, a subagent of it, and a
+    ``cswap run`` session on account 2, as Claude Code 2.1.331 writes them."""
+    _write(project / "default.jsonl", [
+        _owner("acct-1"), _user(now - 3000, "first"), _reply(now - 2999, "m1", inp=10),
+        _user(now - 2000, "second"), _reply(now - 1999, "m2", inp=20, out=3),
+    ])
+    (project / "default" / "subagents").mkdir(parents=True)
+    _write(project / "default" / "subagents" / "agent-x.jsonl", [
+        _user(now - 1998, "do it"), _reply(now - 1997, "m6", inp=60)])
+    _write(project / "resumed.jsonl", [
+        _owner("acct-1"), _user(now - 3000, "first"), _reply(now - 2999, "m1", inp=10),
+        _user(now - 1000, "third"), _reply(now - 999, "m5", inp=50),
+    ])
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 1500, "run"), _reply(now - 1499, "m3", inp=7)])
+
+
+def _as_a3(raw):
+    """A ledger file of this build in A3's version 4 layout: no sessions or
+    copies, and file entries without the session, start and owner A3 never
+    kept."""
+    a3 = {key: value for key, value in raw.items() if key not in ("sessions", "copies")}
+    a3["version"] = 4
+    a3["files"] = {
+        key: {name: info[name] for name in ("ino", "off", "n", "last", "prev") if name in info}
+        for key, info in raw["files"].items()
+    }
+    return a3
+
+
+def test_a_ledger_taken_over_reads_every_transcript_again_within_budget_and_counts_each_request_once(
+    env, tmp_path, monkeypatch
+):
+    backup, config, project = env
+    now = time.time()
+    _transcripts(project, now)
+    roster = _with_logins()
+    # What this build reads from the transcripts, and the same ledger as A3 keeps it.
+    reference = tokens.Ledger(tmp_path / "reference", config_dir=config)
+    reference.refresh(roster, force=True)
+    assert reference.totals(0.0, roster)["2"]["sent"] == 7  # the run session, by its owner
+    source = _put_a3(backup, _as_a3(json.loads(reference.cache_path.read_bytes())))
+    before = (source.read_bytes(), source.stat().st_mtime_ns)
+    whole = sum(r.sent for r in reference._requests)
+
+    ledger = tokens.Ledger(backup, config_dir=config)
+    # Taken over, credited by time as A3 credits: the run session pays as slot 1.
+    assert ledger.totals(0.0, roster).keys() == {"1"}
+    assert ledger.totals(0.0, roster)["1"]["sent"] == whole
+
+    monkeypatch.setattr(tokens, "READ_CHUNK", 200)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    slices = 0
+    for _ in range(100):
+        ledger = tokens.Ledger(backup, config_dir=config)  # the next command
+        ledger.refresh(roster, deadline=tokens.time.monotonic() + 5, force=True)
+        slices += 1
+        # Every request counted once at each step of the read.
+        assert sum(row["sent"] for row in ledger.totals(0.0, roster).values()) == whole
+        if ledger.coverage().complete:
+            break
+        assert not ledger.coverage().covers(now - 3000)
+    assert slices > 1 and ledger.coverage().complete
+    # Read again, the ledger holds what this build reads from the transcripts.
+    assert ledger.totals(0.0, roster) == reference.totals(0.0, roster)
+    assert sorted(ledger._requests) == sorted(reference._requests)
+    assert ledger._prompts == reference._prompts
+    assert (ledger._sessions, ledger._copies, ledger._files) == (
+        reference._sessions, reference._copies, reference._files)
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("content", [
+    b"not json",
+    b'{"version": 4, "requests": [',
+    b"[4]",
+    json.dumps({"version": 3, "events": [], "hours": {}}).encode(),
+    json.dumps({"version": "4", "requests": []}).encode(),
+    json.dumps({"requests": []}).encode(),
+], ids=["not-json", "cut-short", "a-list", "version-3", "version-as-text", "no-version"])
+def test_an_a3_ledger_that_cannot_be_read_is_set_aside_and_the_ledger_built_from_the_transcripts(
+    env, content, caplog
+):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    source = _put_a3(backup, content)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    [aside] = (backup / "cache").glob("tokens_ledger.fork.json.unusable-*")
+    assert aside.read_bytes() == content and not source.exists()
+    assert "moved aside" in caplog.text
+    assert not (backup / "history" / tokens.CACHE_FILENAME).exists()
+    ledger.refresh(ROSTER, force=True)
+    assert [r.sent for r in ledger._requests] == [42]
+    assert json.loads(ledger.cache_path.read_bytes())["version"] == tokens.CACHE_VERSION
+
+
+def test_an_a3_ledger_of_a_later_version_is_left_alone(env, caplog):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    later = _a3_ledger(now) | {"version": 5}
+    source = _put_a3(backup, later)
+    before = source.read_bytes()
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert "later version" in caplog.text
+    assert source.read_bytes() == before
+    assert not list((backup / "cache").glob("*.unusable-*"))
+    ledger.refresh(ROSTER, force=True)
+    assert [r.sent for r in ledger._requests] == [42]
+
+
+def test_a_second_load_takes_nothing_over_again(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
+    raw = _a3_ledger(now)
+    source = _put_a3(backup, raw)
+    spans = [tokens.Span(ONE, 0.0), tokens.Span(TWO, 0.0)]
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert [count.sent for count in ledger.span_totals(spans, ROSTER)] == [2416, 3377]
+    ledger.refresh(ROSTER, force=True)
+    built = ledger.cache_path
+    after_refresh = (built.read_bytes(), built.stat().st_mtime_ns)
+    # A3's file changes meanwhile; the ledger in history/ is this build's own now.
+    raw["unsplit"][ONE][tokens._hour_key(now - 36 * DAY)] = [9000, 90]
+    _put_a3(backup, raw)
+    again = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert (built.read_bytes(), built.stat().st_mtime_ns) == after_refresh
+    # The request read from the transcript, sent after the switch, is slot 2's.
+    assert [count.sent for count in again.span_totals(spans, ROSTER)] == [2416, 3377 + 42]
+    assert source.exists() and not list((backup / "cache").glob("*.unusable-*"))
+
+
+def test_a_load_whose_takeover_fails_saves_nothing_and_a_later_one_takes_a3_s_over(env, monkeypatch, caplog):
+    # A ledger built from the transcripts meanwhile would keep A3's from ever being taken over.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
+    source = _put_a3(backup, _a3_ledger(now))
+    before = source.read_bytes()
+
+    def disk_full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("claude_swap.fork_adopt.atomic_write_bytes", disk_full)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert not ledger.refresh(ROSTER, force=True)
+    assert not ledger.cache_path.exists() and source.read_bytes() == before
+    assert "A3 token ledger not taken over: OSError" in caplog.text
+    monkeypatch.undo()
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.refresh(ROSTER, force=True)
+    # Slot 1 holds A3's history; the request read from the transcript, sent after the switch, is slot 2's.
+    assert [count.sent for count in ledger.span_totals([tokens.Span(ONE, 0.0), tokens.Span(TWO, 0.0)], ROSTER)] == [
+        2416, 3377 + 42]
+
+
+def test_only_the_default_profile_s_ledger_takes_over_a3_s(env, temp_home):
+    # A3 read the default profile's transcripts; another config home keeps its own.
+    backup, _config, _project = env
+    now = time.time()
+    source = _put_a3(backup, _a3_ledger(now))
+    profile = temp_home / "profile"
+    (profile / "projects" / "p").mkdir(parents=True)
+    _write(profile / "projects" / "p" / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
+    ledger = tokens.Ledger(backup, config_dir=profile, clock=_clock(now))
+    assert ledger._requests == [] and ledger._hours == {}
+    ledger.refresh(ROSTER, force=True)
+    assert [r.sent for r in ledger._requests] == [42]
+    assert not (backup / "history" / tokens.CACHE_FILENAME).exists()
+    assert source.exists()
+
+
+def test_a_held_ledger_lock_leaves_the_takeover_to_a_later_load(env):
+    # The holder is scanning or taking over the ledger itself.
+    backup, config, _project = env
+    now = time.time()
+    _put_a3(backup, _a3_ledger(now))
+    (backup / "history").mkdir()
+    held = FileLock(backup / "history" / tokens.LOCK_FILENAME, timeout=0)
+    assert held.acquire()
+    try:
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+        assert ledger._requests == [] and not ledger.cache_path.exists()
+    finally:
+        held.release()
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert len(ledger._requests) == 4
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_the_ledger_and_readings_taken_over_are_readable_by_this_user_only(env):
+    backup, config, _project = env
+    now = time.time()
+    _put_a3(backup, _a3_ledger(now))
+    _a3_readings(backup)
+    umask = os.umask(0o022)
+    try:
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    finally:
+        os.umask(umask)
+    history = backup / "history"
+    assert stat.S_IMODE(history.stat().st_mode) == 0o700
+    taken = [ledger.cache_path, history / NOVEMBER, history / DECEMBER, history / usage_readings.STATE_FILENAME]
+    assert [stat.S_IMODE(path.stat().st_mode) for path in taken] == [0o600] * 4
+
+
+# -- usage readings -------------------------------------------------------------
+
+
+def _at(text):
+    """A UTC time written in ISO 8601, as Unix time."""
+    return datetime.fromisoformat(text).timestamp()
+
+
+T0 = _at("2026-12-14T09:12:03+00:00")
+NOVEMBER, DECEMBER = "usage-2026-11.jsonl", "usage-2026-12.jsonl"
+
+
+def _reset_reading(reset_at, ts, pct=10.0):
+    """Slot 1's reading taken at ``ts``, its 5-hour window resetting at ``reset_at``."""
+    reset = datetime.fromtimestamp(reset_at, tz=timezone.utc).isoformat()
+    return usage_readings.Reading("1", "one@x", "", {"five_hour": {"pct": pct, "resets_at": reset}}, ts)
+
+
+def _a3_readings(backup, readings=None):
+    """A3's readings folder, rows written by the recorder's own code: by
+    default one reading in November and one in December, then its state, its
+    lock and a file of another kind."""
+    scratch = backup.parent / "a3-recorder"
+    nov = _at("2026-11-20T08:00:00+00:00")
+    for reading in readings or [_reset_reading(nov + 3 * H, nov), _reset_reading(T0 + 2 * H, T0)]:
+        assert usage_readings.record(scratch, [reading], reading.ts) == 1
+    folder = backup / "cache" / "usage_readings"
+    folder.mkdir(parents=True)
+    for path in (scratch / "history").glob("usage-*.jsonl"):
+        (folder / path.name).write_bytes(path.read_bytes())
+    (folder / "state.json").write_bytes((scratch / "history" / usage_readings.STATE_FILENAME).read_bytes())
+    (folder / ".lock").write_bytes(b"")
+    (folder / "notes.txt").write_bytes(b"not a reading")
+    return folder
+
+
+def _listing(folder):
+    return {path.name: path.read_bytes() for path in folder.iterdir()}
+
+
+def test_a3_s_readings_are_copied_into_history_once_and_left_as_they_were(env):
+    backup, config, _project = env
+    folder = _a3_readings(backup)
+    before = _listing(folder)
+    tokens.Ledger(backup, config_dir=config)
+    history = backup / "history"
+    assert (history / NOVEMBER).read_bytes() == before[NOVEMBER]
+    assert (history / DECEMBER).read_bytes() == before[DECEMBER]
+    assert (history / usage_readings.STATE_FILENAME).read_bytes() == before["state.json"]
+    assert not (history / ".lock").exists() and not (history / "notes.txt").exists()
+    assert _listing(folder) == before
+    assert usage_readings.first_row_at(backup) == _at("2026-11-20T08:00:00+00:00")
+    # A3's folder changes meanwhile; the readings in history/ are this build's own now.
+    (folder / DECEMBER).write_bytes(before[DECEMBER] + b'{"ts":"2026-12-14T10:00:00Z"}\n')
+    tokens.Ledger(backup, config_dir=config)
+    assert (history / DECEMBER).read_bytes() == before[DECEMBER]
+
+
+def test_a_recorder_pass_copies_a3_s_readings_before_it_writes(env):
+    backup, _config, _project = env
+    last = _reset_reading(T0 + 3 * H, T0 - 60)
+    folder = _a3_readings(backup, [last])
+    a3_rows = (folder / DECEMBER).read_bytes()
+    # The same reading a minute on is no change from A3's last row: its state came across.
+    assert usage_readings.record(backup, [dataclasses.replace(last, ts=T0)], T0) == 0
+    assert (backup / "history" / DECEMBER).read_bytes() == a3_rows
+    changed = _reset_reading(T0 + 3 * H, T0 + 1, pct=55.0)
+    assert usage_readings.record(backup, [changed], T0 + 1) == 1
+    rows = (backup / "history" / DECEMBER).read_bytes().splitlines()
+    assert rows[:-1] == a3_rows.splitlines() and json.loads(rows[-1])["h5"] == 55
+    assert (folder / DECEMBER).read_bytes() == a3_rows
+
+
+def test_a_pass_that_stopped_partway_is_completed_and_keeps_its_copies(env):
+    backup, config, _project = env
+    folder = _a3_readings(backup)
+    history = backup / "history"
+    history.mkdir()
+    (history / NOVEMBER).write_bytes(b"a copy a stopped pass made\n")
+    tokens.Ledger(backup, config_dir=config)
+    assert (history / NOVEMBER).read_bytes() == b"a copy a stopped pass made\n"
+    assert (history / DECEMBER).read_bytes() == (folder / DECEMBER).read_bytes()
+    assert (history / usage_readings.STATE_FILENAME).read_bytes() == (folder / "state.json").read_bytes()
+
+
+def test_the_fold_places_windows_by_the_resets_a3_recorded(env):
+    backup, config, project = env
+    now = time.time()
+    at = tokens._floor_hour(now - 10 * DAY) + 1234
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1")])
+    _a3_readings(backup, [_reset_reading(at - 1000 + 5 * H, at)])
+    ledger = tokens.ledger_for(backup, config)
+    ledger.clock = _clock(now)
+    ledger.refresh(ROSTER, force=True)
+    [window] = ledger._windows[ONE]
+    assert (window.start, window.source) == (int(at) - 1000, "observed")
