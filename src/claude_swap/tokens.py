@@ -240,6 +240,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from stat import S_ISREG
 from typing import NamedTuple
 
 from claude_swap.fsutil import atomic_write_bytes
@@ -1688,7 +1689,9 @@ class Ledger:
         session, is_subagent)`` for ``*.jsonl`` files modified since
         ``_ingest_from``, and whether the deadline cut the walk short.
         ``os.scandir`` entries carry size and mtime without a second system
-        call on most platforms."""
+        call on most platforms. A link counts as what it leads to, so one
+        that leads to no regular file, which could never be read, is left
+        out like a folder."""
         walked = []
         cut = False
         count = 0
@@ -1713,8 +1716,15 @@ class Ledger:
                             continue
                         if depth < 1 or not entry.name.endswith(".jsonl"):
                             continue
-                        st = entry.stat(follow_symlinks=False)
+                        if entry.is_symlink():
+                            st = os.stat(entry.path)
+                            ino = st.st_ino
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            ino = entry.inode()
                     except OSError:
+                        continue
+                    if not S_ISREG(st.st_mode):
                         continue
                     path = Path(entry.path)
                     is_subagent = depth >= 2
@@ -1722,7 +1732,7 @@ class Ledger:
                         continue
                     key = _file_key(path)
                     file_session = session if is_subagent else path.stem
-                    walked.append((path, key, entry.inode(), st.st_size, st.st_mtime, file_session, is_subagent))
+                    walked.append((path, key, ino, st.st_size, st.st_mtime, file_session, is_subagent))
         except OSError:
             pass
         return walked, cut

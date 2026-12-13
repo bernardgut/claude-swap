@@ -280,6 +280,24 @@ def test_an_unreadable_transcript_counts_as_unread_until_it_can_be_read(env, mon
     assert ledger._hours and ledger.coverage().complete
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+def test_a_link_named_like_a_transcript_is_read_only_when_it_leads_to_one(env):
+    # A dangling link and a link to a folder can never be read, so they do
+    # not hold the figures back; a link to a transcript is read.
+    backup, config, project = env
+    now = time.time()
+    os.symlink(project / "missing.jsonl", project / "dangling.jsonl")
+    (config / "elsewhere").mkdir()
+    os.symlink(config / "elsewhere", project / "folder.jsonl")
+    _write(config / "elsewhere" / "kept.jsonl", [_user(now - 20), _reply(now - 19, "m0", inp=5)])
+    os.symlink(config / "elsewhere" / "kept.jsonl", project / "linked.jsonl")
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    ledger = _ledger(backup, config)
+    coverage = ledger.coverage()
+    assert coverage.complete and coverage.pending_bytes == 0
+    assert [p.sent for p in ledger.prompts()] == [5, 7]
+
+
 def test_subagent_requests_join_the_parent_prompt(env):
     backup, config, project = env
     now = time.time()
