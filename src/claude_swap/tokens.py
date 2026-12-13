@@ -89,27 +89,32 @@ Transcripts of Claude Code 2.1.331 and 2.1.332 carry ``session-owner``
 records naming the ``accountUuid`` and ``organizationUuid`` the session runs
 under; a session without one is credited by time. The owner is set when the
 session starts and is not updated after a switch (in 289 local transcripts
-it never changed within one), so it cannot be used per request. It does
-tell the two kinds of session apart. A session's owner is the latest record
-of its main transcript, so a record copied ahead of a resumed session's own
-would not name it. The caller passes the stored logins
-with the roster (:attr:`Roster.logins`), and an owner names the identity of
-the stored login it matches. A session whose owner's identity was active
-neither when its transcript begins nor when it starts is credited to that
-identity, every request of it, and none of them is *uncertain*. Both times
-are checked because each alone misleads: a resumed or forked transcript
-begins with records copied from an older session, and a default-login
-session can be opened just before a switch and send its first request after
-it. Identities are compared, not slot numbers, so a renumbering changes
-nothing. Strictly this finds a session whose owner differs from the account
-cswap had active, which in practice is a ``cswap run`` one; for a
-default-login session after a ``/login`` cswap did not see, the owner is
-still the better guess. An owner no stored login matches is credited by
-time. Where the roster cannot name the owner's identity (its account was
-removed since, or the roster holds the live slot alone, as ``cswap
-status`` sums with), the session keeps what the last refresh decided for
-it: credited to its owner, so its requests show as ``?`` once that account
-is removed, or by time.
+it never changed within one), so it cannot be used per request. It does tell
+the two kinds of session apart. A session's owner is the record in effect at
+its start (below): the latest one its main transcript holds before that
+request, else the first one after it. So a record copied ahead of a resumed
+session's own would not name it, and a later record would move no request of
+the session. A subagent transcript's record names the session only while its
+main transcript holds none. The caller passes the stored logins with the
+roster (:attr:`Roster.logins`), and an owner names the identity of the
+stored login it matches. A session whose owner's identity was active neither
+when its transcript begins nor when it starts is credited to that identity,
+every request of it, and none of them is *uncertain*. Both times are checked
+because each alone misleads: a resumed or forked transcript begins with
+records copied from an older session, and a default-login session can be
+opened just before a switch and send its first request after it. Identities
+are compared, not slot numbers, so a renumbering changes nothing. Strictly
+this finds a session whose owner differs from the account cswap had active,
+which in practice is a ``cswap run`` one; for a default-login session after
+a ``/login`` cswap did not see, the owner is still the better guess. An
+owner no stored login matches is credited by time. Where the roster cannot
+name the owner's identity (its account was removed since, or the roster
+holds the live slot alone, as ``cswap status`` sums with), the session keeps
+what the last refresh decided for that owner: credited to it, so its
+requests show as ``?`` once that account is removed, or by time. A session
+whose owner changed since, because a record was read or its start moved, is
+decided again by the next roster that names the new owner, and goes by time
+until then.
 
 A session starts at its first request that no other session's transcript
 also holds: a resumed or forked session copies earlier records with their
@@ -769,20 +774,60 @@ def _valid_file(info: object) -> bool:
 
 
 # A stored session's fields (Ledger._sessions).
-_OWNER_ACCOUNT, _OWNER_LOGIN, _PIN, _BEGINS, _FIRST, _OWN = range(6)
+_OWNER_ACCOUNT, _OWNER_LOGIN, _PIN, _BEGINS, _FIRST, _OWN, _OWNERS = range(7)
 
 
 def _valid_session(meta: object) -> bool:
     """Whether a stored session is ``[account hash, login hash, pin, begins,
-    first request, first own request folded]``."""
+    first request, first own request folded, owner records]``."""
     return (
         type(meta) is list
-        and len(meta) == 6
+        and len(meta) == 7
         and all(type(value) in _TEXT_OR_NONE for value in meta[:3])
         and _is_time(meta[_BEGINS])
         and _is_time(meta[_FIRST])
         and (meta[_OWN] is None or _is_time(meta[_OWN]))
+        and type(meta[_OWNERS]) is list
+        and all(_valid_owner_record(record) for record in meta[_OWNERS])
     )
+
+
+def _valid_owner_record(record: object) -> bool:
+    """Whether a stored owner record is ``[send time or None, account hash,
+    login hash]``."""
+    return (
+        type(record) is list
+        and len(record) == 3
+        and (record[0] is None or _is_time(record[0]))
+        and type(record[1]) is str
+        and type(record[2]) in _TEXT_OR_NONE
+    )
+
+
+def _owner_at(records: list[list], start: float) -> tuple[str | None, str | None]:
+    """The owner record in effect at a session's ``start`` (module docstring,
+    "Sessions on their own login"), as ``(account hash, login hash)``.
+
+    ``records`` are ``[placed, account hash, login hash]`` in the order read,
+    ``placed`` being the send time of the first request read after the
+    record in its transcript (None while none is). Of the records placed at
+    or before ``start`` the latest counts, else the first one after it.
+    """
+    in_effect: tuple[float, int] | None = None
+    after: tuple[float, int] | None = None
+    for i, (placed, _account, _login) in enumerate(records):
+        if placed is not None and placed <= start:
+            if in_effect is None or placed >= in_effect[0]:
+                in_effect = (placed, i)
+        else:
+            key = math.inf if placed is None else placed
+            if after is None or key < after[0]:
+                after = (key, i)
+    chosen = in_effect or after
+    if chosen is None:
+        return None, None
+    _placed, account, login = records[chosen[1]]
+    return account, login
 
 
 def _valid_holders(holders: object) -> bool:
@@ -1241,14 +1286,15 @@ class Ledger:
         # Identity tag -> its stored 5-hour windows, oldest first (module
         # docstring, "Past 5-hour windows").
         self._windows: dict[str, list[_Window]] = {}
-        # Session id -> [account hash, login hash, pin, begins, first, own]
-        # (module docstring, "Sessions on their own login"): its owner, the
-        # latest one its main transcript names (None until a record names
-        # one; _record_owner), the identity the last refresh whose roster
-        # named that owner credited it to (None for by time), the earliest
-        # time any of its transcripts begins, its earliest request, and its
-        # earliest request no other session held among those folded. Kept
-        # while any of its transcripts or requests is.
+        # Session id -> [account hash, login hash, pin, begins, first, own,
+        # owners] (module docstring, "Sessions on their own login"): its
+        # owner as last resolved (None until a record names one), the
+        # identity the last refresh whose roster named that owner credited
+        # it to (None for by time), the earliest time any of its transcripts
+        # begins, its earliest request, its earliest request no other session
+        # held among those folded, and the owner records of its main
+        # transcript in the order read (_owner_at). Kept while any of its
+        # transcripts or requests is.
         self._sessions: dict[str, list] = {}
         # Message id -> the other sessions whose transcripts hold that request
         # too, for the requests kept one by one; a resume or a fork copied it.
@@ -1616,6 +1662,10 @@ class Ledger:
                 info = {"ino": ino, "off": 0, "n": 0, "last": None, "prev": None,
                         "s": session, "first": None, "owner": None}
                 self._files[key] = info
+                meta = None if is_subagent else self._sessions.get(session)
+                if meta is not None and meta[_OWNERS] and meta[_OWNERS][-1][0] is None:
+                    # Its records not placed yet are read again with it.
+                    meta[_OWNERS] = [record for record in meta[_OWNERS] if record[0] is not None]
             if size <= info["off"]:
                 continue
             if stopped:
@@ -1827,10 +1877,11 @@ class Ledger:
         """Note which login this transcript says it runs under, as hashes.
 
         The file remembers its latest owner record, for a session whose
-        first request is read there to take (:meth:`_note_session`). A
-        session takes each record of its main transcript as it is read, so
-        its owner is the latest one there, not one copied ahead of it; a
-        subagent's record names it only while no other has.
+        first request is read there to take (:meth:`_note_session`). A record
+        of a session's main transcript joins the session's records unless it
+        repeats the one before it, and is placed at the next request read
+        there (:meth:`_place_owners`); a subagent's record names the session
+        only while no other has.
         """
         account = record.get("accountUuid")
         if not isinstance(account, str) or not account:
@@ -1839,10 +1890,31 @@ class Ledger:
         owner = [_login_hash(account), _login_hash(account, org) if isinstance(org, str) and org else None]
         info["owner"] = owner
         meta = self._sessions.get(session)
-        if meta is not None and (not is_subagent or meta[_OWNER_ACCOUNT] is None):
-            meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN] = owner
+        if meta is None:
+            return
+        if is_subagent:
+            if not meta[_OWNERS] and meta[_OWNER_ACCOUNT] is None:
+                meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN] = owner
+        elif not meta[_OWNERS] or meta[_OWNERS][-1][1:] != owner:
+            meta[_OWNERS].append([None, *owner])
 
-    def _note_session(self, session: str, info: dict, sent_ts: float) -> None:
+    def _place_owners(self, session: str, sent_ts: float) -> None:
+        """Place the owner records a session's main transcript held since its
+        last request read there at this request's send time, the first one
+        they are in effect at. A record placed again, as when a transcript is
+        read again, is kept once."""
+        meta = self._sessions.get(session)
+        if meta is None or not meta[_OWNERS] or meta[_OWNERS][-1][0] is not None:
+            return
+        placed: list[list] = []
+        for record in meta[_OWNERS]:
+            if record[0] is None:
+                record = [sent_ts, *record[1:]]
+            if record not in placed:
+                placed.append(record)
+        meta[_OWNERS] = placed
+
+    def _note_session(self, session: str, info: dict, sent_ts: float, is_subagent: bool) -> None:
         """Make or update the entry of the session a request was read in: the
         owner its file had named by then, the earliest time any of its
         transcripts begins, and its earliest request, a copy or not (module
@@ -1852,8 +1924,10 @@ class Ledger:
             begins = sent_ts
         meta = self._sessions.get(session)
         if meta is None:
-            owner = info.get("owner") or [None, None]
-            self._sessions[session] = [owner[0], owner[1], None, begins, sent_ts, None]
+            owner = info.get("owner")
+            records = [[sent_ts, *owner]] if owner is not None and not is_subagent else []
+            owner = owner or [None, None]
+            self._sessions[session] = [owner[0], owner[1], None, begins, sent_ts, None, records]
             return
         meta[_BEGINS] = min(meta[_BEGINS], begins)
         meta[_FIRST] = min(meta[_FIRST], sent_ts)
@@ -1911,9 +1985,11 @@ class Ledger:
             sent_ts = trigger_ts
         else:
             sent_ts = ts
+        if not is_subagent:
+            self._place_owners(session, sent_ts)
         if sent_ts < self._ingest_from:
             return  # already folded, or before the history floor
-        self._note_session(session, info, sent_ts)
+        self._note_session(session, info, sent_ts, is_subagent)
 
         if is_subagent:
             # A subagent's file has no prompts of its own. Charge its
@@ -2166,25 +2242,44 @@ class Ledger:
         to, and the sessions' starts when any was needed (module docstring,
         "Sessions on their own login").
 
-        A session whose owner names a stored login of an identity in
-        ``roster`` is credited to it when that identity was active neither
-        when the session's transcripts begin nor when it starts. Any other
-        session keeps the decision recorded at the last refresh whose roster
-        named its owner; ``record`` records the decisions made here in the
+        A session's owner is the record in effect at its start
+        (:func:`_owner_at`). A session whose owner names a stored login of an
+        identity in ``roster`` is credited to it when that identity was
+        active neither when the session's transcripts begin nor when it
+        starts. Any other session keeps the decision recorded at the last
+        refresh whose roster named its owner, unless its owner changed since.
+        ``record`` records the owners and the decisions made here in the
         sessions' entries.
         """
         logins = _Logins(roster.logins)
         tags = roster.tags()
+        starts: dict[str, float] | None = None
         owners: dict[str, str] = {}
         pinned: dict[str, str] = {}
         for session, meta in tuple(sessions.items()):
-            slot = logins.slot(meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN])
+            records = meta[_OWNERS]
+            if len(records) > 1:
+                # Which record is in effect depends on where the session starts.
+                if starts is None:
+                    starts = self._session_starts(sessions)
+                owner = _owner_at(records, starts[session])
+            elif records:
+                owner = (records[0][1], records[0][2])
+            else:
+                owner = (meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN])
+            decided = meta[_PIN]
+            if owner != (meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN]):
+                decided = None  # made for another owner
+                if record:
+                    meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN], meta[_PIN] = owner[0], owner[1], None
+            slot = logins.slot(*owner)
             tag = tags.get(slot) if slot is not None else None
             if tag is not None:
                 owners[session] = tag
-            elif meta[_PIN] is not None:
-                pinned[session] = meta[_PIN]
-        starts = self._session_starts(sessions) if owners or pinned else {}
+            elif decided is not None:
+                pinned[session] = decided
+        if starts is None:
+            starts = self._session_starts(sessions) if owners or pinned else {}
         for session, tag in owners.items():
             meta = sessions[session]
             own_login = timeline.at(meta[_BEGINS]) != tag and timeline.at(starts[session]) != tag

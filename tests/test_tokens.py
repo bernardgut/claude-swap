@@ -1326,9 +1326,10 @@ def test_a_damaged_session_entry_is_rebuilt_from_its_transcript(env):
     lambda raw: raw["sessions"]["b-run"].__setitem__(3, "x"),
     lambda raw: raw["sessions"]["b-run"].__setitem__(1, ["x"]),
     lambda raw: raw["sessions"]["b-run"].__setitem__(5, "x"),
+    lambda raw: raw["sessions"]["b-run"].__setitem__(6, [["x", "a", None]]),
     lambda raw: raw.update(sessions=["oops"]),
     lambda raw: raw.update(copies=["oops"]),
-], ids=["begins", "login", "own", "sessions", "copies"])
+], ids=["begins", "login", "own", "owner-records", "sessions", "copies"])
 def test_a_damaged_session_or_copy_of_a_saved_ledger_is_read_again(env, damage, caplog):
     # The `cswap run 2` session b-run, resumed on the default login by a-new,
     # with a switch logged, so that a damaged time or owner would reach the
@@ -1590,10 +1591,10 @@ def test_an_owner_record_after_the_first_request_still_counts(env):
 
 
 @pytest.mark.parametrize("copy_read_first", [True, False], ids=["copy-read-first", "original-read-first"])
-def test_a_session_runs_under_the_latest_owner_record_of_its_transcript(env, copy_read_first):
+def test_a_session_runs_under_the_owner_record_in_effect_at_its_start(env, copy_read_first):
     # A default-login resume of a `cswap run 2` session whose transcript
-    # carries the original's owner record ahead of its own: the resume runs
-    # under its own, account 1, and the copy stays with account 2.
+    # carries the original's owner record ahead of its own: the resume starts
+    # at r2, under its own record, account 1, and the copy stays with account 2.
     backup, config, project = env
     base = time.time() - 5000
     _write(project / "a-run.jsonl", [_owner("acct-2"), _user(base + 100), _reply(base + 101, "r1")])
@@ -1603,6 +1604,121 @@ def test_a_session_runs_under_the_latest_owner_record_of_its_transcript(env, cop
     roster = _with_logins()
     totals = _ledger(backup, config, roster).totals(0, roster)
     assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 1, "1": 1}
+
+
+@pytest.mark.parametrize("reads", [1, 2], ids=["one-read", "a-read-before-the-switch"])
+def test_a_later_owner_record_moves_no_request_of_the_session(env, reads):
+    # A default-login session on account 1 sends m1 and m2. After a switch to
+    # 2 its transcript holds a record naming account 2, and it sends m3. The
+    # record in effect at its start names account 1, active then, so the
+    # session goes by time.
+    backup, config, project = env
+    base = time.time() - 1000
+    head = [_owner("acct-1"), _user(base + 100), _reply(base + 101, "m1"),
+            _user(base + 200), _reply(base + 201, "m2")]
+    tail = [_owner("acct-2"), _user(base + 400), _reply(base + 401, "m3")]
+    roster = _with_logins(active="2")
+    if reads == 2:
+        _write(project / "s.jsonl", head)
+        ledger = _ledger(backup, config, _with_logins())
+        assert {slot: row["calls"] for slot, row in ledger.totals(0).items()} == {"1": 2}
+        _write(project / "s.jsonl", tail, mode="a")
+    else:
+        _write(project / "s.jsonl", head + tail)
+        ledger = tokens.Ledger(backup, config_dir=config)
+    _log_switches(backup, (base + 300, "1", "2"))
+    ledger.refresh(roster, force=True)
+    assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"1": 2, "2": 1}
+
+
+def test_an_owner_record_of_a_login_no_slot_stores_reads_the_same_in_one_refresh_or_two(env):
+    # A `cswap run 2` session sends m1; its transcript then names a login no
+    # slot stores and sends m2. The record in effect at its start names
+    # account 2, so both requests are account 2's however the reads fall.
+    backup, config, project = env
+    base = time.time() - 1000
+    head = [_owner("acct-2"), _user(base + 100), _reply(base + 101, "m1")]
+    tail = [_owner("acct-9"), _user(base + 200), _reply(base + 201, "m2")]
+    roster = _with_logins()
+    whole, stepwise = backup / "whole", backup / "stepwise"
+    whole.mkdir()
+    stepwise.mkdir()
+    _write(project / "s.jsonl", head)
+    two = _ledger(stepwise, config, roster)
+    _write(project / "s.jsonl", tail, mode="a")
+    two.refresh(roster, force=True)
+    one = _ledger(whole, config, roster)
+    calls = [{slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} for ledger in (one, two)]
+    assert calls == [{"2": 2}, {"2": 2}]
+
+
+def test_a_session_whose_owner_changes_is_decided_again(env):
+    # Read before the original's transcript is listed, the resume b-new
+    # starts at r1, under the copied record of account 2, and is credited to
+    # it. Once a-run is read, r1 is a copy and b-new starts at r2, under its
+    # own record, a login no slot stores: the decision made for account 2 is
+    # dropped and r2 goes by time, as a single read gives.
+    backup, config, project = env
+    base = time.time() - 5000
+    copied = [_user(base + 100), _reply(base + 101, "r1")]
+    roster = _with_logins()
+    whole, stepwise = backup / "whole", backup / "stepwise"
+    whole.mkdir()
+    stepwise.mkdir()
+    _write(project / "b-new.jsonl", [_owner("acct-2"), *copied, _owner("acct-9"),
+                                     _user(base + 2000), _reply(base + 2001, "r2")])
+    two = _ledger(stepwise, config, roster)
+    assert {slot: row["calls"] for slot, row in two.totals(0, roster).items()} == {"2": 2}
+    _write(project / "a-run.jsonl", [_owner("acct-2"), *copied])
+    two.refresh(roster, force=True)
+    one = _ledger(whole, config, roster)
+    calls = [{slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} for ledger in (one, two)]
+    assert calls == [{"2": 1, "1": 1}, {"2": 1, "1": 1}]
+
+
+def test_a_transcript_read_again_from_its_start_places_each_owner_record_where_it_was(env):
+    # A record that repeats the one before it adds nothing, and the last one
+    # waits for a request to follow it. Read again from the start, as after
+    # a lost file entry, the records are placed as the first read placed
+    # them, each once.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_owner("acct-1"), _user(now - 30), _reply(now - 29, "m1"),
+                                 _owner("acct-1"), _user(now - 20), _reply(now - 19, "m2"), _owner("acct-2")])
+    roster = _with_logins()
+    records = _ledger(backup, config, roster)._sessions["s"][tokens._OWNERS]
+    assert [record[0] for record in records] == [pytest.approx(now - 30, abs=0.01), None]
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text())
+    raw["files"] = {}
+    cache.write_text(json.dumps(raw))
+    again = _ledger(backup, config, roster)
+    assert again._sessions["s"][tokens._OWNERS] == records
+    assert set(again.totals(0, roster)) == {"1"}
+
+
+def test_a_resume_read_again_once_its_copy_is_folded_stays_under_its_own_record(env):
+    # The `cswap run 2` session a-old sent r1 nine days ago. Its default-login
+    # resume b-new holds the copy under the copied record, then its own
+    # record, account 1, and r2. Read again from the start once r1 is folded,
+    # each record of b-new is placed where it was, and r2 goes by time.
+    backup, config, project = env
+    now = time.time()
+    copied = [_user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "r1")]
+    _write(project / "a-old.jsonl", [_owner("acct-2"), *copied])
+    _write(project / "b-new.jsonl", [_owner("acct-2"), *copied, _owner("acct-1"),
+                                     _user(now - 10), _reply(now - 9, "r2")])
+    roster = _with_logins()
+    ledger = _ledger(backup, config, roster, clock=_clock(now))
+    assert [r.msg_id for r in ledger._requests] == ["r2"]
+    assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"1": 1}
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text())
+    raw["files"] = {}
+    cache.write_text(json.dumps(raw))
+    again = _ledger(backup, config, roster, clock=_clock(now))
+    assert again._sessions["b-new"][tokens._OWNERS] == ledger._sessions["b-new"][tokens._OWNERS]
+    assert {slot: row["calls"] for slot, row in again.totals(0, roster).items()} == {"1": 1}
 
 
 def test_an_owner_record_in_a_subagent_transcript_does_not_override_the_session_s(env):
