@@ -983,8 +983,8 @@ def test_a_plain_add_makes_the_added_account_the_one_that_pays(env):
 
 
 @pytest.mark.parametrize("org", [" (org: personal)", ""])
-def test_a_plain_add_counts_also_where_an_older_ledger_stored_it_as_a_renumbering(env, org):
-    # Without the organization (lines logged before cswap wrote it) the
+def test_a_plain_add_counts_where_a_carried_over_ledger_holds_it_as_a_renumbering(env, org):
+    # Without the organization, as cswap before 0.6.0 logged the line, the
     # identity comes from the slot, so the stored event must not be replayed.
     backup, config, project = env
     base = time.time() - 1000
@@ -2687,8 +2687,8 @@ def test_the_ledger_of_the_1_6_0_release_is_never_opened_and_stays_byte_identica
 
 
 def _hours_ledger(now):
-    """A version 3 ledger with account events and hourly sums: a request of
-    5,000 tokens and an hourly sum of 7,000 that no transcript here holds."""
+    """A ledger with account events and hourly sums: a request of 5,000
+    tokens and an hourly sum of 7,000 that no transcript here holds."""
     hour = tokens._hour_key(now - 20 * DAY)
     return {"version": 3, "scannedAt": now - 60, "ingestFrom": tokens._floor_hour(now - 8 * DAY),
             "historyFrom": tokens._floor_hour(now - 40 * DAY), "pendingUntil": None, "pendingBytes": 0,
@@ -2696,7 +2696,7 @@ def _hours_ledger(now):
             "requests": [[now - 9, now - 10, "gone", None, "claude-opus-5-5", "m-gone", 5000, 0, 0, 1]]}
 
 
-@pytest.mark.parametrize("held", [_released_ledger, _hours_ledger], ids=["released", "version-3"])
+@pytest.mark.parametrize("held", [_released_ledger, _hours_ledger], ids=["released", "events-and-hours"])
 def test_a_first_run_builds_the_ledger_from_the_transcripts_alone(env, monkeypatch, held):
     # Without history/tokens.json, the runs read the transcripts within their
     # budget, each going on where the last one stopped, back to Claude Code's

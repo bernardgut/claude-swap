@@ -1095,8 +1095,9 @@ def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
     band: list[float] = []
     before: str | None = None
     saw_switch = False
-    # A stored ledger can hold a plain add's line as an ``add`` event; the
-    # ``addlive`` event read from the same line replaces it.
+    # A ledger carried over from another layout can hold a plain add's line
+    # as an ``add`` event; the ``addlive`` event read from the same line
+    # replaces it, so the add is replayed once.
     live_adds = {(ev.stamp, ev.a) for ev in events if ev.kind == "addlive"}
     for ev in sorted(events, key=lambda e: e.ts, reverse=True):
         if ev.kind == "add" and (ev.stamp, ev.a) in live_adds:
@@ -1653,10 +1654,11 @@ class Ledger:
         """Every transcript worth reading: ``(path, key, ino, size, mtime,
         session, is_subagent)`` for ``*.jsonl`` files modified since
         ``_ingest_from``, and whether the deadline cut the walk short.
-        ``os.scandir`` entries carry size and mtime without a second system
-        call on most platforms. A link counts as what it leads to, so one
-        that leads to no regular file, which could never be read, is left
-        out like a folder."""
+        Each transcript costs one system call besides the listing: on
+        Windows an ``os.scandir`` entry carries size and mtime and
+        ``inode()`` makes the call, elsewhere ``stat()`` does. A link
+        counts as what it leads to, so one that leads to no regular file,
+        which could never be read, is left out like a folder."""
         walked = []
         cut = False
         count = 0
