@@ -17010,7 +17010,8 @@ class TestTokenFigures:
     ):
         now = time.time()
         self._transcript(temp_home, now)
-        switcher = self._switcher(sample_sequence_data, now, show=False)
+        switcher = self._switcher(sample_sequence_data, now)
+        set_setting(switcher.backup_dir, "tokens.show", "false")
         totals, prompts, _coverage = switcher.token_report(now - 3600)
         assert (totals["2"]["sent"], totals["2"]["received"]) == (2100, 30)
         assert [prompt.sent for prompt in prompts] == [2100]
