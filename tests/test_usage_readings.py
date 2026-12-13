@@ -113,7 +113,7 @@ def test_a_first_reading_writes_one_row_in_the_documented_shape(root):
     assert TAG == roster.tags()["8"]
     directory = _dir(root)
     assert sorted(p.name for p in directory.iterdir()) == [
-        ".usage.lock", "usage-2026-12.jsonl", "usage-state.json",
+        ".usage-readings.lock", "usage-2026-12.jsonl", "usage-state.json",
     ]
     if sys.platform != "win32":
         assert stat.S_IMODE(_month(root).stat().st_mode) == 0o600
@@ -257,7 +257,7 @@ def test_rows_carry_no_email_or_organization(root):
     assert usage_readings.record(root, later, T0 + HEARTBEAT_S) == 2
 
     files = list(_dir(root).iterdir())
-    assert {p.name for p in files} == {".usage.lock", "usage-state.json", "usage-2026-12.jsonl"}
+    assert {p.name for p in files} == {".usage-readings.lock", "usage-state.json", "usage-2026-12.jsonl"}
     for path in files:
         content = path.read_bytes()
         for secret in (b"@", b"alice", b"bob", b"example.com", b"made-up-org"):

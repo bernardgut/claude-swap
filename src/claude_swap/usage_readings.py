@@ -19,7 +19,8 @@ the backup root may wipe:
   hourly token sums keep.
 * ``usage-state.json`` holds each account's last row, which the next reading
   is compared with. Losing it costs one extra row per account.
-* ``.usage.lock`` is the writers' lock.
+* ``.usage-readings.lock`` is the writers' lock, named apart from the
+  usage store's ``cache/.usage.lock``.
 
 A row is one JSON object per line, keys in this order::
 
@@ -70,8 +71,8 @@ Best effort
 -----------
 Recording never raises: an error is logged, as a warning at most once per
 :data:`_WARN_EVERY_S`, and costs that pass's rows; a reading whose time or
-identity cannot be spelled costs only its own. ``.usage.lock`` is a leaf
-lock, never held together with another and waited for at most
+identity cannot be spelled costs only its own. ``.usage-readings.lock``
+is a leaf lock, never held together with another and waited for at most
 :data:`LOCK_TIMEOUT_S`; a pass that finds it held writes nothing, and the
 change is written by a later pass. Rows are appended before
 ``usage-state.json`` is replaced, and both reach the disk, so a crash in
@@ -110,7 +111,7 @@ _logger = logging.getLogger("claude-swap")
 # Each account's last row, which the next reading is compared with.
 STATE_FILENAME = "usage-state.json"
 # The writers' lock; readers take none.
-LOCK_FILENAME = ".usage.lock"
+LOCK_FILENAME = ".usage-readings.lock"
 # A state file of another version reads as empty, costing one row per account.
 STATE_VERSION = 1
 # An unchanged reading is rewritten this often; a longer gap means nobody read it.
