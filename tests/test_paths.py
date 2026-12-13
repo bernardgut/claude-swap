@@ -87,6 +87,21 @@ def _two_filesystems(monkeypatch: pytest.MonkeyPatch, *roots: Path) -> None:
     monkeypatch.setattr(os, "rename", cross_device_rename)
 
 
+def _copying_history_with(monkeypatch: pytest.MonkeyPatch, history: Path, copy_function) -> None:
+    """Make a copy of ``history`` copy each file through ``copy_function``,
+    which ``shutil.copytree`` calls on every platform. On Windows,
+    ``shutil.copy2`` of Python 3.12 and later copies through
+    ``_winapi.CopyFile2`` and never calls ``shutil.copyfile``."""
+    copytree = shutil.copytree
+
+    def copytree_through(src, dst, *args, **kwargs):
+        if Path(src) == history:
+            kwargs["copy_function"] = copy_function
+        return copytree(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", copytree_through)
+
+
 class TestGetClaudeConfigHome:
     def test_default_is_dot_claude_in_home(self, isolated_home: Path):
         assert get_claude_config_home() == isolated_home / ".claude"
@@ -496,17 +511,16 @@ class TestMigrateLegacyBackupDir:
         (target / "claude-swap.log").write_text("noise")
         saved = _fill_history(target, isolated_home)
         _two_filesystems(monkeypatch, target, legacy)
-        copyfile = shutil.copyfile
         copied: list[str] = []
 
         def full_after_one_file(src, dst, *args, **kwargs):
             if copied:
                 raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
             copied.append(str(dst))
-            return copyfile(src, dst, *args, **kwargs)
+            return shutil.copy2(src, dst, *args, **kwargs)
 
         with monkeypatch.context() as full:
-            full.setattr(shutil, "copyfile", full_after_one_file)
+            _copying_history_with(full, target / "history", full_after_one_file)
             with pytest.raises(MigrationError, match="failed"):
                 migrate_legacy_backup_dir(target)
         assert len(copied) == 1 and _history_files(target) == saved
