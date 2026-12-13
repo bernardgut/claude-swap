@@ -16924,6 +16924,28 @@ class TestTokenFigures:
         assert status["active"]["tokens"]["period"]["sent"] == 2000
         assert [row["tokens"]["period"]["sent"] for row in listed["accounts"]] == [2000, 300]
 
+    def test_stored_logins(self):
+        from claude_swap.switcher import _stored_logins
+
+        data = {"accounts": {
+            "1": {"uuid": "acct-1", "organizationUuid": "org-1"},
+            "2": {"uuid": "acct-2"},
+            "3": {"uuid": ""},
+            "4": "not a record",
+            5: {"uuid": "acct-5", "organizationUuid": None},
+        }}
+        assert _stored_logins(data) == {
+            ("acct-1", "org-1"): "1", ("acct-2", ""): "2", ("acct-5", ""): "5",
+        }
+
+    def test_a_roster_whose_logins_cannot_be_read_credits_every_session_by_the_log(
+        self, temp_home: Path
+    ):
+        switcher = ClaudeAccountSwitcher()
+        with patch.object(switcher, "_get_sequence_data", side_effect=ConfigError("torn")):
+            roster = switcher.token_roster([(1, "one@example.com", "", "", True, "", "")])
+        assert roster.active == "1" and roster.logins == {}
+
     def test_the_setting_turns_the_figures_off_and_reads_nothing(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
