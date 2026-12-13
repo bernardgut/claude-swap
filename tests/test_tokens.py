@@ -1328,9 +1328,12 @@ def test_a_damaged_session_entry_is_rebuilt_from_its_transcript(env):
     lambda raw: raw["sessions"]["b-run"].__setitem__(1, ["x"]),
     lambda raw: raw["sessions"]["b-run"].__setitem__(5, "x"),
     lambda raw: raw["sessions"]["b-run"].__setitem__(6, [["x", "a", None]]),
+    lambda raw: raw["sessions"]["b-run"][6][0].__setitem__(slice(1, 3), [5, None]),
+    lambda raw: raw["sessions"]["b-run"][6][0].__setitem__(slice(1, 3), [["x"], None]),
     lambda raw: raw.update(sessions=["oops"]),
     lambda raw: raw.update(copies=["oops"]),
-], ids=["begins", "login", "own", "owner-records", "sessions", "copies"])
+], ids=["begins", "login", "own", "owner-records", "owner-account-number", "owner-account-list",
+        "sessions", "copies"])
 def test_a_damaged_session_or_copy_of_a_saved_ledger_is_read_again(env, damage, caplog):
     # The `cswap run 2` session b-run, resumed on the default login by a-new,
     # with a switch logged, so that a damaged time or owner would reach the
@@ -1350,6 +1353,24 @@ def test_a_damaged_session_or_copy_of_a_saved_ledger_is_read_again(env, damage, 
     cache.write_text(json.dumps(raw))
     totals = _ledger(backup, config, roster).totals(0, roster)
     assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 1, "1": 1}
+    assert "refresh failed" not in caplog.text
+
+
+def test_a_session_entry_without_its_owner_records_is_read_again_from_its_transcript(env, caplog):
+    # An entry of six fields lacks the owner records: it is dropped, and the
+    # transcript, read again from its start, gives the session its records.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
+    roster = _with_logins()
+    records = _ledger(backup, config, roster)._sessions["run"][tokens._OWNERS]
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text())
+    raw["sessions"]["run"] = raw["sessions"]["run"][:6]
+    cache.write_text(json.dumps(raw))
+    ledger = _ledger(backup, config, roster)
+    assert ledger._sessions["run"][tokens._OWNERS] == records and len(records) == 1
+    assert set(ledger.totals(0, roster)) == {"2"}
     assert "refresh failed" not in caplog.text
 
 
@@ -1632,6 +1653,36 @@ def test_a_later_owner_record_moves_no_request_of_the_session(env, reads):
     assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"1": 2, "2": 1}
 
 
+def test_of_owner_records_placed_at_one_request_the_last_read_is_in_effect(env):
+    # b-new, a default-login resume of a-old, holds the copy r1, then three
+    # records before its own first request r2, the last naming account 1
+    # again. That one is in effect at its start, so b-new goes by time.
+    backup, config, project = env
+    base = time.time() - 5000
+    copied = [_user(base + 100), _reply(base + 101, "r1")]
+    _write(project / "a-old.jsonl", [_owner("acct-1"), *copied])
+    _write(project / "b-new.jsonl", [_owner("acct-1"), *copied, _owner("acct-2"), _owner("acct-1"),
+                                     _user(base + 2000), _reply(base + 2001, "r2")])
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"1": 2}
+
+
+def test_a_session_with_no_owner_record_before_its_start_runs_under_the_first_one_after_it(env):
+    # Both records follow m1, so none is in effect at the session's start,
+    # and the first one read after it counts, as the 1.6.0 release takes the
+    # first record read once a session has an entry: account 2, for all
+    # three requests.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 30), _reply(now - 29, "m1"), _owner("acct-2"),
+                                 _user(now - 20), _reply(now - 19, "m2"), _owner("acct-1"),
+                                 _user(now - 10), _reply(now - 9, "m3")])
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 3}
+
+
 def test_an_owner_record_of_a_login_no_slot_stores_reads_the_same_in_one_refresh_or_two(env):
     # A `cswap run 2` session sends m1; its transcript then names a login no
     # slot stores and sends m2. The record in effect at its start names
@@ -1799,6 +1850,20 @@ def test_a_subagent_of_a_run_session_is_credited_with_it(env):
     roster = _with_logins()
     totals = _ledger(backup, config, roster).totals(0, roster)
     assert set(totals) == {"2"} and totals["2"]["calls"] == 2
+
+
+def test_a_subagent_transcript_read_with_its_session_keeps_the_owner_record_the_main_one_ends_with(env):
+    # The main transcript names its owner only after its first request, and
+    # the subagent's transcript is new in the same refresh.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_user(now - 20), _reply(now - 19, "m1"), _owner("acct-2")])
+    sub = project / "run" / "subagents"
+    sub.mkdir(parents=True)
+    _write(sub / "agent-1.jsonl", [_user(now - 15, "do x"), _reply(now - 14, "m2")])
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 2}
 
 
 def test_a_session_with_an_owner_but_no_request_pins_nothing(env):
