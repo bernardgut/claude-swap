@@ -22,7 +22,6 @@ from datetime import datetime
 from typing import Literal
 
 from claude_swap import oauth, pace
-from claude_swap.tokens import human
 
 RowKind = Literal["spend", "window", "passed", "rejected"]
 
@@ -184,6 +183,9 @@ def token_cell_text(cell: TokenCell) -> str:
     ↓≥ 3.4k`` for a lower bound; blanks for a row without a figure."""
     if cell.sent is None or cell.received is None:
         return " " * TOKEN_CELL_WIDTH
+    # Imported here, so a view without the figures (tokens.show off) never loads tokens.py.
+    from claude_swap.tokens import human
+
     mark = " " if cell.complete else LOWER_BOUND_MARK
     return f"↑{mark}{human(cell.sent):>6} ↓{mark}{human(cell.received):>6}"
 

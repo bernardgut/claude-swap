@@ -93,8 +93,6 @@ from claude_swap.printer import (
     warning,
     yellowed,
 )
-from claude_swap import token_windows
-from claude_swap import tokens as token_ledger
 from claude_swap.usage_rows import (
     LOWER_BOUND_MARK,
     TOKEN_CELL_WIDTH,
@@ -125,6 +123,9 @@ from claude_swap.settings import (
 )
 if TYPE_CHECKING:
     from claude_swap.list_view import BarLayout
+    # Imported at run time only where the token figures are on (tokens.show).
+    from claude_swap import token_windows
+    from claude_swap import tokens as token_ledger
     from claude_swap.token_windows import AccountTokens
 
 from claude_swap.usage_store import (
@@ -454,8 +455,10 @@ def _local_day(ts: float) -> str:
 
 def _figure_text(figure: token_windows.Figure) -> str:
     """``"↑9.8G ↓41.2M"``, with ``≥`` on each number of a lower bound."""
+    from claude_swap.tokens import human
+
     mark = "" if figure.complete else LOWER_BOUND_MARK
-    return f"↑{mark}{token_ledger.human(figure.sent)} ↓{mark}{token_ledger.human(figure.received)}"
+    return f"↑{mark}{human(figure.sent)} ↓{mark}{human(figure.received)}"
 
 
 def _period_figures(account_tokens: AccountTokens | None) -> tuple[str, str] | None:
@@ -476,6 +479,8 @@ def _previous_figures(
     """
     if account_tokens is None or account_tokens.previous is None or coverage is None:
         return None
+    from claude_swap import token_windows
+
     if not token_windows.shows_previous(account_tokens.previous, coverage.history_from):
         return None
     return _figure_text(account_tokens.previous)
@@ -533,6 +538,8 @@ def _token_notes(view: TokenView | None) -> list[str]:
     coverage = view.coverage
     if coverage is None:
         return []
+    from claude_swap import token_windows
+
     notes = []
     if not coverage.complete:
         back_to = (
@@ -7891,6 +7898,8 @@ class ClaudeAccountSwitcher:
         sequence data, else all from the sequence data (``data``, read if not
         given) with ``active`` or the live login's slot. Touches no credential.
         """
+        from claude_swap import tokens as token_ledger
+
         if accounts_info is not None:
             slots = {
                 str(num): subscription.identity_key(email, org_uuid or "")
@@ -7916,22 +7925,29 @@ class ClaudeAccountSwitcher:
         return token_ledger.Roster(slots, str(active) if active is not None else None, _stored_logins(data))
 
     def _start_token_scan(
-        self, roster: token_ledger.Roster
+        self,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]] | None = None,
+        data: dict | None = None,
+        active: str | None = None,
     ) -> token_ledger.Refresh | TokenView | None:
-        """Start reading the transcripts in a thread while usage is collected.
+        """Start reading the transcripts in a thread while usage is collected,
+        crediting by the :meth:`token_roster` of the same arguments.
         None when this switcher has no budget origin (the menu bar, the TUI
         and ``cswap auto`` read no transcripts), when the figures are off
         (``tokens.show``) or when Claude Code has no transcripts here, so such
-        a run pays nothing; a failed :class:`TokenView`, which
-        :meth:`_token_counts` passes on, when the read could not start, so the
-        view goes on with one note. The ledger's paths are resolved here, on
-        the calling thread."""
+        a run pays nothing, and with the figures off loads no token module;
+        a failed :class:`TokenView`, which :meth:`_token_counts` passes on,
+        when the read could not start, so the view goes on with one note.
+        The ledger's paths are resolved here, on the calling thread."""
         if self._token_budget_from is None:
             return None
         if not load_token_settings(self.backup_dir).show:
             return None
+        from claude_swap import tokens as token_ledger
+
         if not token_ledger.transcripts_present():
             return None
+        roster = self.token_roster(accounts_info, data, active)
         try:
             ledger = token_ledger.ledger_for(self.backup_dir)
             return token_ledger.start_refresh(
@@ -7955,6 +7971,8 @@ class ClaudeAccountSwitcher:
         ledger. Never raises: a failure shows one note and no figures."""
         if refresh is None or isinstance(refresh, TokenView):
             return refresh
+        from claude_swap import token_windows
+
         try:
             if not refresh.wait(refresh.deadline + _TOKEN_WAIT_SLACK_S - time.monotonic()):
                 refresh.cancel()
@@ -8012,6 +8030,8 @@ class ClaudeAccountSwitcher:
         bounded refresh (the budget counted from this command's start, or
         from this call for a switcher given no origin), then the ledger's own
         views. Credits by the sequence data's roster."""
+        from claude_swap import tokens as token_ledger
+
         origin = self._token_budget_from
         if origin is None:
             origin = time.monotonic()
@@ -8122,7 +8142,7 @@ class ClaudeAccountSwitcher:
             return None
 
         accounts_info = self._build_accounts_info()
-        refresh = self._start_token_scan(self.token_roster(accounts_info))
+        refresh = self._start_token_scan(accounts_info)
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
         tokens = self._token_counts(refresh, accounts_info, entries, plans)
@@ -8359,7 +8379,7 @@ class ClaudeAccountSwitcher:
         org_name = acct.get("organizationName", "") or ""
         org_uuid = acct.get("organizationUuid", "") or ""
         alias = acct.get("alias", "") or ""
-        refresh = self._start_token_scan(self.token_roster(data=data, active=account_num))
+        refresh = self._start_token_scan(data=data, active=account_num)
         entry, _login_expires_at = self._active_account_usage(
             account_num, email, org_uuid, live
         )
@@ -8440,7 +8460,7 @@ class ClaudeAccountSwitcher:
                 emails, email, org_name, org_uuid,
             )
             total = len(data.get("accounts", {}))
-            refresh = self._start_token_scan(self.token_roster(data=data, active=account_num))
+            refresh = self._start_token_scan(data=data, active=account_num)
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )

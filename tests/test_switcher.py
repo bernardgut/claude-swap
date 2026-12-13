@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -17495,3 +17496,93 @@ class TestTokenBudgetOrigin:
             assert "tokenScan" not in payload and "accountsEstimated" not in payload
         assert not any("tokens" in row for row in payloads[0]["accounts"])
         assert "tokens" not in payloads[1]["active"]
+
+
+# The modules a run with the token figures off never loads (tokens.show).
+_TOKEN_MODULES = ("claude_swap.tokens", "claude_swap.token_windows", "claude_swap.usage_readings")
+
+
+class TestTokenFiguresOff:
+    """With ``tokens.show`` off, its default, list, status, the list after a
+    switch and their JSON load no token module: they read no transcript,
+    open no ledger and record no usage reading."""
+
+    @staticmethod
+    def _unload_token_modules(monkeypatch) -> None:
+        """Drop the token modules from this process until the test ends, so
+        that an import of one during the test puts it back in ``sys.modules``."""
+        import claude_swap
+
+        for name in _TOKEN_MODULES:
+            monkeypatch.delitem(sys.modules, name, raising=False)
+            monkeypatch.delattr(claude_swap, name.rpartition(".")[2], raising=False)
+
+    def test_importing_the_cli_and_its_views_loads_no_token_module(self, temp_home: Path):
+        code = (
+            "import sys, claude_swap.cli, claude_swap.list_view, claude_swap.transfer; "
+            f"print([name for name in {_TOKEN_MODULES!r} if name in sys.modules])"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        assert out.stdout.strip() == "[]"
+
+    def test_list_and_status_load_no_token_module(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys, monkeypatch
+    ):
+        figures = TestTokenFigures()
+        now = time.time()
+        figures._transcript(temp_home, now)
+        switcher = figures._switcher(sample_sequence_data, now, show=False)
+        self._unload_token_modules(monkeypatch)
+        with figures._patched(switcher, now), \
+             patch("claude_swap.switcher.get_running_instances", return_value=([], [])):
+            switcher.list_accounts()
+            switcher.status()
+            out = capsys.readouterr().out
+            payloads = [switcher.list_accounts(json_output=True), switcher.status(json_output=True)]
+            # The bar layout of a terminal too.
+            monkeypatch.setattr("claude_swap.printer.stdout_is_terminal", lambda: True)
+            monkeypatch.setenv("COLUMNS", "120")
+            switcher.list_accounts()
+            switcher.status()
+            bars = capsys.readouterr().out
+
+        assert [name for name in _TOKEN_MODULES if name in sys.modules] == []
+        assert not (switcher.backup_dir / "history").exists()
+        assert "├ 5h:" in out and "↑" not in out + bars and "since" not in out + bars
+        assert "Status: Account-1" in bars
+        for payload in payloads:
+            assert "tokenScan" not in payload and "accountsEstimated" not in payload
+
+    def test_the_list_after_a_switch_loads_no_token_module(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys, monkeypatch
+    ):
+        figures = TestTokenFigures()
+        now = time.time()
+        figures._transcript(temp_home, now)
+        display = TestPerformSwitchPostDisplay()
+        switcher, creds_store, configs_store = display._setup_two_accounts(
+            temp_home, sample_sequence_data
+        )
+        # As cli.main builds it for a switch.
+        switcher._token_budget_from = time.monotonic()
+        creds_store[("2", "account2@example.com")] = json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-backup-2", "refreshToken": "rt-backup-2"}}
+        )
+        live_state = {"creds": json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-live-1", "refreshToken": "rt-live-1"}}
+        )}
+        self._unload_token_modules(monkeypatch)
+        patches = display._install_store_patches(switcher, creds_store, configs_store, live_state)
+        try:
+            with patch("claude_swap.oauth.urllib.request.urlopen",
+                       return_value=figures._usage_response(now)), \
+                 patch("claude_swap.switcher.get_running_instances", return_value=([], [])):
+                switcher._perform_switch("2")
+        finally:
+            for p in patches:
+                p.stop()
+
+        out = capsys.readouterr().out
+        assert "Switched to Account-2" in out and "├ 5h:" in out and "↑" not in out
+        assert [name for name in _TOKEN_MODULES if name in sys.modules] == []
+        assert not (switcher.backup_dir / "history").exists()
