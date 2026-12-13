@@ -27,7 +27,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
-- `usage_readings.py` keeps every usage reading that changed, for comparing token use with the server's percentages over time.
+- `usage_readings.py` keeps every usage reading that changed while `tokens.show` is on, for comparing token use with the server's percentages over time.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
 - `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.

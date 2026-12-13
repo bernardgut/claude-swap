@@ -39,9 +39,10 @@ to the second and absent when the window has none. ``prev`` is the
 account's reading before this one (its ``fetchedAt``, which can be an
 imported reading), so the use behind a changed row happened between
 ``prev`` and ``ts``, unless that reading could not be recorded (a busy lock,
-a full month or an I/O error); it is absent when unknown. Spend is not kept.
-The field names follow the rows of realiti4/claude-swap#538 where they
-overlap, with ``tag`` in place of its account uuid.
+a full month or an I/O error) or was taken while ``tokens.show`` was off;
+it is absent when unknown. Spend is not kept. The field names follow the
+rows of realiti4/claude-swap#538 where they overlap, with ``tag`` in place
+of its account uuid.
 
 What counts as a change
 -----------------------
@@ -53,9 +54,9 @@ hundredths and would otherwise write a row on nearly every poll; a minute,
 because resets jitter by under a second around their grid (see
 ``token_windows.py``). While nothing changes, the reading is written again
 every :data:`HEARTBEAT_S`, so a longer gap between an account's rows means no
-cswap process read it then. A reading no newer than the account's last row
-adds nothing and is skipped, unless that row is stamped more than
-:data:`CLOCK_SKEW_S` ahead of now by a clock since set back.
+cswap process read it then, or ``tokens.show`` was off. A reading no newer
+than the account's last row adds nothing and is skipped, unless that row is
+stamped more than :data:`CLOCK_SKEW_S` ahead of now by a clock since set back.
 
 Who writes
 ----------
@@ -115,7 +116,7 @@ STATE_FILENAME = "usage-state.json"
 LOCK_FILENAME = ".usage-readings.lock"
 # A state file of another version reads as empty, costing one row per account.
 STATE_VERSION = 1
-# An unchanged reading is rewritten this often; a longer gap means nobody read it.
+# Rewritten this often while unchanged; a longer gap means nobody read it or tokens.show was off.
 HEARTBEAT_S = 6 * 3600.0
 # Resets jitter by under a second around their grid; a larger move is a new reset.
 RESET_TOLERANCE_S = 60.0
