@@ -2562,14 +2562,15 @@ def test_a_saved_ledger_loads_back_whole(env):
     for name in ("_requests", "_hours", "_windows", "_files", "_prompts", "_events", "_sessions", "_copies"):
         assert getattr(loaded, name) == getattr(saved, name), name
     assert loaded.coverage() == saved.coverage()
-    # The same with an unsplit hour, after a fold.
-    _with_unsplit(backup, {ROSTER.tags()["2"]: {tokens._hour_key(old - DAY): [7, 8]}})
+    # The same after a fold, with a model start later than the history start.
+    models_from = tokens._floor_hour(old - DAY)
+    _with_hours(backup, {}, models_from=models_from)
     later = now + 9 * DAY
     folded = _ledger(backup, config, clock=_clock(later))
-    assert folded._unsplit and folded._hours and folded._windows and folded.coverage().models_from
+    assert folded._hours and folded._windows
+    assert folded.coverage().models_from == models_from > folded.coverage().history_from
     loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(later))
-    for name in ("_requests", "_hours", "_unsplit", "_windows", "_files", "_prompts", "_events",
-                 "_sessions", "_copies"):
+    for name in ("_requests", "_hours", "_windows", "_files", "_prompts", "_events", "_sessions", "_copies"):
         assert getattr(loaded, name) == getattr(folded, name), name
     assert loaded.coverage() == folded.coverage()
 
@@ -2633,12 +2634,13 @@ def test_the_json_report_uses_camel_case_keys_and_an_iso_time():
 # -- The ledger in history/, with hourly sums per model --------------------------
 
 
-def _with_unsplit(backup, hours, history_from=None, models_from=None):
-    """Store ``hours`` as the saved ledger's unsplit [sent, received] sums,
-    with the history and model starts given, and return its contents."""
+def _with_hours(backup, hours, history_from=None, models_from=None):
+    """Add ``hours``, hourly sums per model, to the saved ledger's, with the
+    history and model starts given, and return its contents."""
     own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
-    raw["unsplit"] = hours
+    for tag, cells in hours.items():
+        raw["hours"].setdefault(tag, {}).update(cells)
     if history_from is not None:
         raw["historyFrom"] = history_from
     if models_from is not None:
@@ -2656,10 +2658,11 @@ def _credited_rows(raw, roster):
 
 
 def _saved_counts(raw, spans, roster):
-    """What a saved ledger whose hours are all unsplit holds over each span,
-    summed without the ledger's code: rows credited by its stored account
-    changes, the unsplit hours for a span without a model filter that starts
-    before ingestFrom, and a filtered one there incomplete."""
+    """What a saved ledger holds over each span, summed without the
+    ledger's code: rows credited by its stored account changes, the hourly
+    sums of the models a filter selects for a span that starts before
+    ingestFrom, and a filtered span that starts before modelsFrom
+    incomplete."""
     events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
     timeline = tokens._build_timeline(events, roster)
     rows = [tokens._Request(*row) for row in raw["requests"]]
@@ -2674,14 +2677,14 @@ def _saved_counts(raw, spans, roster):
                 count.sent += row.sent
                 count.received += row.output_tokens
         if span.start < raw["ingestFrom"]:
-            if span.fragment is not None:
+            start_key = tokens._hour_key(span.start)
+            for key, models in raw["hours"].get(span.tag, {}).items():
+                for model, (inp, read, write, out) in models.items():
+                    if key >= start_key and (span.fragment is None or span.fragment in model):
+                        count.sent += inp + read + write
+                        count.received += out
+            if span.fragment is not None and span.start < raw["modelsFrom"]:
                 count.complete = False
-            else:
-                start_key = tokens._hour_key(span.start)
-                for key, (sent, received) in raw["unsplit"].get(span.tag, {}).items():
-                    if key >= start_key:
-                        count.sent += sent
-                        count.received += received
         count.complete = count.complete and coverage.covers(span.start)
         counts.append(count)
     return counts
@@ -2845,7 +2848,7 @@ def test_a_first_run_builds_the_ledger_from_the_transcripts_alone(env, monkeypat
     monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
     _ticking_monotonic(monkeypatch)
     first = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert (first._requests, first._hours, first._unsplit, first.coverage().scanned_at) == ([], {}, {}, None)
+    assert (first._requests, first._hours, first.coverage().scanned_at) == ([], {}, None)
     first.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
     assert not first.coverage().complete
     for _ in range(100):
@@ -2954,15 +2957,17 @@ def test_an_hourly_sum_on_the_end_hour_belongs_to_the_next_span(env):
     ]
 
 
-def test_unsplit_hours_count_in_totals_and_leave_model_sums_incomplete(env):
+def test_hours_before_the_model_start_count_in_totals_and_leave_model_sums_incomplete(env):
+    # An hour of no known model, as a ledger built elsewhere can hold before
+    # its model start.
     backup, config, project = env
     now = time.time()
     at = now - 3 * DAY
     _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, model="claude-fable-5-1")])
     ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
     tag = ROSTER.tags()["1"]
-    _with_unsplit(backup, {tag: {tokens._hour_key(ingest - 2 * 3600): [1000, 1]}},
-                  history_from=ingest - DAY, models_from=ingest)
+    _with_hours(backup, {tag: {tokens._hour_key(ingest - 2 * 3600): {"?": [1000, 0, 0, 1]}}},
+                history_from=ingest - DAY, models_from=ingest)
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     every, fable, later = ledger.span_totals([
         tokens.Span(tag, ingest - DAY), tokens.Span(tag, ingest - DAY, "fable"), tokens.Span(tag, ingest, "fable"),
@@ -2972,26 +2977,6 @@ def test_unsplit_hours_count_in_totals_and_leave_model_sums_incomplete(env):
     assert (later.sent, later.complete) == (10, True)
 
 
-def test_an_unsplit_hour_on_the_end_hour_belongs_to_the_next_span(env):
-    backup, config, project = env
-    now = float(int(time.time()))
-    at = now - 3 * DAY
-    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, out=7)])
-    ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
-    tag = ROSTER.tags()["1"]
-    cut = ingest - 2 * 3600
-    hours = {tokens._hour_key(cut - 3600): [1000, 7], tokens._hour_key(cut): [50000, 3]}
-    _with_unsplit(backup, {tag: hours}, history_from=ingest - DAY, models_from=ingest)
-    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    counts = ledger.span_totals([
-        tokens.Span(tag, ingest - DAY, end=cut), tokens.Span(tag, cut), tokens.Span(tag, ingest - DAY),
-        tokens.Span(tag, ingest - DAY, end=cut + 1800), tokens.Span(tag, cut + 1800),
-    ], ROSTER)
-    assert [(c.sent, c.received, c.complete) for c in counts] == [
-        (1000, 7, True), (50010, 10, True), (51010, 17, True), (1000, 7, True), (50010, 10, True),
-    ]
-
-
 def test_a_first_build_keeps_every_hour_by_model(env):
     backup, config, project = env
     now = time.time()
@@ -2999,15 +2984,34 @@ def test_a_first_build_keeps_every_hour_by_model(env):
     _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, model="claude-fable-5-1")])
     ledger = _ledger(backup, config, clock=_clock(now))
     coverage = ledger.coverage()
-    assert ledger._unsplit == {} and coverage.models_from == coverage.history_from
+    assert coverage.models_from == coverage.history_from
     [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], coverage.history_from, "fable")], ROSTER)
     assert (count.sent, count.complete) == (10, True)
 
 
+def test_the_ledger_file_keeps_no_unsplit_hours_and_a_load_reads_none(env):
+    # Hourly sums are kept per model only; an "unsplit" key in the file,
+    # sums of sent and received with no model, counts nowhere.
+    backup, config, project = env
+    now = time.time()
+    at = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    assert "unsplit" not in raw and raw["hours"]
+    tag = ROSTER.tags()["1"]
+    raw["unsplit"] = {tag: {tokens._hour_key(now - 25 * DAY): [5000, 5]}}
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert loaded.span_totals([tokens.Span(tag, 0.0)], ROSTER) == [tokens.Count(10, 5, False)]
+    assert loaded.coverage() == ledger.coverage()
+
+
 def test_a_first_fold_of_weeks_of_rows_keeps_every_figure(env, monkeypatch):
-    # A ledger that kept raw rows for 45 days, with unsplit hours before
-    # them, folds every row older than eight days at once. No span the views
-    # ask for may change. 600 requests.
+    # A ledger that kept raw rows for 45 days, with hours of no known model
+    # before them, folds every row older than eight days at once. No span the
+    # views ask for may change. 600 requests.
     backup, config, project = env
     now = time.time()
     monkeypatch.setattr(tokens, "RETENTION_S", 45 * DAY)
@@ -3025,14 +3029,14 @@ def test_a_first_fold_of_weeks_of_rows_keeps_every_figure(env, monkeypatch):
     built = _ledger(backup, config, clock=_clock(now))
     ingest = built.coverage().ingest_from
     tags = ROSTER.tags()
-    hours = {tags["1"]: {tokens._hour_key(ingest - 30 * 3600): [20000, 20]},
-             tags["2"]: {tokens._hour_key(ingest - 2 * DAY): [20000, 20],
-                         tokens._hour_key(ingest - 3600): [20000, 20]}}
-    raw = _with_unsplit(backup, hours, history_from=ingest - 3 * DAY, models_from=ingest)
+    no_model = {"?": [20000, 0, 0, 20]}
+    hours = {tags["1"]: {tokens._hour_key(ingest - 30 * 3600): no_model},
+             tags["2"]: {tokens._hour_key(ingest - 2 * DAY): no_model, tokens._hour_key(ingest - 3600): no_model}}
+    raw = _with_hours(backup, hours, history_from=ingest - 3 * DAY, models_from=ingest)
     monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
     starts = [0.0, raw["historyFrom"], tokens._floor_hour(now - 31 * DAY), tokens._floor_hour(now - 20 * DAY),
               now - 7 * DAY, now - 5 * 3600,
-              ingest - 30 * 3600, ingest - 2 * DAY + 1800]  # at an unsplit hour, and inside one
+              ingest - 30 * 3600, ingest - 2 * DAY + 1800]  # at an hour of no model, and inside one
     spans = [tokens.Span(tag, start, fragment) for tag in tags.values() for start in starts
              for fragment in (None, "fable")]
     expected = _saved_counts(raw, spans, ROSTER)
@@ -3048,9 +3052,9 @@ def test_a_first_fold_of_weeks_of_rows_keeps_every_figure(env, monkeypatch):
     assert reloaded.span_totals(spans, ROSTER) == expected
     total = sum(c.sent for c in reloaded.span_totals([tokens.Span(t, 0.0) for t in tags.values()], ROSTER))
     assert total == sum(tokens._Request(*row).sent for row in raw["requests"]) + 60000
-    unsplit = [key for cells in reloaded._unsplit.values() for key in cells]
-    by_model = [key for cells in reloaded._hours.values() for key in cells]
-    assert max(unsplit) < tokens._hour_key(ingest) <= min(by_model)
+    unknown = [key for cells in reloaded._hours.values() for key, models in cells.items() if "?" in models]
+    by_model = [key for cells in reloaded._hours.values() for key, models in cells.items() if "?" not in models]
+    assert max(unknown) < tokens._hour_key(ingest) <= min(by_model)
     # Each 5-hour window holds every request of its account sent inside it.
     credited = _credited_rows(raw, ROSTER)
     assert reloaded._windows and reloaded._windows == loaded._windows
@@ -3073,23 +3077,20 @@ def test_damaged_hours_are_dropped_on_load_and_leave_the_figures_before_them_inc
     own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
     raw["hours"] = {"t": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4], "bad": [1, 2]}, "x": 5}}
-    raw["unsplit"] = {"t": {"2026-11-10T10": [7, 8], "2026-11-10T11": "?"}}
     own.write_text(json.dumps(raw), encoding="utf-8")
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     assert ledger._hours == {"t": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4]}}}
-    assert ledger._unsplit == {"t": {"2026-11-10T10": [7, 8]}}
     assert ledger.coverage().history_from == own.stat().st_mtime
     assert ledger.coverage().models_from >= ledger.coverage().history_from
 
 
 @pytest.mark.parametrize("damage", [
-    {"unsplit": {"T": {"2026-11-10T10": [7, 8], "2026-11-10T11": "?"}}},
-    {"unsplit": {"T": 5}},
     {"hours": {"T": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4], "bad": [1, 2]}}}},
     {"hours": {"T": {"2026-13-01T00": {"claude-opus-5-5": [1, 2, 3, 4]}}}},
     {"hours": [1]},
     {"hours": {"T": {"2026-11-20T10": [1, 2, 3, 4]}}},
-], ids=["unsplit-cell", "unsplit-tag", "model", "hour-key", "hours-list", "model-cells"])
+    {"hours": {"T": 5}},
+], ids=["model", "hour-key", "hours-list", "model-cells", "tag"])
 def test_each_lost_sum_on_its_own_moves_the_history_start(env, damage):
     # A sum exists nowhere else: losing any one of them marks the figures
     # before the file's last save as lower bounds.
@@ -3109,8 +3110,7 @@ def test_each_lost_sum_on_its_own_moves_the_history_start(env, damage):
 
 
 def test_the_model_start_moves_with_the_history_start(env):
-    # No hour before the history start can count by model, and none before
-    # the newest unsplit hour.
+    # No hour before the history start can count by model.
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
@@ -3118,34 +3118,28 @@ def test_the_model_start_moves_with_the_history_start(env):
     later = now + 31 * DAY  # a pause longer than Claude Code's cleanup period
     coverage = _ledger(backup, config, clock=_clock(later)).coverage()
     assert coverage.models_from == coverage.history_from == tokens._floor_hour(later - 30 * DAY)
+    # A model start the file names is kept, no earlier than the history start.
     own = backup / "history" / tokens.CACHE_FILENAME
-    raw = json.loads(own.read_text(encoding="utf-8"))
-    raw["unsplit"] = {"t": {tokens._hour_key(later - 3600): [7, 8]}}
-    raw["modelsFrom"] = None
-    own.write_text(json.dumps(raw), encoding="utf-8")
-    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(later)).coverage()
-    assert loaded.models_from == tokens._floor_hour(later - 3600) + 3600
+    start = coverage.history_from
+    for named, kept in ((start - DAY, start), (start + DAY, start + DAY), (None, start)):
+        raw = json.loads(own.read_text(encoding="utf-8"))
+        raw["modelsFrom"] = named
+        own.write_text(json.dumps(raw), encoding="utf-8")
+        assert tokens.Ledger(backup, config_dir=config, clock=_clock(later)).coverage().models_from == kept
 
 
-def test_no_unsplit_hour_counts_by_model_whatever_the_scan_state_says(env):
+def test_a_forgotten_scan_state_takes_the_model_start_to_the_last_save_with_the_history_start(env):
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
-    ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
-    tag = ROSTER.tags()["1"]
-    _with_unsplit(backup, {tag: {tokens._hour_key(ingest + 2 * 3600): [7, 8]}})
-    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert loaded.coverage().models_from == ingest + 3 * 3600
-    loaded.refresh(ROSTER, force=True)
-    # A forgotten scan state moves the history start to the last save.
+    _ledger(backup, config, clock=_clock(now))
     own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
-    raw.update(unsplit={tag: {tokens._hour_key(now - 3600): [7, 8]}}, scannedAt="damaged")
+    raw.update(modelsFrom=now - 3600, scannedAt="damaged")
     own.write_text(json.dumps(raw), encoding="utf-8")
     os.utime(own, (now - 10 * DAY, now - 10 * DAY))
     coverage = _ledger(backup, config, clock=_clock(now)).coverage()
-    assert coverage.history_from == now - 10 * DAY
-    assert coverage.models_from == tokens._floor_hour(now - 3600) + 3600
+    assert coverage.history_from == coverage.models_from == now - 10 * DAY
 
 
 
@@ -3287,8 +3281,9 @@ def test_a_request_sent_on_the_fold_line_is_counted_once(env):
 
 def test_closed_spans_equal_a_recount_and_add_up_to_the_open_span(env):
     # 240 seeded requests over 50 days (about 100 kB) under a 60-day cleanup:
-    # folded hours, unsplit ones and raw rows, on three accounts. At whole-hour
-    # bounds a recount of the requests splits exactly where the hourly sums do.
+    # folded hours, some of no known model, and raw rows, on three accounts. At
+    # whole-hour bounds a recount of the requests splits exactly where the
+    # hourly sums do.
     backup, config, project = env
     (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 60}))
     now = float(int(time.time()))
@@ -3314,26 +3309,27 @@ def test_closed_spans_equal_a_recount_and_add_up_to_the_open_span(env):
     _write(project / "s.jsonl", records)
     built = _ledger(backup, config, clock=_clock(now))
     assert built.coverage().ingest_from == ingest and built._requests and built._hours
-    # Slot 1's hours before the split keep only sent and received, as unsplit sums.
+    # Slot 1's hours before the split keep only sent and received, as cells
+    # of no known model, before a model start at the split.
     own = backup / "history" / tokens.CACHE_FILENAME
     raw = json.loads(own.read_text(encoding="utf-8"))
-    cells, unsplit = raw["hours"][tags["1"]], {}
+    cells = raw["hours"][tags["1"]]
     for key in [key for key in cells if key < tokens._hour_key(split)]:
-        models = cells.pop(key).values()
-        unsplit[key] = [sum(m[0] + m[1] + m[2] for m in models), sum(m[3] for m in models)]
-    raw.update(unsplit={tags["1"]: unsplit}, modelsFrom=split)
+        models = cells[key].values()
+        cells[key] = {"?": [sum(m[0] + m[1] + m[2] for m in models), 0, 0, sum(m[3] for m in models)]}
+    raw.update(modelsFrom=split)
     own.write_text(json.dumps(raw), encoding="utf-8")
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert ledger._unsplit[tags["1"]] and ledger.coverage().models_from == split
+    assert ledger.coverage().models_from == split
 
     def recount(span):
-        """Sum the generated requests inside ``span``; an unsplit hour holds no model."""
+        """Sum the generated requests inside ``span``; an hour of no known model matches no filter."""
         sums = [0, 0]
         for sent, tag, model, size, out in requests:
             if tag != span.tag or sent < span.start or (span.end is not None and sent >= span.end):
                 continue
-            unsplit_hour = tag == tags["1"] and sent < split
-            if span.fragment is not None and (unsplit_hour or span.fragment not in model):
+            no_model = tag == tags["1"] and sent < split
+            if span.fragment is not None and (no_model or span.fragment not in model):
                 continue
             sums[0] += size
             sums[1] += out
@@ -3486,10 +3482,9 @@ def test_five_quiet_hours_are_known_only_inside_the_history_and_without_a_sum(en
     ledger._history_from, ledger._ingest_from = line - 10 * H, line
     first = line + 1800  # the account's first raw request
     assert ledger._quiet_before("t", first)
-    ledger._unsplit = {"t": {tokens._hour_key(line - H): [1, 1]}}
+    ledger._hours = {"t": {tokens._hour_key(line - H): {"?": [1, 0, 0, 1]}}}
     assert not ledger._quiet_before("t", first)
     # A sum in the hour the stretch starts in counts, wherever in it.
-    ledger._unsplit = {}
     ledger._hours = {"t": {tokens._hour_key(line - 5 * H): {"claude-opus-5-5": [1, 0, 0, 1]}}}
     assert not ledger._quiet_before("t", first)
     assert ledger._quiet_before("u", first)

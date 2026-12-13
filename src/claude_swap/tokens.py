@@ -192,13 +192,12 @@ first refreshes build it from the transcripts, back to Claude Code's
 cleanup line; where the fork build A3 left its ledger, the default
 profile's ledger is first built from that one (``fork_adopt``). The ledger
 ``cswap tokens`` of the 1.6.0 release keeps in
-``cache/tokens_ledger.json`` is neither read nor written. A ledger can also
-hold hourly sums of sent and received tokens with no model, as ``unsplit``
-sums before ``modelsFrom``. They count in every sum over all models, while
-a sum restricted to a model that reaches back before ``modelsFrom`` is
-incomplete. A ledger file this build cannot read is renamed aside
-(``.unusable-<mtime>``) rather than written over, and one a later build
-wrote is left alone, its figures shown as failed.
+``cache/tokens_ledger.json`` is neither read nor written. ``modelsFrom`` is
+the time from which the sums per model are complete, the history start in
+a ledger built from the transcripts; a sum restricted to a model that
+reaches back before it is incomplete. A ledger file this build cannot read
+is renamed aside (``.unusable-<mtime>``) rather than written over, and one
+a later build wrote is left alone, its figures shown as failed.
 
 Past 5-hour windows
 -------------------
@@ -497,8 +496,8 @@ class Coverage:
     walk; raised after a pause longer than Claude Code's cleanup period, or
     when a damaged ledger file lost a row); ``scanned_at`` is when the last
     scan started (None when there has been none); ``models_from`` is the
-    earliest time from which every hour keeps its model and token counts
-    (module docstring, "Older history"; None while ``history_from`` is)."""
+    earliest time from which the sums per model are complete (module
+    docstring, "Older history"; None while ``history_from`` is)."""
 
     scanned_at: float | None
     pending_until: float | None
@@ -846,17 +845,6 @@ def _valid_prompt(meta: object) -> bool:
     )
 
 
-def _valid_cell(key: object, cell: object) -> bool:
-    """Whether a stored hourly sum is ``"YYYY-MM-DDTHH": [sent, received]``."""
-    return (
-        type(key) is str
-        and _HOUR_KEY.fullmatch(key) is not None
-        and type(cell) is list
-        and len(cell) == 2
-        and all(_is_count_type(value) for value in cell)
-    )
-
-
 def _valid_counts(value: object, length: int) -> bool:
     """Whether a stored value is a list of ``length`` token counts."""
     return type(value) is list and len(value) == length and all(_is_count_type(v) for v in value)
@@ -879,19 +867,6 @@ def _model_hours(raw: object) -> tuple[dict[str, dict[str, dict[str, list[int]]]
             lost = lost or not hour or not isinstance(models, dict) or len(good) < len(models)
             if hour and good:
                 kept[key] = good
-        if kept:
-            hours[tag] = kept
-    return hours, lost
-
-
-def _unsplit_hours(raw: object) -> tuple[dict[str, dict[str, list[int]]], bool]:
-    """Stored ``[sent, received]`` hourly sums with every damaged entry left
-    out, and whether one was."""
-    hours: dict[str, dict[str, list[int]]] = {}
-    lost = raw is not None and not isinstance(raw, dict)
-    for tag, cells in _dict_or_empty(raw).items():
-        kept = {key: cell for key, cell in _dict_or_empty(cells).items() if _valid_cell(key, cell)}
-        lost = lost or not isinstance(cells, dict) or len(kept) < len(cells)
         if kept:
             hours[tag] = kept
     return hours, lost
@@ -1232,7 +1207,7 @@ class Ledger:
         self._scanned_at: float | None = None
         self._ingest_from: float = 0.0
         self._history_from: float | None = None
-        # From when every hour keeps its model (Coverage.models_from).
+        # From when the sums per model are complete (Coverage.models_from).
         self._models_from: float | None = None
         self._pending_until: float | None = None
         self._pending_bytes: int = 0
@@ -1274,9 +1249,6 @@ class Ledger:
         # Identity tag -> {"YYYY-MM-DDTHH": {model: [input, cache read, cache
         # write, output]}} for requests older than ``_ingest_from``.
         self._hours: dict[str, dict[str, dict[str, list[int]]]] = {}
-        # Identity tag -> {"YYYY-MM-DDTHH": [sent, received]}: hourly sums
-        # with no model, before ``_models_from`` (module docstring, "Older history").
-        self._unsplit: dict[str, dict[str, list[int]]] = {}
         # Identity tag -> its stored 5-hour windows, oldest first (module
         # docstring, "Past 5-hour windows").
         self._windows: dict[str, list[_Window]] = {}
@@ -1343,10 +1315,9 @@ class Ledger:
         lost = self._restore(raw)
         self._restore_sessions(raw)
         self._hours, lost_hours = _model_hours(raw.get("hours"))
-        self._unsplit, lost_unsplit = _unsplit_hours(raw.get("unsplit"))
         self._windows = _stored_windows(raw.get("windows"))
         whole = self._restore_scan_state(raw)
-        self._mark_losses(lost or lost_hours or lost_unsplit, whole, stat.st_mtime)
+        self._mark_losses(lost or lost_hours, whole, stat.st_mtime)
         self._reindex()
 
     def _set_aside(self) -> None:
@@ -1368,7 +1339,7 @@ class Ledger:
         """Move ``historyFrom`` to the file's last save when a loaded row or
         sum was dropped, or a damaged scan state leaves rows or sums whose
         spans it no longer knows (:meth:`_load_cache`)."""
-        if lost or (not whole and (self._requests or self._hours or self._unsplit)):
+        if lost or (not whole and (self._requests or self._hours)):
             self._raise_history_from(saved_at)
 
     def _restore(self, raw: dict) -> bool:
@@ -1421,8 +1392,7 @@ class Ledger:
     def _restore_scan_state(self, raw: dict) -> bool:
         """The scan state of a loaded ledger, all or nothing, read after its
         hourly sums; False when it was damaged and forgotten. ``modelsFrom``
-        is kept no earlier than the history start and the hour after the
-        newest unsplit sum."""
+        is kept no earlier than the history start."""
         times = [raw.get(key) for key in ("scannedAt", "pendingUntil", "historyFrom", "ingestFrom")]
         models_from = raw.get("modelsFrom")
         pending = raw.get("pendingBytes") or 0
@@ -1437,16 +1407,14 @@ class Ledger:
             self._pending_bytes = pending
         else:
             self._scanned_at = self._pending_until = self._history_from = None
-            self._ingest_from = self._after_newest_hour(self._hours, self._unsplit)
+            self._ingest_from = self._after_newest_hour(self._hours)
             self._pending_bytes = 0
             models_from = None
         if self._history_from is None:
             self._models_from = None
         else:
             self._models_from = max(
-                models_from if _is_number(models_from) else self._history_from,
-                self._history_from,
-                self._after_newest_hour(self._unsplit),
+                models_from if _is_number(models_from) else self._history_from, self._history_from
             )
         return whole
 
@@ -1465,12 +1433,9 @@ class Ledger:
 
     def _raise_history_from(self, ts: float) -> None:
         """Move ``historyFrom`` up to ``ts`` (or set it), and ``modelsFrom``
-        with it: no hour before the history start, nor an unsplit one, counts
-        by model."""
+        with it: no hour before the history start counts by model."""
         self._history_from = ts if self._history_from is None else max(self._history_from, ts)
-        self._models_from = max(
-            self._models_from or 0.0, self._history_from, self._after_newest_hour(self._unsplit)
-        )
+        self._models_from = max(self._models_from or 0.0, self._history_from)
 
     def _save_cache(self) -> bool:
         """Write the ledger atomically, readable by this user only.
@@ -1493,7 +1458,6 @@ class Ledger:
             "prompts": self._prompts,
             "events": self._events,
             "hours": self._hours,
-            "unsplit": self._unsplit,
             "windows": self._windows,
             "sessions": self._sessions,
             "copies": self._copies,
@@ -1613,7 +1577,7 @@ class Ledger:
         # start past now: requests sent after the newest folded hour still
         # count, and nothing from now back is called complete.
         if self._ingest_from > now:
-            self._ingest_from = min(self._after_newest_hour(self._hours, self._unsplit), _floor_hour(now))
+            self._ingest_from = min(self._after_newest_hour(self._hours), _floor_hour(now))
         if self._history_from is not None and self._history_from > now:
             self._history_from = self._models_from = None
             self._raise_history_from(_floor_hour(now))
@@ -1626,7 +1590,7 @@ class Ledger:
             # A cold build: nothing older than Claude Code's cleanup is left to
             # read, and nothing an hourly sum already holds is read again.
             self._ingest_from = max(
-                _history_floor(now, cleanup_s), self._after_newest_hour(self._hours, self._unsplit)
+                _history_floor(now, cleanup_s), self._after_newest_hour(self._hours)
             )
         stop_at = None
         if deadline is not None:
@@ -2086,7 +2050,7 @@ class Ledger:
         # so a run whose clock was far ahead cannot drop the whole history.
         newest = max(
             max((r.sent_ts for r in self._requests), default=0.0),
-            self._after_newest_hour(self._hours, self._unsplit),
+            self._after_newest_hour(self._hours),
         )
         floor = max(0.0, min(_floor_hour(now - HISTORY_S), _floor_hour(newest - HISTORY_S)))
         requests, hours, windows, ingest_from = self._requests, self._hours, self._windows, self._ingest_from
@@ -2125,7 +2089,6 @@ class Ledger:
             ingest_from = raw_from
         floor_key = _hour_key(floor)
         hours = _hours_since(hours, floor_key)
-        unsplit = _hours_since(self._unsplit, floor_key)
         kept_windows = {}
         for tag, stored in windows.items():
             since = [window for window in stored if window.start >= floor]
@@ -2155,7 +2118,7 @@ class Ledger:
         sessions = {session: meta for session, meta in sessions.items() if session in live}
         # Swapped in together: an error above leaves the ledger as it was, and
         # a reader never sees it half folded.
-        self._requests, self._hours, self._unsplit, self._windows = requests, hours, unsplit, kept_windows
+        self._requests, self._hours, self._windows = requests, hours, kept_windows
         self._ingest_from, self._prompts = ingest_from, prompts
         self._events, self._event_keys = events, event_keys
         self._sessions, self._copies = sessions, copies
@@ -2211,11 +2174,11 @@ class Ledger:
         since = ts - FIVE_HOUR_S
         if self._history_from is None or since < self._history_from:
             return False
-        hours, unsplit = self._hours.get(tag) or {}, self._unsplit.get(tag) or {}
+        hours = self._hours.get(tag) or {}
         hour = _floor_hour(since)
         while hour < min(ts, self._ingest_from):
             key = _hour_key(hour)
-            if key in hours or key in unsplit:
+            if key in hours:
                 return False
             hour += _HOUR_S
         return True
@@ -2346,11 +2309,10 @@ class Ledger:
 
         A span that starts before ``ingestFrom`` adds the hourly sums of its
         identity from the hour that holds its start up to the hour that holds
-        its end, of the models its filter selects, and the unsplit hours when
-        it has no filter; one with a filter that starts before ``modelsFrom``
-        is incomplete (module docstring, "Older history"). An end never makes
-        a span complete: an unread file can hold requests from any time
-        before it was last written.
+        its end, of the models its filter selects; one with a filter that
+        starts before ``modelsFrom`` is incomplete (module docstring, "Older
+        history"). An end never makes a span complete: an unread file can
+        hold requests from any time before it was last written.
         """
         counts = [Count() for _ in spans]
         by_tag: dict[str, list[int]] = defaultdict(list)
@@ -2384,12 +2346,9 @@ class Ledger:
                         if span.fragment is None or span.fragment in model:
                             counts[i].sent += inp + read + write
                             counts[i].received += out
-                if span.fragment is None:
-                    for key, (sent, received) in (self._unsplit.get(span.tag) or {}).items():
-                        if key >= start_key and (end_key is None or key < end_key):
-                            counts[i].sent += sent
-                            counts[i].received += received
-                elif self._models_from is None or span.start < self._models_from:
+                if span.fragment is not None and (
+                    self._models_from is None or span.start < self._models_from
+                ):
                     counts[i].complete = False
             counts[i].complete = counts[i].complete and coverage.covers(span.start)
         return counts
