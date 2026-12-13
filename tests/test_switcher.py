@@ -17078,13 +17078,15 @@ class TestTokenFigures:
         cli._tokens_command([])
         assert capsys.readouterr().out == report
 
+    @pytest.mark.parametrize("transcripts", [True, False], ids=["with-transcripts", "without-transcripts"])
     def test_cswap_tokens_shows_a_ledger_of_a_later_build_as_failed(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, transcripts: bool
     ):
         # The file is neither read nor replaced, so no later run adds anything;
         # as in list and status, no figure is shown.
         now = time.time()
-        self._transcript(temp_home, now)
+        if transcripts:
+            self._transcript(temp_home, now)
         switcher = self._switcher(sample_sequence_data, now)
         later = {"version": tokens.CACHE_VERSION + 1}
         ledger_file = switcher.backup_dir / "history" / tokens.CACHE_FILENAME
