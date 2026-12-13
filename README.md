@@ -240,7 +240,6 @@ cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
 cswap swap 2 3                  # Exchange two accounts' slot numbers
 cswap tokens [--hours N]        # Tokens sent/received per account and prompt, from this computer's Claude Code logs
-cswap config set tokens.show true    # Show per-window token figures from those logs in cswap list and status (docs/tokens.md)
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
@@ -277,7 +276,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 | macOS | macOS Keychain | `~/.claude-swap-backup/` |
 | Linux / WSL | File-based (inside the backup directory, under `credentials/`) | `${XDG_DATA_HOME:-~/.local/share}/claude-swap/` |
 
-Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Token and usage history (hourly token sums and past usage readings, which cannot be rebuilt) is kept in `history/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
+Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
@@ -334,6 +333,7 @@ cswap config set autoswitch.weeklyThreshold 97  # own switch line for the 7-day/
 cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
 cswap config set claude.disableAccountDialog true  # open Claude Code sessions carry on after a switch (see "auto")
 cswap config set run.shareHistory false   # each account keeps its own chat history (see "run")
+cswap config set tokens.show true         # opt in: tokens sent/received per usage window in list and status (see docs/tokens.md)
 cswap config set updates.check false      # no daily PyPI lookup for the "newer version" hint
 cswap config set usage.headerProbe true   # opt in: setup-token usage via a 1-token request (see "add-token")
 cswap config set usage.fableProbe true    # opt in: also their Fable weekly limit, via a 1-token Fable request
@@ -446,7 +446,7 @@ A claude.ai session key (`sk-ant-sid...`, the browser's `sessionKey` cookie) is 
 - [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
 - [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS and Windows: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
 - [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
-- [docs/tokens.md](docs/tokens.md) — the tokens this computer sent and received, which `cswap list` and `cswap status` show per usage window and billing period with `tokens.show` on: what they count, which account each request is charged to (an estimate), and why a first read shows `≥`. Read it before comparing an account's figure with its usage percentage.
+- [docs/tokens.md](https://github.com/realiti4/claude-swap/blob/main/docs/tokens.md) — the tokens this computer sent and received, which `cswap list` and `cswap status` show per usage window and billing period with `tokens.show` on: what they count, which account each request is charged to (an estimate), and why a first read shows `≥`. Read it before comparing an account's figure with its usage percentage.
 - [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
 
 `cswap --help` and `cswap <command> --help` document every flag.

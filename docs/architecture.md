@@ -27,7 +27,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
-- `usage_readings.py` keeps every usage reading that changed while `tokens.show` is on, for comparing token use with the server's percentages over time.
+- `usage_readings.py`: every usage reading that changed, kept while `tokens.show` is on to compare token use with the server's percentages over time.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
 - `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.
@@ -93,6 +93,8 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 ### Token figures
 
 With `tokens.show` on, `list_accounts` and `status` start one `tokens.Refresh` thread right after the account list is built, so the transcripts are read while usage is collected over the network. The thread stops reading at a deadline counted from the start the CLI passes as `token_budget_from` for `list`, `status` and a switch (`tokens.deadline_for`); a switcher built without one, as the menu bar, the TUI and `cswap auto` hold, starts no refresh. The thread saves where it got to, and the next command continues; `_token_counts` waits a moment past that deadline, then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`.
+
+Every caller passes the ledger a `tokens.Roster` built by `token_roster`: each slot's identity today, the live slot and the stored logins (`_stored_logins`). The ledger replays the logged account changes from it to credit each request to an identity, and credits a `cswap run` session to the identity of the stored login its transcript names.
 
 The ledger's lock (`history/.tokens.lock`) is a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the ledger already holds. While it folds, the ledger reads the 5-hour resets `usage_readings` recorded (`five_hour_resets`, which takes no lock) to place each past 5-hour window.
 
