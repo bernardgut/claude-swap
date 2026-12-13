@@ -8383,10 +8383,12 @@ class ClaudeAccountSwitcher:
         entry, _login_expires_at = self._active_account_usage(
             account_num, email, org_uuid, live
         )
-        info = (int(account_num), email, org_name, org_uuid, True, "", alias)
-        tokens = self._token_counts(
-            refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
-        )
+        tokens = None
+        if refresh is not None:
+            info = (int(account_num), email, org_name, org_uuid, True, "", alias)
+            tokens = self._token_counts(
+                refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
+            )
         # Decision-grade projection, same rule as the --list payload: stale
         # beyond STALE_OK_S reports unavailable, not "ok" with old numbers.
         status, usage = usage_fields(entry.decision_value(), entry.fetched_at)
@@ -8460,26 +8462,33 @@ class ClaudeAccountSwitcher:
                 emails, email, org_name, org_uuid,
             )
             total = len(data.get("accounts", {}))
+            header = f"{bolded('Status:')} {accent(f'Account-{account_num}')} ({email}{tag})"
             refresh = self._start_token_scan(data=data, active=account_num)
+            # Without token figures the header needs no usage reading, so it
+            # is printed before the fetch; with them it waits for the count.
+            if refresh is None:
+                print(header)
+                print(f"  {dimmed(f'Total managed accounts: {total}')}")
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )
-            alias = acct.get("alias", "") or ""
-            info = (int(account_num), email, org_name, org_uuid, True, "", alias)
-            tokens = self._token_counts(
-                refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
-            )
-            account_tokens = tokens.accounts.get(account_num) if tokens is not None else None
-            previous = _previous_figures(account_tokens, tokens.coverage if tokens is not None else None)
-            from claude_swap import printer
+            tokens = account_tokens = None
+            if refresh is not None:
+                alias = acct.get("alias", "") or ""
+                info = (int(account_num), email, org_name, org_uuid, True, "", alias)
+                tokens = self._token_counts(
+                    refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
+                )
+                account_tokens = tokens.accounts.get(account_num) if tokens is not None else None
+                previous = _previous_figures(
+                    account_tokens, tokens.coverage if tokens is not None else None
+                )
+                from claude_swap import printer
 
-            line = (
-                f"{bolded('Status:')} {accent(f'Account-{account_num}')} "
-                f"({email}{tag}){_tokens_marker(account_tokens)}"
-            )
-            for out in _with_previous(line, previous, 2, printer.terminal_columns()):
-                print(out)
-            print(f"  {dimmed(f'Total managed accounts: {total}')}")
+                line = header + _tokens_marker(account_tokens)
+                for out in _with_previous(line, previous, 2, printer.terminal_columns()):
+                    print(out)
+                print(f"  {dimmed(f'Total managed accounts: {total}')}")
             layout = self._bar_layout(
                 indent=2, blocks=[(entry, login_expires_at, account_tokens)]
             )

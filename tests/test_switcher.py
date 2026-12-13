@@ -17586,3 +17586,38 @@ class TestTokenFiguresOff:
         assert "Switched to Account-2" in out and "├ 5h:" in out and "↑" not in out
         assert [name for name in _TOKEN_MODULES if name in sys.modules] == []
         assert not (switcher.backup_dir / "history").exists()
+
+    def test_status_prints_its_header_before_the_usage_fetch_and_reads_no_plan(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        # The header needs no usage reading without the figures, so it is out
+        # before the fetch starts; only the figures' billing period reads the plan.
+        TestTokenFigures()._transcript(temp_home, time.time())
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        collect = switcher._collect_usage_entries
+        printed_before_fetch = []
+
+        def collect_after_the_header(*args, **kwargs):
+            printed_before_fetch.append(capsys.readouterr().out)
+            return collect(*args, **kwargs)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(creds, False)), \
+             patch.object(switcher, "_collect_usage_entries", side_effect=collect_after_the_header), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 25.0}})), \
+             patch.object(switcher, "_subscription_store", side_effect=AssertionError("plan store read")):
+            switcher.status()
+            printed_after_fetch = capsys.readouterr().out
+            payload = switcher.status(json_output=True)
+
+        assert printed_before_fetch[0] == (
+            "Status: Account-1 (test@example.com)\n  Total managed accounts: 2\n"
+        )
+        assert "5h:" in printed_after_fetch and "25%" in printed_after_fetch
+        assert "Status:" not in printed_after_fetch
+        assert payload["active"]["usageStatus"] == "ok" and "tokens" not in payload["active"]
