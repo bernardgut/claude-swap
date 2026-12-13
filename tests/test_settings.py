@@ -1076,14 +1076,14 @@ class TestAccountDialogHint:
 
 
 class TestTokenSettings:
-    def test_missing_file_shows_tokens_and_uses_the_calendar_month(self, tmp_path: Path):
-        assert load_token_settings(tmp_path) == TokenSettings(show=True, billing_day=None)
+    def test_missing_file_hides_tokens_and_uses_the_calendar_month(self, tmp_path: Path):
+        assert load_token_settings(tmp_path) == TokenSettings(show=False, billing_day=None)
 
     def test_reads_both_keys(self, tmp_path: Path):
         settings_path(tmp_path).write_text(
-            json.dumps({"tokens": {"show": False, "billingDay": 14}})
+            json.dumps({"tokens": {"show": True, "billingDay": 14}})
         )
-        assert load_token_settings(tmp_path) == TokenSettings(show=False, billing_day=14)
+        assert load_token_settings(tmp_path) == TokenSettings(show=True, billing_day=14)
 
     @pytest.mark.parametrize("day", [0, 32, "14", 14.5, True, None])
     def test_a_bad_billing_day_falls_back_to_the_calendar_month(self, tmp_path: Path, day, caplog):
@@ -1095,13 +1095,13 @@ class TestTokenSettings:
     def test_a_non_boolean_show_keeps_the_default(self, tmp_path: Path, caplog):
         settings_path(tmp_path).write_text(json.dumps({"tokens": {"show": "no"}}))
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
-            assert load_token_settings(tmp_path).show is True
+            assert load_token_settings(tmp_path).show is False
         assert "tokens.show" in caplog.text
 
     def test_set_and_unset(self, tmp_path: Path):
-        assert set_setting(tmp_path, "tokens.show", "false") is False
+        assert set_setting(tmp_path, "tokens.show", "true") is True
         assert set_setting(tmp_path, "tokens.billingDay", "14") == 14
-        assert load_token_settings(tmp_path) == TokenSettings(show=False, billing_day=14)
+        assert load_token_settings(tmp_path) == TokenSettings(show=True, billing_day=14)
         assert unset_setting(tmp_path, "tokens.billingDay") is True
         assert load_token_settings(tmp_path).billing_day is None
 

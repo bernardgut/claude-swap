@@ -866,7 +866,8 @@ def build(
     })
     # Bound to time.time as a default argument, which patching time.time does not reach.
     sw._usage_store.clock = lambda: NOW
-    for key, value in sc.settings.items():
+    # The figures are off by default; a scenario that hides them sets tokens.show false.
+    for key, value in {"tokens.show": "true", **sc.settings}.items():
         set_setting(sw.backup_dir, key, value)
 
     # Fresh records, so the plan store fetches none of them.

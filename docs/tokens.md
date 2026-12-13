@@ -1,6 +1,6 @@
 # Token figures
 
-`cswap list`, `cswap status` and the list `cswap switch` prints show, beside each usage window, how many tokens this computer sent to and received from the model on that account while the window has been open, and on the account header how many since the billing period began and in the period before it; the TUI, `cswap watch`, the menu bar and `cswap auto` read no transcripts. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`, or `projects` in `CLAUDE_CONFIG_DIR` when that is set, which then keeps a history of its own); nothing is asked of the usage API for them.
+With `tokens.show` on, `cswap list`, `cswap status` and the list `cswap switch` prints show, beside each usage window, how many tokens this computer sent to and received from the model on that account while the window has been open, and on the account header how many since the billing period began and in the period before it; the TUI, `cswap watch`, the menu bar and `cswap auto` read no transcripts. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`, or `projects` in `CLAUDE_CONFIG_DIR` when that is set, which then keeps a history of its own); nothing is asked of the usage API for them.
 
 ```
   8: name@example.com · Team · ↑9.8G ↓41.2M since Nov 14 · previous: ↑38.5G ↓162.0M
@@ -37,7 +37,7 @@ Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, 30
 
 ## Settings
 
-- `cswap config set tokens.show false` turns the figures off; the views and `--json` are then exactly as without them, and no transcript is read.
+- The figures are off by default; `cswap config set tokens.show true` turns them on. Off, the views and `--json` are exactly as without them, and no transcript is read. `cswap tokens` reads the transcripts whatever `tokens.show` says, since reading them is what it is for.
 - `cswap config set tokens.billingDay 14` starts the billing period on the 14th for accounts without a usable subscription date: none in the profile, a subscription not begun yet, or a lapsed plan.
 
 ## Not visible here

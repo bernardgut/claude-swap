@@ -16831,7 +16831,12 @@ class TestTokenFigures:
         return mock_response
 
     def _switcher(
-        self, sample_sequence_data: dict, now: float, switched: bool = True, budget: bool = True
+        self,
+        sample_sequence_data: dict,
+        now: float,
+        switched: bool = True,
+        budget: bool = True,
+        show: bool = True,
     ) -> ClaudeAccountSwitcher:
         """Two slots; the live login is slot 1, whose credential these tests
         leave unreadable (its rows say "no credentials"), while slot 2 has a
@@ -16839,7 +16844,9 @@ class TestTokenFigures:
         active before the transcript's requests, so they are credited to the
         slot that draws rows. With ``budget`` the switcher is built as cli.main
         builds one for list, status and a switch, its read budget counted
-        from now; without, as the menu bar's is, with no origin."""
+        from now; without, as the menu bar's is, with no origin. With
+        ``show`` the figures are turned on; without, ``tokens.show`` keeps its
+        default, off."""
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         if budget:
             switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
@@ -16847,6 +16854,8 @@ class TestTokenFigures:
             switcher = ClaudeAccountSwitcher()
         switcher._setup_directories()
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        if show:
+            set_setting(switcher.backup_dir, "tokens.show", "true")
         # The period starts on the local day of five minutes ago, before every
         # request here, so the figure is complete whatever the date and hour in a
         # zone whose offset is a whole number of hours (token_windows docstring).
@@ -16979,6 +16988,16 @@ class TestTokenFigures:
             switcher.list_accounts()
         out = capsys.readouterr().out
         assert "↑" not in out and "├ 5h:" in out and "since" not in out
+
+    def test_cswap_tokens_reads_the_transcripts_with_the_figures_off(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now, show=False)
+        totals, prompts, _coverage = switcher.token_report(now - 3600)
+        assert (totals["2"]["sent"], totals["2"]["received"]) == (2100, 30)
+        assert [prompt.sent for prompt in prompts] == [2100]
 
     def test_without_transcripts_nothing_changes(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
@@ -17401,7 +17420,9 @@ class TestTokenBudgetOrigin:
         )
         if origin is not None:
             switcher._token_budget_from = origin
-        # As in TestTokenFigures._switcher: the period starts before every request here.
+        # As in TestTokenFigures._switcher: the figures on, the period starting
+        # before every request here.
+        set_setting(switcher.backup_dir, "tokens.show", "true")
         set_setting(switcher.backup_dir, "tokens.billingDay", str(datetime.fromtimestamp(now - 300).day))
         # A valid stored login, so the list after the switch refreshes no token.
         creds_store[("2", "account2@example.com")] = json.dumps(

@@ -169,15 +169,15 @@ class TokenSettings:
     section), read from this computer's Claude Code transcripts.
 
     ``show``: draw the tokens sent and received beside each usage window and
-    the billing-period total on the account header. Off leaves the views as
-    they were and reads no transcript.
+    the billing-period total on the account header. Off, the default, leaves
+    the views as they were and reads no transcript.
 
     ``billing_day``: the day of the month a billing period starts, for an
     account whose profile carries no subscription date. Unset means the
     calendar month.
     """
 
-    show: bool = True
+    show: bool = False
     billing_day: int | None = None
 
 
