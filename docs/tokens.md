@@ -23,6 +23,8 @@
 
 Which account paid for a request is an estimate. Each request is credited to the account that was active when it was sent, taken from the account changes cswap logs (switches, forced activations, a `cswap add` or credential update of the login Claude Code is using, and the swaps, moves, removals and additions that renumber slots). A request already in flight when a switch lands stays with the account that sent it. Requests sent within a minute after a switch are the ones whose account rests on Claude Code having picked up the new login at once; `cswap tokens` lists their share.
 
+A `cswap run` session is credited to the account it runs as when its transcript names that login (Claude Code 2.1.331 and 2.1.332 do) and the login is a stored account that was not the default login's when the session began; none of its requests counts as sent just after a switch. Requests that a resumed or forked session copied stay with the session they were sent in.
+
 This is the one known limitation. A running Claude Code, the VS Code extension in particular, can keep using the login it started with for longer than that minute; measured on one machine during a fast auto-switch rotation, requests from several hours were credited to an account whose own usage reading showed no open window. Where the server's percentage and the local figure disagree, the server is right about who paid.
 
 Only the split between accounts is estimated: every request is counted once, on one account. `cswap tokens` states the estimate in one line under its title, while `cswap list` and `cswap status` print no note; the `--json` of all three carries `accountsEstimated: true`. A figure's `complete: true` means every transcript its span needs was read, not that each request's account is right.
@@ -40,6 +42,6 @@ Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, 30
 
 ## Not visible here
 
-Usage that never passed through this computer (claude.ai, other machines on the same account), `cswap run` sessions (they run with their own config directory), requests that leave no usage record (compaction, title generation, away summaries), transcripts Claude Code deleted before the first read, and a login changed outside cswap, until `cswap add` records it (requests between Claude Code's own sign-in and the add stay with the previous account).
+Usage that never passed through this computer (claude.ai, other machines on the same account), `cswap run` sessions with `run.shareHistory` off (they keep their transcripts in their own config directory), requests that leave no usage record (compaction, title generation, away summaries), transcripts Claude Code deleted before the first read, and a login changed outside cswap, until `cswap add` records it (requests between Claude Code's own sign-in and the add stay with the previous account).
 
 The numbers behind these rules, and how the transcripts are read, are in the docstring of `src/claude_swap/tokens.py`; which span each row covers is derived in `src/claude_swap/token_windows.py`. The `--json` fields are in [json-output.md](json-output.md).

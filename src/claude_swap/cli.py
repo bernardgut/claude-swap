@@ -577,24 +577,6 @@ def _tokens_command(argv: list[str]) -> None:
         _print_tokens_report(hours, totals, listed, coverage)
 
 
-def _stored_logins(switcher: ClaudeAccountSwitcher) -> dict[tuple[str, str], str]:
-    """``(accountUuid, organizationUuid)`` -> slot for every stored account.
-
-    Lets the token ledger credit a `cswap run` session to the account it ran
-    as (tokens.Ledger._own_login_sessions). Accounts stored without an
-    account id are left out; their sessions are credited by the switch log.
-    """
-    data = switcher._get_sequence_data() or {}
-    logins: dict[tuple[str, str], str] = {}
-    for slot, record in (data.get("accounts") or {}).items():
-        if not isinstance(record, dict):
-            continue
-        account_uuid = record.get("uuid") or ""
-        if account_uuid:
-            logins[(account_uuid, record.get("organizationUuid") or "")] = str(slot)
-    return logins
-
-
 def _tokens_json(hours: float, totals: dict, prompts: list, coverage=None) -> dict:
     """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
     out = {

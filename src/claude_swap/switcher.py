@@ -412,6 +412,24 @@ class TokenView:
     failed: bool = False
 
 
+def _stored_logins(data: dict) -> dict[tuple[str, str], str]:
+    """``(accountUuid, organizationUuid)`` -> slot for every stored account.
+
+    Lets the token ledger credit a `cswap run` session to the account it ran
+    as (``tokens.Roster.logins``). Accounts stored without an account id are
+    left out; their sessions are credited by the switch log.
+    """
+    logins: dict[tuple[str, str], str] = {}
+    for slot, record in (data.get("accounts") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        account_uuid = record.get("uuid") or ""
+        org_uuid = record.get("organizationUuid") or ""
+        if account_uuid and isinstance(account_uuid, str) and isinstance(org_uuid, str):
+            logins[(account_uuid, org_uuid)] = str(slot)
+    return logins
+
+
 def _token_cells(account_tokens: AccountTokens | None) -> dict[str, TokenCell] | None:
     """The token cell of each usage row, by label; None when the view shows
     no tokens."""
@@ -7863,10 +7881,11 @@ class ClaudeAccountSwitcher:
         data: dict | None = None,
         active: str | None = None,
     ) -> token_ledger.Roster:
-        """Today's slots for crediting tokens: slot -> identity key, and the
-        live slot. From ``accounts_info`` when a pass has built it, else from
-        the sequence data (``data``, read if not given) with ``active`` or the
-        live login's slot. Touches no credential.
+        """Today's slots for crediting tokens: slot -> identity key, the live
+        slot, and the stored logins (``_stored_logins``). From
+        ``accounts_info`` when a pass has built it, its logins from the
+        sequence data, else all from the sequence data (``data``, read if not
+        given) with ``active`` or the live login's slot. Touches no credential.
         """
         if accounts_info is not None:
             slots = {
@@ -7876,7 +7895,11 @@ class ClaudeAccountSwitcher:
             live = next(
                 (str(info[0]) for info in accounts_info if info[4]), None
             )
-            return token_ledger.Roster(slots, live)
+            try:
+                logins = _stored_logins(self._get_sequence_data() or {})
+            except ClaudeSwitchError:
+                logins = {}  # every session is then credited by the switch log
+            return token_ledger.Roster(slots, live, logins)
         if data is None:
             data = self._get_sequence_data_migrated() or {}
         slots = {
@@ -7886,7 +7909,7 @@ class ClaudeAccountSwitcher:
         }
         if active is None:
             active = self.current_account_number()
-        return token_ledger.Roster(slots, str(active) if active is not None else None)
+        return token_ledger.Roster(slots, str(active) if active is not None else None, _stored_logins(data))
 
     def _start_token_scan(
         self, roster: token_ledger.Roster

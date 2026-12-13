@@ -16775,7 +16775,9 @@ class TestTokenFigures:
     def _iso(self, ts: float) -> str:
         return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
-    def _transcript(self, temp_home: Path, now: float) -> None:
+    def _transcript(self, temp_home: Path, now: float, owner: str | None = None) -> None:
+        """Three records of one session, after a ``session-owner`` record
+        naming account id ``owner`` when one is given."""
         project = temp_home / ".claude" / "projects" / "-home-x-proj"
         project.mkdir(parents=True)
         records = [
@@ -16790,6 +16792,8 @@ class TestTokenFigures:
                 "usage": {"input_tokens": 50, "cache_read_input_tokens": 1000,
                           "cache_creation_input_tokens": 50, "output_tokens": 20}}},
         ]
+        if owner is not None:
+            records.insert(0, {"type": "session-owner", "accountUuid": owner, "organizationUuid": ""})
         with open(project / "s.jsonl", "w", encoding="utf-8") as fh:
             for record in records:
                 fh.write(json.dumps(record) + "\n")
@@ -16866,6 +16870,20 @@ class TestTokenFigures:
         assert "· ↑2.1k ↓30 since" in second
         assert second.count("↑   2.1k ↓     30") == 2  # the 5h and 7d rows
         assert "still reading" not in out and "skipped" not in out
+
+    def test_a_cswap_run_session_counts_on_the_account_it_runs_as(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        # Nothing is logged and slot 1 is live, so by time slot 1 would pay;
+        # the transcript names slot 2's login.
+        now = time.time()
+        self._transcript(temp_home, now, owner="uuid-2")
+        switcher = self._switcher(sample_sequence_data, now, switched=False)
+        with self._patched(switcher, now):
+            switcher.list_accounts()
+        first, second = capsys.readouterr().out.split("\n\n")[:2]
+        assert "· ↑0 ↓0 since" in first
+        assert "· ↑2.1k ↓30 since" in second
 
     def test_the_setting_turns_the_figures_off_and_reads_nothing(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys

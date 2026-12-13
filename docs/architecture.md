@@ -30,7 +30,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `usage_readings.py` keeps every usage reading that changed, for comparing token use with the server's percentages over time.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
-- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.
+- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.
 
 **Storage and platform.** Leaf modules that the core calls.
 
@@ -67,7 +67,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `cache/usage_readings/` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`) |
-| `cache/tokens_ledger.fork.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), and the account changes read from the log |
+| `cache/tokens_ledger.fork.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed |
 | `cache/tokens_ledger.json` | `tokens.py` | The version 4 ledger written by `cswap tokens` of the 1.6.0 release. `tokens.py` never writes it, and reads it only while `tokens_ledger.fork.json` is missing, taking over the history of a version 3 ledger with `events` and `hours` |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
