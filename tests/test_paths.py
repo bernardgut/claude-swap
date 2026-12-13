@@ -7,12 +7,16 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from claude_swap import tokens, usage_readings
 from claude_swap.exceptions import MigrationError
 from claude_swap.models import Platform
 from claude_swap.paths import (
@@ -38,6 +42,30 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USERPROFILE", str(home))
     with patch("pathlib.Path.home", return_value=home):
         yield home
+
+
+def _fill_history(root: Path, home: Path) -> dict[str, bytes]:
+    """Fill ``root``'s history/ as a first run does, with a token ledger read
+    from a made-up transcript and one usage reading, and return its files."""
+    project = home / ".claude" / "projects" / "-home-x-app"
+    project.mkdir(parents=True, exist_ok=True)
+    sent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+    reply = {"type": "assistant", "timestamp": sent, "message": {
+        "id": "m1", "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}}}
+    (project / "s.jsonl").write_text(json.dumps(reply) + "\n")
+    assert tokens.Ledger(root, config_dir=home / ".claude").refresh(tokens.Roster({}), force=True)
+    now = time.time()
+    reading = usage_readings.Reading("1", "user@example.com", "", {"five_hour": {"pct": 1.0}}, now)
+    assert usage_readings.record(root, [reading], now) == 1
+    return _history_files(root)
+
+
+def _history_files(root: Path) -> dict[str, bytes]:
+    """The bytes of each file in ``root``'s history/ by name; empty without one."""
+    history = root / "history"
+    if not history.exists():
+        return {}
+    return {path.name: path.read_bytes() for path in history.iterdir()}
 
 
 class TestGetClaudeConfigHome:
@@ -308,15 +336,12 @@ class TestMigrateLegacyBackupDir:
         assert (legacy / "sequence.json").read_text() == '{"src": "legacy"}'
         assert (target / "sequence.json").read_text() == '{"src": "target"}'
 
-    def test_target_holding_the_token_history_still_collides(self, isolated_home: Path):
-        """The token ledger and the usage readings cannot be rebuilt, so a
-        target holding them besides the cache and the log is refused, not
-        wiped."""
-        import json
-        import time
-
-        from claude_swap import tokens, usage_readings
-
+    def test_target_history_is_carried_across_when_the_legacy_has_none(
+        self, isolated_home: Path
+    ):
+        """A first run on a fresh box may write the token and usage history
+        before the legacy root is synced in. That history cannot be rebuilt,
+        so the move keeps it while the cache and the log go."""
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
         (legacy / "sequence.json").write_text('{"src": "legacy"}')
@@ -325,24 +350,106 @@ class TestMigrateLegacyBackupDir:
         (target / "cache").mkdir(parents=True)
         (target / "cache" / "update_check.json").write_text("{}")
         (target / "claude-swap.log").write_text("noise")
-        project = isolated_home / ".claude" / "projects" / "-home-x-app"
-        project.mkdir(parents=True)
-        sent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
-        reply = {"type": "assistant", "timestamp": sent, "message": {
-            "id": "m1", "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}}}
-        (project / "s.jsonl").write_text(json.dumps(reply) + "\n")
-        ledger = tokens.Ledger(target, config_dir=isolated_home / ".claude")
-        assert ledger.refresh(tokens.Roster({}), force=True)
-        now = time.time()
-        reading = usage_readings.Reading("1", "user@example.com", "", {"five_hour": {"pct": 1.0}}, now)
-        assert usage_readings.record(target, [reading], now) == 1
-        saved = {path: path.read_bytes() for path in (target / "history").iterdir()}
+        saved = _fill_history(target, isolated_home)
 
-        with pytest.raises(MigrationError, match="Refusing to merge"):
+        assert migrate_legacy_backup_dir(target) is True
+        assert not legacy.exists()
+        assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert _history_files(target) == saved
+        assert not (target / "cache").exists()
+        assert not (target / "claude-swap.log").exists()
+        if os.name != "nt":
+            assert (target / "history").stat().st_mode & 0o777 == 0o700
+            assert (target / "history" / "tokens.json").stat().st_mode & 0o777 == 0o600
+
+    @pytest.mark.parametrize("legacy_history", [False, True], ids=["legacy-without", "legacy-with"])
+    def test_a_history_holding_only_lock_files_is_throwaway(
+        self, isolated_home: Path, legacy_history: bool
+    ):
+        """A first run stopped before its first save leaves only a lock."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        if legacy_history:
+            (legacy / "history").mkdir()
+            (legacy / "history" / "tokens.json").write_text('{"src": "legacy"}')
+
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "history").mkdir(parents=True)
+        (target / "history" / ".tokens.lock").write_text("")
+        (target / "claude-swap.log").write_text("noise")
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
+        kept = {"tokens.json": b'{"src": "legacy"}'} if legacy_history else {}
+        assert _history_files(target) == kept
+
+    def test_both_roots_holding_history_collide(self, isolated_home: Path):
+        """Two histories are not merged: neither is touched, and the error
+        names the folder."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        (legacy / "history").mkdir(parents=True)
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        (legacy / "history" / "tokens.json").write_text('{"src": "legacy"}')
+
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "cache").mkdir(parents=True)
+        (target / "claude-swap.log").write_text("noise")
+        saved = _fill_history(target, isolated_home)
+
+        with pytest.raises(MigrationError, match="Refusing to merge") as refused:
             migrate_legacy_backup_dir(target)
-        assert {path: path.read_bytes() for path in (target / "history").iterdir()} == saved
-        assert ledger.cache_path in saved and len(saved) == 5
+        assert "history/" in str(refused.value)
+        assert _history_files(target) == saved and len(saved) == 5
+        assert _history_files(legacy) == {"tokens.json": b'{"src": "legacy"}'}
         assert (legacy / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert (target / "claude-swap.log").read_text() == "noise"
+
+    def test_a_failed_move_after_the_history_was_carried_loses_nothing(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The target's history goes into the legacy root before the move, so
+        a move that fails leaves it there for the next run to bring."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        saved = _fill_history(target, isolated_home)
+        move = shutil.move
+
+        def failing_move(src, dst, *args, **kwargs):
+            if Path(src) == legacy:
+                raise PermissionError("simulated EACCES")
+            return move(src, dst, *args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr("claude_swap.paths.shutil.move", failing_move)
+            with pytest.raises(MigrationError, match="failed"):
+                migrate_legacy_backup_dir(target)
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not legacy.exists()
+        assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert _history_files(target) == saved
+
+    def test_legacy_history_is_carried_by_the_move(self, isolated_home: Path):
+        """A legacy root's history, as in one synced from a Mac, where the
+        legacy path is the backup root, arrives intact; the target's cache,
+        holding the ledger of the 1.6.0 release, is wiped."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        saved = _fill_history(legacy, isolated_home)
+
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "cache").mkdir(parents=True)
+        (target / "cache" / "tokens_ledger.json").write_text('{"version": 4}')
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not legacy.exists()
+        assert _history_files(target) == saved and len(saved) == 5
+        assert not (target / "cache").exists()
 
     def test_resumes_after_interrupted_move(self, isolated_home: Path):
         """Flag present + legacy still there = previous run was interrupted.

@@ -155,7 +155,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
 - **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
-- **`cache/` holds only what can be fetched or read again.** The move from `~/.claude-swap-backup` may wipe it. What cannot be rebuilt, the token ledger and the usage readings, lives in `history/` (`paths.get_history_dir`), which only `cswap purge` removes.
+- **`cache/` holds only what can be fetched or read again.** The move from `~/.claude-swap-backup` may wipe it. What cannot be rebuilt, the token ledger and the usage readings, lives in `history/` (`paths.get_history_dir`), which that move carries across instead of wiping.
 
 ## Tests
 

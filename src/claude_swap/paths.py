@@ -148,32 +148,73 @@ HISTORY_DIRNAME = "history"
 def get_history_dir(backup_root: Path) -> Path:
     """Return the backup root's ``history/``: what cswap keeps that cannot be
     fetched or read again, the token ledger (``tokens.py``) and the usage
-    readings (``usage_readings.py``). Unlike ``cache/``, it is never wiped to
-    make room for a migration."""
+    readings (``usage_readings.py``). Unlike ``cache/``, it is not throwaway:
+    the move from the legacy backup root carries it across
+    (:func:`migrate_legacy_backup_dir`)."""
     return backup_root / HISTORY_DIRNAME
 
 
 # Names that any prior cswap run may have created in the backup root without
 # user data being present (logger output, update-check + usage cache). The
 # migration treats a target containing only these as effectively empty, since
-# wiping them loses no real state. HISTORY_DIRNAME is not one of them.
+# wiping them loses no real state. HISTORY_DIRNAME is not one of them: the
+# migration carries it across (_carry_history).
 _THROWAWAY_NAMES = {"cache"}
 _THROWAWAY_PREFIXES = ("claude-swap.log",)
 
 
 def _target_has_meaningful_data(target: Path) -> bool:
-    """Return True if target contains anything beyond throwaway artifacts."""
+    """Return True if target contains anything beyond throwaway artifacts
+    and the ``history/`` that :func:`_carry_history` takes across."""
     try:
         entries = list(target.iterdir())
     except (FileNotFoundError, NotADirectoryError):
         return False
     for entry in entries:
-        if entry.name in _THROWAWAY_NAMES:
+        if entry.name in _THROWAWAY_NAMES or entry.name == HISTORY_DIRNAME:
             continue
         if any(entry.name.startswith(p) for p in _THROWAWAY_PREFIXES):
             continue
         return True
     return False
+
+
+def _history_holds_data(history: Path) -> bool:
+    """Return True if ``history`` holds anything beyond the ``.<name>.lock``
+    files that a run stopped before its first save leaves."""
+    try:
+        entries = list(history.iterdir())
+    except FileNotFoundError:
+        return False
+    except NotADirectoryError:
+        return True
+    return any(not (e.name.startswith(".") and e.name.endswith(".lock")) for e in entries)
+
+
+def _carry_history(target: Path, legacy: Path) -> None:
+    """Move the target's ``history/`` into the legacy root, which the
+    migration then moves to the target with it.
+
+    A run stopped after this finds the history in the legacy root and only
+    throwaway artifacts in the target, so the next run carries it on. A
+    ``history/`` holding only lock files stays, and is wiped with the
+    throwaway artifacts.
+
+    Raises:
+        MigrationError: when the legacy root holds a ``history/`` too.
+    """
+    history = get_history_dir(target)
+    if not _history_holds_data(history):
+        return
+    destination = get_history_dir(legacy)
+    if os.path.lexists(destination):
+        raise MigrationError(
+            f"Both legacy ({legacy}) and new ({target}) backup paths hold token "
+            f"and usage history ({HISTORY_DIRNAME}/). Refusing to merge or "
+            f"overwrite: inspect both {HISTORY_DIRNAME}/ folders and move the "
+            f"stale one aside before re-running."
+        )
+    shutil.move(history, destination)
 
 
 def _wipe_throwaway_artifacts(target: Path) -> None:
@@ -216,7 +257,10 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
       target only holds throwaway artifacts (cache/, log files) that any
       prior cswap run may have laid down before legacy reappeared (e.g.
       first run on a fresh box, then legacy synced in from another machine).
-      In that case wipe the artifacts and migrate normally.
+      In that case wipe the artifacts and migrate normally. A ``history/``
+      beside them cannot be rebuilt: it moves into the legacy root first and
+      arrives with it, unless the legacy root holds one too, which is a
+      collision (:func:`_carry_history`).
 
     Returns:
         True if the move ran in this call, False if it was a no-op.
@@ -252,6 +296,7 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
                     f"Refusing to merge or overwrite — inspect both and remove the "
                     f"stale one manually before re-running."
                 )
+            _carry_history(target, legacy)
             _wipe_throwaway_artifacts(target)
 
         target.parent.mkdir(parents=True, exist_ok=True)
