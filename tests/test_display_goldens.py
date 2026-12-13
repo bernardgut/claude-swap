@@ -376,6 +376,20 @@ def billing_day() -> Scenario:
     )
 
 
+def usable_first() -> Scenario:
+    """The fleet over a 60-day history, with slot 1 at its 5h limit.
+
+    The history holds every previous period, so each header ends in
+    ``previous:``. Slot 1, the active account, is usable again in 3h 20m
+    and slot 13 in a day, so under ``--usable-first`` both follow the
+    usable accounts and read ``· usable in``.
+    """
+    full = fleet()
+    first, *others = full.accounts
+    usage = {**first.entry.last_good, "five_hour": window(100, 3 * H + 20 * M)}
+    return replace(full, accounts=(replace(first, entry=reading(usage)), *others), cleanup_days=60)
+
+
 def older() -> Scenario:
     """Previous billing periods against a 32-day history.
 
@@ -452,6 +466,7 @@ def _off(scenario):
 SCENARIOS = {
     "fleet": fleet,
     "fleet-off": _off(fleet),
+    "usable-first": usable_first,
     "worst": worst,
     "worst-aged": lambda: worst(age=240),
     "notes": small,
@@ -478,7 +493,8 @@ class Case:
     """One rendering: a view of a scenario in a state, and the golden it must match.
 
     ``columns`` None is piped output, rendered with ``COLUMNS`` set to
-    ``piped_columns``; otherwise a terminal that wide.
+    ``piped_columns``; otherwise a terminal that wide. ``usable_first``
+    orders a list as ``--usable-first`` does.
     """
 
     golden: str
@@ -488,6 +504,7 @@ class Case:
     state: str = "complete"
     colour: bool = False
     piped_columns: int = 20
+    usable_first: bool = False
 
 
 # Cases that share a golden render the same bytes and must keep doing so. A
@@ -509,6 +526,19 @@ CASES = [
     Case("fleet--switch.txt", "fleet", "switch-2"),
     Case("fleet-off--list.txt", "fleet-off", "list"),
     Case("fleet-off--status.txt", "fleet-off", "status"),
+    # Plain, slot 13's header with "· usable in" is 91 columns and slot 1's 102;
+    # with bars slot 1's is 107, wider than the 102 the bars need, where it would
+    # fit without "· usable in" (87).
+    *(
+        Case(golden, "usable-first", view, columns, usable_first=True)
+        for golden, view, columns in (
+            ("usable-first--list.txt", "list", None),
+            ("usable-first--list--91.txt", "list", 91),
+            ("usable-first--list--90.txt", "list", 90),
+            ("usable-first--list--102.txt", "list", 102),
+            ("usable-first--list.json", "list-json", None),
+        )
+    ),
     # The widest usual block: its bars need 99 columns in list and 96 in status,
     # its plain rows 88 and 85, and each 9 more with an age suffix (worst-aged).
     *(
@@ -592,7 +622,7 @@ CASES += [replace(case, piped_columns=10_000) for case in CASES
           if case.columns is None and case.golden.endswith(".txt")]
 
 # The scenarios whose JSON goldens hold the whole payload; the others hold _projection.
-_FULL_PAYLOADS = ("fleet", "wire", "wire-off")
+_FULL_PAYLOADS = ("fleet", "usable-first", "wire", "wire-off")
 
 
 # -- The home, the clocks and the view ----------------------------------------
@@ -936,12 +966,12 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     monkeypatch.setattr(printer, "_colors_enabled", case.colour)
     capsys.readouterr()
     if case.view == "list":
-        sw.list_accounts()
+        sw.list_accounts(usable_first=case.usable_first)
     elif case.view == "status":
         sw.status()
     elif case.view.endswith("-json"):
         if case.view == "list-json":
-            payload = sw.list_accounts(json_output=True)
+            payload = sw.list_accounts(json_output=True, usable_first=case.usable_first)
         else:
             payload = sw.status(json_output=True)
         if case.scenario not in _FULL_PAYLOADS:
