@@ -2272,15 +2272,19 @@ class TestImportUsage:
         assert row.slot is None and row.five_hour.pct == 42.0
 
     def test_adopted_readings_are_not_recorded_while_the_token_figures_are_off(
-        self, temp_home: Path
+        self, temp_home: Path, monkeypatch
     ):
+        from tests.test_switcher import _TOKEN_MODULES, TestTokenFiguresOff
+
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com", "org-a")
+        TestTokenFiguresOff._unload_token_modules(monkeypatch)
         self._import(s, temp_home, _usage_document(_usage_row("alice@example.com", "org-a", pct=42.0)))
 
         stored = s._usage_store.entries({"1": ("alice@example.com", "org-a")})["1"]
         assert stored.last_good["five_hour"]["pct"] == 42.0
         assert not (s.backup_dir / "history").exists()
+        assert [name for name in _TOKEN_MODULES if name in sys.modules] == []
 
     def test_a_window_without_a_figure_is_adopted(self, temp_home: Path, capsys):
         # ``list --json`` prints ``"pct": null`` for a window reported without a
