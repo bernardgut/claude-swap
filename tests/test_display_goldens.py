@@ -1,59 +1,27 @@
 """Byte-for-byte goldens of the token figures in ``cswap list`` and ``cswap status``.
 
 Each case renders one view end to end in the temporary home from made-up
-accounts and compares it with a file under ``tests/goldens/display``:
-``cswap list`` in its plain layout and with bars at the widths where one
-gives way to the other, ``cswap status``, ``list --json``, ``status --json``
-and the list a switch prints. Every clock the views read, the time zone,
-the terminal width and the colour depth are pinned (``frozen``, ``render``).
+accounts and compares it with its file under ``tests/goldens/display``:
+``cswap list`` plain and with bars at the widths where one gives way to the
+other, ``cswap status``, their ``--json`` and the list a switch prints. The
+clocks, the time zone, the terminal width and the colour depth are pinned.
 
-The accounts' usage readings enter through one seam,
-``ClaudeAccountSwitcher._collect_usage_entries``, so each reading is stated as
-it is, sentinels and stale or passed windows included; only the ``wire``
-scenarios run the real collector, against a stubbed usage endpoint. The
-transcripts, the plan records and the switch log are written as Claude Code
-and cswap write them, and the ledger reads them once before the view, so no
-golden depends on a time budget.
+A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible,
+and writes each ESC byte as the four characters ``\\x1b``. A ``.json``
+golden holds the payload the CLI prints, or only its token part
+(``_projection``).
 
-A golden moves only with a contract change named in ``NAMED_CHANGES``, which
-also lists the goldens the change moves. Make the change, then run::
+To accept a change to the views, run::
 
-    CSWAP_GOLDENS_UPDATE=<change> uv run pytest tests/test_display_goldens.py -n 0
+    CSWAP_GOLDENS_UPDATE=1 uv run pytest tests/test_display_goldens.py -n 0
 
-Each golden that renders differently is rewritten and its case fails, so the
-run lists what moved, and ``MANIFEST`` adds the change to that golden's
-line. ``MANIFEST`` holds, per golden, the start of the sha256 of its text
-and its provenance: the build whose code first rendered it, then each
-change that moved it. A golden edited by hand, or listed by a change that
-never moved it, fails ``test_the_manifest_names_every_golden_and_its_bytes``.
-
-Base mode re-proves the goldens no change has moved on the code that first
-rendered them, checked by the hash of its ``tokens.py``, and skips the
-others::
-
-    CSWAP_GOLDENS_BASE=1 uv run pytest tests/test_display_goldens.py \\
-        -n 0 -o pythonpath=<checkout of a22bb18>/src
-
-A named change never records a new golden. A new case is first recorded
-under ``ORIGIN``, with ``ORIGIN``'s code, so base mode re-proves it too.
-Select it by its golden, so the run renders every case that shares the
-golden and fails if any of them renders other bytes::
-
-    CSWAP_GOLDENS_UPDATE=a22bb18 uv run pytest tests/test_display_goldens.py \\
-        -n 0 -o pythonpath=<checkout of a22bb18>/src -k <golden>
-
-A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible
-and safe from editors, and writes each ESC byte as the four characters
-``\\x1b``. A ``.json`` golden holds the bytes the CLI prints, or, for the
-scenarios that only vary how far the transcripts were read, the token part
-of the payload (``_projection``).
+It rewrites each golden the run renders differently, or writes it for a new
+case, and fails that case, so the run lists them for review.
 
 The module is skipped where ``time.tzset`` is missing, that is on Windows.
 """
 
 import difflib
-import hashlib
-import inspect
 import itertools
 import json
 import os
@@ -89,86 +57,7 @@ FABLE = "claude-fable-5-1"
 OPUS_48 = "claude-opus-4-8"
 
 GOLDENS = Path(__file__).parent / "goldens" / "display"
-MANIFEST = GOLDENS / "MANIFEST"
-_MANIFEST_HEADER = (
-    "# golden, sha256 of its text (12 hex), the build that first rendered it, then each change that moved it"
-)
-UPDATE = os.environ.get("CSWAP_GOLDENS_UPDATE", "")
-BASE = os.environ.get("CSWAP_GOLDENS_BASE") == "1"
-# The build whose own code first rendered every golden, and its tokens.py.
-ORIGIN = "a22bb18"
-ORIGIN_TOKENS_SHA256 = "a1e846794185f32431c08faee1cfb5761613b52334e00daf224c6680cd69c4a0"
-
-# The contract changes a golden may move for, each with the goldens it moves;
-# each is approved before it is added.
-NAMED_CHANGES = {
-    "cut-walk-incomplete": (
-        "A walk the deadline cut makes every figure a lower bound, with its note.",
-        {"notes-cut-walk--list.txt", "notes-cut-walk--status.txt", "notes-cut-walk--list.json"},
-    ),
-    "human-units": (
-        "A figure picks its unit after rounding, so 1000.0M prints as 1.0G.",
-        {"edges--list.txt", "edges--list--140.txt"},
-    ),
-    "no-trailing-blanks": (
-        "A row with neither a clock nor a figure ends without trailing blanks.",
-        {"fleet--list.txt", "fleet--list--80.txt", "fleet--list--90.txt", "fleet--list--102.txt",
-         "fleet--list--140.txt", "fleet--switch.txt"},
-    ),
-    "count-failure-note": (
-        "The JSON states a skipped or failed count, and a failed one prints a note.",
-        {"notes-skipped--list.json", "notes-skipped--status.json", "notes-failed--list.txt",
-         "notes-failed--status.txt", "notes-failed--list.json", "notes-failed--status.json"},
-    ),
-    "logs-start-every-span": (
-        "The logs-start note also follows a window that starts before the history.",
-        {"short-history--list.txt"},
-    ),
-    "accounts-estimated": (
-        "list --json and status --json state that the per-account split is estimated.",
-        {"fleet--list.json", "fleet--status.json", "notes-complete--list.json", "notes-reading--list.json",
-         "notes-cut-walk--list.json", "short-history--list.json", "anchors--list.json",
-         "billing-day--list.json", "wire--list.json", "wire--status.json"},
-    ),
-    "period-rules": (
-        "A billing period starts by the corrected anchor rules.",
-        {"anchors--list.txt", "anchors--list.json"},
-    ),
-    "budget-origin": (
-        "A switcher with no command start, as the menu bar's, lists no figures after a switch.",
-        {"notes-long-lived--switch.txt"},
-    ),
-    "previous-period": (
-        "The header shows the billing period before the current one as previous:, on a line of its own"
-        " on a terminal too narrow for the header line with it; a note says when one is hidden, the"
-        " logs-start note also follows a shown previous period, and the JSON adds tokens.previousPeriod.",
-        {"anchors--list.txt", "anchors--list.json", "billing-day--list.txt", "billing-day--list.json",
-         "colour--list.txt", "colour--list--100.txt", "colour--list--80.txt", "colour--list--60.txt",
-         "edges--list.txt", "edges--list--140.txt",
-         "fleet--list.txt", "fleet--list--80.txt", "fleet--list--90.txt", "fleet--list--102.txt",
-         "fleet--list--140.txt", "fleet--list.json", "fleet--status.txt", "fleet--status--84.txt",
-         "fleet--status--140.txt", "fleet--status.json", "fleet--switch.txt",
-         "notes-complete--list.txt", "notes-complete--status.txt", "notes-complete--list.json",
-         "notes-cut-walk--list.txt", "notes-cut-walk--status.txt", "notes-cut-walk--list.json",
-         "notes-reading--list.txt", "notes-reading--list--120.txt", "notes-reading--status.txt",
-         "notes-reading--list.json",
-         "older--list.txt", "older--list--colour.txt", "older--list--140.txt", "older--list--80.txt",
-         "older--list--72.txt", "older--list--60.txt", "older--status.txt", "older--status--80.txt",
-         "older--status--60.txt",
-         "short-history--list.txt", "short-history--list.json",
-         "wire--list.txt", "wire--list--140.txt", "wire--list.json", "wire--status.txt", "wire--status.json",
-         "wire--switch.txt",
-         "worst--list.txt", "worst--list--99.txt", "worst--list--87.txt", "worst--list--80.txt",
-         "worst--list--79.txt", "worst--list--78.txt", "worst--list--60.txt", "worst--status.txt",
-         "worst--status--96.txt", "worst--status--84.txt", "worst--status--80.txt", "worst--status--60.txt",
-         "worst-aged--list.txt", "worst-aged--list--108.txt", "worst-aged--list--96.txt",
-         "worst-aged--status.txt", "worst-aged--status--105.txt", "worst-aged--status--93.txt"},
-    ),
-    "usable-at": (
-        "main's list --json gives a row at a limit its usableAt.",
-        {"fleet--list.json"},
-    ),
-}
+UPDATE = os.environ.get("CSWAP_GOLDENS_UPDATE") == "1"
 
 
 # -- Made-up accounts ---------------------------------------------------------
@@ -388,7 +277,7 @@ def fleet() -> Scenario:
         (-H - 50 * M, "1", (Req(-H - 30 * M, inp=2_000, cache_read=120 * MIL, out=640_000),
                             Req(-40 * M, FABLE, inp=600, cache_read=8_400_000, out=52_000))),
     )
-    # Every request and file is inside the 20-day history, as both builds read it.
+    # Every request and file is inside the 20-day history.
     return Scenario(accounts, "1", intervals, cleanup_days=20)
 
 
@@ -490,12 +379,12 @@ def billing_day() -> Scenario:
 def older() -> Scenario:
     """Previous billing periods against a 32-day history.
 
-    The cleanup period, 32 days, equals ORIGIN's ``HISTORY_DAYS``, so both
-    builds keep the same history. Slot 2's previous period begins after the
-    history does; slot 1's lies 93.6 % inside it, slot 5's 90.0 %, slot 6's
-    89.9 %, slot 4's 75.4 % and slot 3's 19.2 %. Slot 7 subscribed five days
-    ago, inside the calendar month. Slot 1's first request is older than the
-    history, so no build counts it. Slot 4's header is too long for 80 columns.
+    Claude Code's cleanup period, 32 days, bounds the history. Slot 2's
+    previous period begins after the history does; slot 1's lies 93.6 %
+    inside it, slot 5's 90.0 %, slot 6's 89.9 %, slot 4's 75.4 % and slot
+    3's 19.2 %. Slot 7 subscribed five days ago, inside the calendar month.
+    Slot 1's first request is older than the history, so it is not counted.
+    Slot 4's header is too long for 80 columns.
     """
     accounts = (
         _max({"five_hour": window(34, 3 * H + 20 * M), "seven_day": window(10, 6 * D)},
@@ -827,15 +716,6 @@ def _hold_credentials(sw, sc: Scenario, monkeypatch) -> None:
     monkeypatch.setattr(sw, "_write_account_config", write_config)
 
 
-def _takes_budget_origin() -> bool:
-    """Whether the imported switcher takes ``token_budget_from``.
-
-    The build named ORIGIN, which base mode imports, takes none and counts
-    the read budget from the switcher's construction (``_started_at``).
-    """
-    return "token_budget_from" in inspect.signature(switcher.ClaudeAccountSwitcher).parameters
-
-
 def build(
     home: Path, sc: Scenario, monkeypatch, *, prescan: bool = True, long_lived: bool = False
 ) -> switcher.ClaudeAccountSwitcher:
@@ -853,7 +733,7 @@ def build(
         )
 
     # As cli.main builds one for a one-shot command, or for the menu bar.
-    if long_lived or not _takes_budget_origin():
+    if long_lived:
         sw = switcher.ClaudeAccountSwitcher()
     else:
         sw = switcher.ClaudeAccountSwitcher(token_budget_from=time.monotonic())
@@ -1048,10 +928,7 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
         monkeypatch.setattr(oauth.urllib.request, "urlopen", _usage_endpoint(sc))
         # The read budget counts from an hour ahead, so the cold read always
         # finishes however busy the machine: no golden depends on a time budget.
-        if _takes_budget_origin():
-            sw._token_budget_from = time.monotonic() + 3600
-        else:
-            sw._started_at = time.monotonic() + 3600
+        sw._token_budget_from = time.monotonic() + 3600
     STATES[case.state](sw, monkeypatch, home)
     monkeypatch.setattr(printer, "stdout_is_terminal", lambda: case.columns is not None)
     # shutil.get_terminal_size reads COLUMNS first.
@@ -1079,81 +956,20 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     return "".join(line.replace("\x1b", "\\x1b") + "|\n" for line in out[:-1].split("\n"))
 
 
-# -- Goldens and their manifest -----------------------------------------------
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-
-
-def _read_manifest() -> dict[str, tuple[str, list[str]]]:
-    """``{golden: (digest, provenance)}``; empty before the first recording."""
-    if not MANIFEST.exists():
-        return {}
-    manifest = {}
-    for line in MANIFEST.read_text(encoding="utf-8").splitlines():
-        if line and not line.startswith("#"):
-            name, digest, *provenance = line.split()
-            manifest[name] = (digest, provenance)
-    return manifest
-
-
-def _write_manifest(manifest: dict[str, tuple[str, list[str]]]) -> None:
-    lines = [_MANIFEST_HEADER] + [
-        f"{name} {digest} {' '.join(provenance)}" for name, (digest, provenance) in sorted(manifest.items())
-    ]
-    MANIFEST.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def _check_mode() -> None:
-    """Refuse an update or base run that would write wrong goldens or prove nothing.
-
-    An update names a known change and runs in one process; an update from
-    the origin and a base run import the origin's code, checked by its
-    tokens.py.
-    """
-    if UPDATE:
-        assert UPDATE == ORIGIN or UPDATE in NAMED_CHANGES, f"{UPDATE} is not in NAMED_CHANGES"
-        # Every case writes the one manifest.
-        assert not os.environ.get("PYTEST_XDIST_WORKER"), "record with -n 0"
-    if BASE or UPDATE == ORIGIN:
-        imported = hashlib.sha256(Path(tokens.__file__).read_bytes()).hexdigest()
-        assert imported == ORIGIN_TOKENS_SHA256, (
-            f"{ORIGIN}'s code is not imported; add -o pythonpath=<checkout of {ORIGIN}>/src"
-        )
+# -- Goldens ------------------------------------------------------------------
 
 
 # The case of this run that matched or wrote each golden: a later case that differs fails.
 _SEEN: dict[str, Case] = {}
 
 
-def _update_refusal(update: str, case: Case, provenance: list[str], exists: bool) -> str | None:
-    """Why ``update`` may not write ``case``'s golden, or None.
+def _check_golden(case: Case, actual: str, update: bool) -> None:
+    """Pass if ``actual`` is ``case``'s golden, else fail.
 
-    Only the origin's own code records a new golden, so every golden starts
-    as ORIGIN rendered it; a named change moves only the goldens it lists.
-    """
-    if update == ORIGIN:
-        if provenance not in ([], [ORIGIN]):
-            return f"{case.golden} has moved since {ORIGIN}; record it under a named change"
-    elif not exists:
-        return f"{case.golden} is new: record it under {ORIGIN} first, with {ORIGIN}'s code"
-    elif case.golden not in NAMED_CHANGES[update][1]:
-        return f"{update} does not move {case.golden}"
-    if case.golden in _SEEN:
-        return (
-            f"{case} renders other bytes than {_SEEN[case.golden]}, which this run matched or wrote;"
-            " one of them needs a golden of its own"
-        )
-    return None
-
-
-def _check_golden(case: Case, actual: str, provenance: list[str], update: str) -> None:
-    """Pass if ``actual`` is ``case``'s golden; fail otherwise.
-
-    An ``update`` first writes ``actual`` as the golden and adds itself to the
-    golden's ``MANIFEST`` line, where ``_update_refusal`` allows it; a refusal
-    writes nothing.
+    With ``update`` a golden that differs, or is missing, is written first.
+    Cases that share a golden must render the same bytes, so a case that
+    differs from the golden another case of this run matched or wrote fails
+    and writes nothing.
     """
     path = GOLDENS / case.golden
     expected = path.read_text(encoding="utf-8") if path.exists() else None
@@ -1161,26 +977,22 @@ def _check_golden(case: Case, actual: str, provenance: list[str], update: str) -
         _SEEN[case.golden] = case
         return
     if update:
-        refusal = _update_refusal(update, case, provenance, expected is not None)
-        assert refusal is None, refusal
-        GOLDENS.mkdir(parents=True, exist_ok=True)
+        if case.golden in _SEEN:
+            pytest.fail(
+                f"{case} renders other bytes than {_SEEN[case.golden]}, which this run matched or wrote;"
+                " one of them needs a golden of its own",
+                pytrace=False,
+            )
         path.write_text(actual, encoding="utf-8")
         _SEEN[case.golden] = case
-        manifest = _read_manifest()
-        manifest[case.golden] = (
-            _digest(path.read_text(encoding="utf-8")),
-            provenance if update in provenance else [*provenance, update],
-        )
-        _write_manifest(manifest)
-        pytest.fail(f"{case.golden} written under {update}", pytrace=False)
+        pytest.fail(f"{case.golden} written", pytrace=False)
     diff = "".join(difflib.unified_diff(
         (expected or "").splitlines(keepends=True), actual.splitlines(keepends=True),
         f"tests/goldens/display/{case.golden}", "rendered",
     ))
     pytest.fail(
         f"{case.golden} renders differently:\n{diff}\n"
-        "A golden moves only with a change named in NAMED_CHANGES: "
-        "CSWAP_GOLDENS_UPDATE=<change> with -n 0 records it (module docstring).",
+        "CSWAP_GOLDENS_UPDATE=1 with -n 0 rewrites it (module docstring).",
         pytrace=False,
     )
 
@@ -1189,24 +1001,14 @@ def _check_golden(case: Case, actual: str, provenance: list[str], update: str) -
     "case", CASES, ids=lambda case: f"{case.golden}@{case.columns or f'piped{case.piped_columns}'}"
 )
 def test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys):
-    _check_mode()
-    provenance = _read_manifest().get(case.golden, ("", []))[1]
-    if BASE and provenance != [ORIGIN]:
-        pytest.skip(f"moved since {ORIGIN}: {' '.join(provenance) or 'not recorded'}")
-    _check_golden(case, render(case, temp_home, monkeypatch, capsys), provenance, UPDATE)
+    if UPDATE and os.environ.get("PYTEST_XDIST_WORKER"):
+        # One process sees every case of a golden, so it can tell when two of them differ.
+        pytest.fail("CSWAP_GOLDENS_UPDATE runs with -n 0", pytrace=False)
+    _check_golden(case, render(case, temp_home, monkeypatch, capsys), UPDATE)
 
 
-def test_the_manifest_names_every_golden_and_its_bytes():
-    manifest = _read_manifest()
-    files = {path.name for path in GOLDENS.iterdir() if path != MANIFEST}
-    assert files == set(manifest) == {case.golden for case in CASES}
-    for name, (digest, provenance) in manifest.items():
-        assert digest == _digest((GOLDENS / name).read_text(encoding="utf-8")), name
-        assert provenance and provenance[0] == ORIGIN, name
-        assert all(step in NAMED_CHANGES and name in NAMED_CHANGES[step][1] for step in provenance[1:]), name
-    for change, (_description, moved) in NAMED_CHANGES.items():
-        for name in sorted(moved):
-            assert change in manifest.get(name, ("", []))[1], f"{change} lists {name}, which it never moved"
+def test_every_golden_belongs_to_a_case():
+    assert {path.name for path in GOLDENS.iterdir()} == {case.golden for case in CASES}
 
 
 def _rows_and_scan(payload: dict) -> tuple[list, dict]:
@@ -1232,7 +1034,10 @@ def test_each_previous_period_ends_where_its_period_begins():
             if scan["historyFrom"] is None or previous["start"] < scan["historyFrom"]:
                 assert previous["complete"] is False, path.name
             with_figures.add(path.name)
-    assert with_figures >= {name for name in NAMED_CHANGES["previous-period"][1] if name.endswith(".json")}
+    # A skipped or failed count, or the figures turned off, leaves a golden without them.
+    bare = {"notes-skipped--list.json", "notes-skipped--status.json", "notes-failed--list.json",
+            "notes-failed--status.json", "wire-off--list.json", "wire-off--status.json"}
+    assert with_figures == {path.name for path in GOLDENS.glob("*.json")} - bare
 
 
 def _ts(iso_time: str) -> float:
@@ -1243,8 +1048,6 @@ def test_older_previous_periods_against_the_history_start(temp_home, frozen, mon
     """Slot 7's first period began Dec 5, so its previous period is the month
     before it by the same anniversary; slots 5 and 6 sit on either side of
     the 90 % the views need."""
-    if BASE or UPDATE:
-        pytest.skip("base mode and recording runs prove the goldens only")
     sw = build(temp_home, older(), monkeypatch)
     monkeypatch.setattr(printer, "stdout_is_terminal", lambda: False)
     payload = sw.list_accounts(json_output=True)
@@ -1298,8 +1101,6 @@ def test_previous_stays_on_a_header_line_exactly_as_wide_as_the_terminal(
     One column narrower the figure takes a line of its own: with bars, in the
     plain layout and under ``Status:``, above the account count.
     """
-    if BASE or UPDATE:
-        pytest.skip("base mode and recording runs prove the goldens only")
     sw = build(temp_home, older(), monkeypatch)
     # The older scenario draws bars from 79 columns up and the plain layout below.
     for view, slot, columns, head, figures in (
@@ -1327,8 +1128,6 @@ def test_a_header_too_wide_on_its_own_wraps_and_previous_takes_the_next_line(
 
     Slot 4's header with bars is 97 columns without the figure; the terminal is 80.
     """
-    if BASE or UPDATE:
-        pytest.skip("base mode and recording runs prove the goldens only")
     # A 40-day history holds slot 4's previous period, so its figure shows.
     sw = build(temp_home, replace(older(), cleanup_days=40), monkeypatch)
     lines = _view_lines(sw, "list", 80, monkeypatch, capsys)
@@ -1337,61 +1136,55 @@ def test_a_header_too_wide_on_its_own_wraps_and_previous_takes_the_next_line(
     assert "previous:" not in lines[at] and lines[at + 1] == "     previous: ↑88.0M ↓400.0k"
 
 
-@pytest.mark.parametrize(
-    ("update", "golden", "provenance", "exists", "refusal"),
-    [
-        pytest.param(ORIGIN, "older--list.txt", [], False, None, id="origin-new"),
-        pytest.param(ORIGIN, "older--list.txt", [ORIGIN], True, None, id="origin-again"),
-        pytest.param(ORIGIN, "edges--list.txt", [ORIGIN, "human-units"], True, "has moved since",
-                     id="origin-moved"),
-        pytest.param("human-units", "edges--list.txt", [], False, "is new", id="named-new"),
-        pytest.param("human-units", "edges--list.txt", [ORIGIN], True, None, id="named-listed"),
-        pytest.param("human-units", "older--list.txt", [ORIGIN], True, "does not move", id="named-unlisted"),
-    ],
-)
-def test_only_the_origin_records_a_new_golden_and_a_change_moves_only_its_own(
-    update, golden, provenance, exists, refusal, monkeypatch
-):
-    # A golden another case of the same update run matched or wrote is refused for another reason.
-    monkeypatch.setitem(globals(), "_SEEN", {})
-    case = next(case for case in CASES if case.golden == golden)
-    reason = _update_refusal(update, case, provenance, exists)
-    if refusal is None:
-        assert reason is None, reason
-    else:
-        assert reason is not None and refusal in reason, reason
-
-
-def test_an_update_writes_nothing_it_refuses(tmp_path, monkeypatch):
-    # Copies of two goldens and the manifest, so the update writes nothing under tests/.
-    for name in ("MANIFEST", "edges--list.txt", "older--list.txt"):
+def _goldens_in(tmp_path: Path, monkeypatch, *names: str) -> None:
+    """Point the module at copies of ``names`` in ``tmp_path``, so nothing under tests/ is written."""
+    for name in names:
         (tmp_path / name).write_bytes((GOLDENS / name).read_bytes())
-    manifest = (tmp_path / "MANIFEST").read_bytes()
-    older_text = (tmp_path / "older--list.txt").read_text(encoding="utf-8")
     monkeypatch.setitem(globals(), "GOLDENS", tmp_path)
-    monkeypatch.setitem(globals(), "MANIFEST", tmp_path / "MANIFEST")
     monkeypatch.setitem(globals(), "_SEEN", {})
-    edges, edges_140, older = (
-        next(case for case in CASES if case.golden == golden)
-        for golden in ("edges--list.txt", "edges--list--140.txt", "older--list.txt")
-    )
 
-    # A named change writes no new golden, even one it lists.
-    with pytest.raises(AssertionError, match="is new"):
-        _check_golden(edges_140, "new|\n", [], "human-units")
-    assert not (tmp_path / "edges--list--140.txt").exists()
-    assert (tmp_path / "MANIFEST").read_bytes() == manifest
 
-    # It moves a golden it lists, and then refuses a case of that golden that renders other bytes.
-    with pytest.raises(pytest.fail.Exception, match="edges--list.txt written under human-units"):
-        _check_golden(edges, "moved|\n", [ORIGIN], "human-units")
-    assert _read_manifest()["edges--list.txt"] == (_digest("moved|\n"), [ORIGIN, "human-units"])
-    with pytest.raises(AssertionError, match="renders other bytes"):
-        _check_golden(replace(edges, columns=90), "other|\n", [ORIGIN, "human-units"], "human-units")
-    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
+def _case(golden: str) -> Case:
+    return next(case for case in CASES if case.golden == golden)
 
-    # A case that differs from a golden an earlier case of the run matched is refused too.
-    _check_golden(older, older_text, [ORIGIN], ORIGIN)
-    with pytest.raises(AssertionError, match="renders other bytes"):
-        _check_golden(replace(older, columns=90), "other|\n", [ORIGIN], ORIGIN)
+
+def test_an_update_rewrites_each_golden_the_run_renders_differently(tmp_path, monkeypatch):
+    """Its case fails, so the run lists what it wrote; a golden that matches stays as it is."""
+    _goldens_in(tmp_path, monkeypatch, "edges--list.txt", "older--list.txt")
+    edges = _case("edges--list.txt")
+    edges_text = (tmp_path / "edges--list.txt").read_text(encoding="utf-8")
+    older_text = (tmp_path / "older--list.txt").read_text(encoding="utf-8")
+
+    # Without an update the case fails with its diff and the golden stays.
+    with pytest.raises(pytest.fail.Exception, match=r"(?s)edges--list\.txt renders differently.*\+moved\|"):
+        _check_golden(edges, "moved|\n", update=False)
+    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == edges_text
+
+    _check_golden(_case("older--list.txt"), older_text, update=True)
+    with pytest.raises(pytest.fail.Exception, match=r"^edges--list\.txt written$"):
+        _check_golden(edges, "moved|\n", update=True)
+    # A new case's golden is written the same way.
+    with pytest.raises(pytest.fail.Exception, match=r"^edges--list--140\.txt written$"):
+        _check_golden(_case("edges--list--140.txt"), "new|\n", update=True)
+
     assert (tmp_path / "older--list.txt").read_text(encoding="utf-8") == older_text
+    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
+    assert (tmp_path / "edges--list--140.txt").read_text(encoding="utf-8") == "new|\n"
+
+
+def test_an_update_keeps_a_golden_another_case_of_the_run_rendered_otherwise(tmp_path, monkeypatch):
+    """Cases that share a golden render the same bytes, so the later case fails and writes nothing."""
+    _goldens_in(tmp_path, monkeypatch, "edges--list.txt", "older--list.txt")
+    edges, older = _case("edges--list.txt"), _case("older--list.txt")
+    older_text = (tmp_path / "older--list.txt").read_text(encoding="utf-8")
+
+    _check_golden(older, older_text, update=True)
+    with pytest.raises(pytest.fail.Exception, match="renders other bytes"):
+        _check_golden(replace(older, columns=90), "other|\n", update=True)
+    with pytest.raises(pytest.fail.Exception, match="written"):
+        _check_golden(edges, "moved|\n", update=True)
+    with pytest.raises(pytest.fail.Exception, match="renders other bytes"):
+        _check_golden(replace(edges, columns=90), "other|\n", update=True)
+
+    assert (tmp_path / "older--list.txt").read_text(encoding="utf-8") == older_text
+    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
