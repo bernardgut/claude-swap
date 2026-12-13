@@ -1178,7 +1178,7 @@ class Ledger:
         cache_name, lock_name = _ledger_names(self.projects_dir)
         self.cache_path = backup_root / "cache" / cache_name
         self.lock_path = backup_root / "cache" / lock_name
-        # A version 3 ledger counted the default profile's transcripts alone.
+        # A version 3 ledger holds the default profile's transcripts alone.
         self.legacy_path = (
             backup_root / "cache" / LEGACY_CACHE_FILENAME if cache_name == CACHE_FILENAME else None
         )
