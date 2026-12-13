@@ -228,6 +228,56 @@ def test_a_time_the_platform_cannot_convert_is_no_time(monkeypatch):
     assert tokens._parse_iso_timestamp("0001-01-01T00:00:00Z") is None
 
 
+def _deny(monkeypatch, name):
+    """Make the transcript called ``name`` fail to open, as one without read
+    permission does."""
+    real_open = open
+
+    def guarded(path, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == name:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(tokens, "open", guarded, raising=False)
+
+
+@pytest.mark.parametrize("unreadable", ["folder", "denied"])
+def test_a_transcript_that_cannot_be_opened_does_not_stop_the_others(env, monkeypatch, unreadable):
+    backup, config, project = env
+    now = time.time()
+    if unreadable == "folder":
+        (project / "a.jsonl").mkdir()  # a folder named like a transcript
+    else:
+        _write(project / "a.jsonl", [_user(now - 20), _reply(now - 19, "m0")])
+        _deny(monkeypatch, "a.jsonl")
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    assert [p.calls for p in _ledger(backup, config).prompts()] == [1]
+
+
+def test_an_unreadable_transcript_counts_as_unread_until_it_can_be_read(env, monkeypatch):
+    # It may hold requests from any time before its last change, so the
+    # figures from then on stay lower bounds, and nothing is folded past them.
+    backup, config, project = env
+    now = time.time()
+    old = now - 9 * DAY
+    _write(project / "a.jsonl", [_user(old), _reply(old + 1, "m0", inp=1000)])
+    os.utime(project / "a.jsonl", (now - 60, now - 60))
+    _write(project / "b.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    span = tokens.Span(ROSTER.tags()["1"], now - 10 * DAY)
+    with monkeypatch.context() as denied:
+        _deny(denied, "a.jsonl")
+        ledger = _ledger(backup, config, clock=_clock(now))
+        coverage = ledger.coverage()
+        assert not coverage.complete and coverage.pending_until == pytest.approx(now - 60)
+        [count] = ledger.span_totals([span], ROSTER)
+        assert (count.sent, count.complete) == (7, False)
+        assert not ledger._hours
+    ledger.refresh(ROSTER, force=True)
+    [count] = ledger.span_totals([span], ROSTER)
+    assert (count.sent, count.complete) == (1007, True)
+    assert ledger._hours and ledger.coverage().complete
+
+
 def test_subagent_requests_join_the_parent_prompt(env):
     backup, config, project = env
     now = time.time()

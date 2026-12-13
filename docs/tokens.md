@@ -31,7 +31,7 @@ Only the split between accounts is estimated: every request is counted once, on 
 
 ## The first run reads in slices
 
-A first read of a month of transcripts takes longer than a command may run, so each `cswap list`, `cswap status` or `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Figures whose span the read has not yet reached carry `≥`, with a note saying how far back the read is complete; later runs finish the job. Once complete, a run reads only what Claude Code appended since the last one, and runs within fifteen seconds of another read nothing new.
+A first read of a month of transcripts takes longer than a command may run, so each `cswap list`, `cswap status` or `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Figures whose span the read has not yet reached carry `≥`, with a note saying how far back the read is complete; later runs finish the job. A transcript that cannot be opened counts as not yet read until it can be. Once complete, a run reads only what Claude Code appended since the last one, and runs within fifteen seconds of another read nothing new.
 
 Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, 30 days unless set) was never there to read, so a figure whose span began before then (a billing period, or a usage window when that period is under a week) is a lower bound and says so. The same holds after cswap read nothing for longer than that period: Claude Code may have deleted transcripts it never read.
 

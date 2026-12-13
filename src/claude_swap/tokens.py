@@ -203,9 +203,11 @@ read offset is remembered, so the next refresh continues where this one
 stopped; a figure whose span starts before the newest unread file's
 modification time is reported as incomplete (a lower bound) until then, and
 when the deadline cut the listing of the files itself, so is every figure
-whose span began before the scan. Once a scan has listed and read every file,
-refreshes are throttled to one per :data:`REFRESH_MIN_S` across processes, and
-a refresh that finds another process scanning returns at once.
+whose span began before the scan. A transcript that cannot be opened counts
+as unread until it can be, so the fold waits for it. Once a scan has listed
+and read every file, refreshes are throttled to one per
+:data:`REFRESH_MIN_S` across processes, and a refresh that finds another
+process scanning returns at once.
 """
 
 from __future__ import annotations
@@ -1606,7 +1608,12 @@ class Ledger:
             try:
                 finished = self._scan_file(path, info, session, is_subagent, stop_at, cancel, mtime)
             except OSError as e:
+                # Unread, as if the deadline had stopped there, until it can be
+                # read: the figures its requests could touch stay lower bounds,
+                # and nothing is folded past them.
                 _logger.debug("token ledger skipped %s: %s", key, e)
+                pending_bytes += max(0, size - info["off"])
+                pending_until = max(pending_until or 0.0, mtime)
                 continue
             if not finished:
                 stopped = True
