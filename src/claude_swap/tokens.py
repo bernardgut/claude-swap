@@ -102,8 +102,11 @@ nothing. Strictly this finds a session whose owner differs from the account
 cswap had active, which in practice is a ``cswap run`` one; for a
 default-login session after a ``/login`` cswap did not see, the owner is
 still the better guess. An owner no stored login matches is credited by
-time. One that matched at a refresh keeps that identity after its account
-is removed, so its requests show as ``?`` like the rest of its history.
+time. Where the roster cannot name the owner's identity (its account was
+removed since, or the roster holds the live slot alone, as ``cswap
+status`` sums with), the session keeps what the last refresh decided for
+it: credited to its owner, so its requests show as ``?`` once that account
+is removed, or by time.
 
 A session starts at its first request that no other session's transcript
 also holds: a resumed or forked session copies earlier records with their
@@ -749,12 +752,12 @@ def _valid_file(info: object) -> bool:
 
 
 # A stored session's fields (Ledger._sessions).
-_OWNER_ACCOUNT, _OWNER_LOGIN, _OWNER_TAG, _BEGINS, _FIRST, _OWN = range(6)
+_OWNER_ACCOUNT, _OWNER_LOGIN, _PIN, _BEGINS, _FIRST, _OWN = range(6)
 
 
 def _valid_session(meta: object) -> bool:
-    """Whether a stored session is ``[account hash, login hash, owner tag,
-    begins, first request, first own request folded]``."""
+    """Whether a stored session is ``[account hash, login hash, pin, begins,
+    first request, first own request folded]``."""
     return (
         type(meta) is list
         and len(meta) == 6
@@ -1206,13 +1209,14 @@ class Ledger:
         # Identity tag -> its stored 5-hour windows, oldest first (module
         # docstring, "Past 5-hour windows").
         self._windows: dict[str, list[_Window]] = {}
-        # Session id -> [account hash, login hash, owner tag, begins, first,
-        # own] (module docstring, "Sessions on their own login"): the owner
-        # its file had named at its first request read (None until a record
-        # names one), the identity that owner matched at a refresh, the
-        # earliest time any of its transcripts begins, its earliest request,
-        # and its earliest request no other session held among those folded.
-        # Kept while any of its transcripts or requests is.
+        # Session id -> [account hash, login hash, pin, begins, first, own]
+        # (module docstring, "Sessions on their own login"): the owner its
+        # file had named at its first request read (None until a record
+        # names one), the identity the last refresh whose roster named that
+        # owner credited it to (None for by time), the earliest time any of
+        # its transcripts begins, its earliest request, and its earliest
+        # request no other session held among those folded. Kept while any
+        # of its transcripts or requests is.
         self._sessions: dict[str, list] = {}
         # Message id -> the other sessions whose transcripts hold that request
         # too, for the requests kept one by one; a resume or a fork copied it.
@@ -1637,7 +1641,7 @@ class Ledger:
                 del self._files[gone]
         self._pending_until = pending_until
         self._pending_bytes = pending_bytes
-        self._owner_tags(roster, keep=True)
+        self._pins(roster, self._timeline(roster), self._sessions, record=True)
         if pending_until is None and not cut:
             self._fold(now, roster)
         self._save_cache()
@@ -2130,35 +2134,51 @@ class Ledger:
     def _timeline(self, roster: Roster) -> _Timeline:
         return _build_timeline(self._events, roster)
 
-    def _owner_tags(
-        self, roster: Roster, keep: bool = False, sessions: dict[str, list] | None = None
-    ) -> dict[str, str]:
-        """Session id -> the identity of the stored login its owner names, by
-        ``roster.logins``, or else the one it named at a refresh. ``keep``
-        records each match in the session's entry, so a removed account keeps
-        its sessions (module docstring, "Sessions on their own login").
-        ``sessions`` is the ledger's own unless a reader passes its copy."""
-        sessions = self._sessions if sessions is None else sessions
-        if not sessions:
-            return {}
+    def _pins(
+        self,
+        roster: Roster,
+        timeline: _Timeline,
+        sessions: dict[str, list],
+        record: bool = False,
+    ) -> tuple[dict[str, str], dict[str, float]]:
+        """Session id -> the identity a session on its own login is credited
+        to, and the sessions' starts when any was needed (module docstring,
+        "Sessions on their own login").
+
+        A session whose owner names a stored login of an identity in
+        ``roster`` is credited to it when that identity was active neither
+        when the session's transcripts begin nor when it starts. Any other
+        session keeps the decision recorded at the last refresh whose roster
+        named its owner; ``record`` records the decisions made here in the
+        sessions' entries.
+        """
         logins = _Logins(roster.logins)
         tags = roster.tags()
         owners: dict[str, str] = {}
+        pinned: dict[str, str] = {}
         for session, meta in tuple(sessions.items()):
             slot = logins.slot(meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN])
             tag = tags.get(slot) if slot is not None else None
-            if tag is not None and keep:
-                meta[_OWNER_TAG] = tag
-            tag = tag or meta[_OWNER_TAG]
             if tag is not None:
                 owners[session] = tag
-        return owners
+            elif meta[_PIN] is not None:
+                pinned[session] = meta[_PIN]
+        starts = self._session_starts(sessions) if owners or pinned else {}
+        for session, tag in owners.items():
+            meta = sessions[session]
+            own_login = timeline.at(meta[_BEGINS]) != tag and timeline.at(starts[session]) != tag
+            pin = tag if own_login else None
+            if record:
+                meta[_PIN] = pin
+            if pin is not None:
+                pinned[session] = pin
+        return pinned, starts
 
     def _session_starts(self, sessions: dict[str, list] | None = None) -> dict[str, float]:
         """Session id -> its start: its earliest request no other session
         holds, or its earliest request when every one is held elsewhere too
-        (module docstring, "Sessions on their own login"). ``sessions`` is as
-        for :meth:`_owner_tags`."""
+        (module docstring, "Sessions on their own login"). ``sessions`` is the
+        ledger's own unless a reader passes its copy."""
         sessions = self._sessions if sessions is None else sessions
         own: dict[str, float] = {}
         for request in self._requests:
@@ -2183,20 +2203,7 @@ class Ledger:
 
         # One copy for every lookup, as a refresh in another thread may add
         # sessions or swap in a folded set meanwhile.
-        sessions = dict(self._sessions)
-        owners = self._owner_tags(roster, sessions=sessions)
-        if not owners:
-            return timeline, by_time
-        starts = self._session_starts(sessions)
-        pinned: dict[str, str] = {}
-        for session, tag in owners.items():
-            start = starts.get(session)
-            if (
-                start is not None
-                and timeline.at(sessions[session][_BEGINS]) != tag
-                and timeline.at(start) != tag
-            ):
-                pinned[session] = tag
+        pinned, starts = self._pins(roster, timeline, dict(self._sessions))
         if not pinned:
             return timeline, by_time
         copies = self._copies

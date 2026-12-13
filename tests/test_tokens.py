@@ -1424,6 +1424,31 @@ def test_a_run_session_counts_in_its_owner_s_figures_and_folds_into_its_hours(en
     assert [c.sent for c in counts] == [0, 107]
 
 
+def test_a_default_login_session_keeps_its_split_when_its_account_is_removed(env):
+    # Owned by account 1, the default login when it began: credited by time
+    # around the switch to 2, and still so once account 1 is removed, in
+    # the totals and in the hours the fold then writes.
+    backup, config, project = env
+    now = time.time()
+    base = now - 9 * DAY
+    switch = (base + 500, "Switched from account 1 to 2")
+    _log_lines(backup, switch)
+    _write(project / "s.jsonl", [_owner("acct-1"), _user(base + 100), _reply(base + 101, "m1", inp=100),
+                                 _user(base + 700), _reply(base + 701, "m2", inp=7)])
+    ledger = _ledger(backup, config, _with_logins(active="2"), clock=_clock(base + 1000))
+    assert {slot: row["calls"] for slot, row in ledger.totals(0).items()} == {"1": 1, "2": 1}
+    _log_lines(backup, switch, (base + 800, "Removed account 1: one@x"))
+    removed = _with_logins({("acct-2", "org-1"): "2"}, active="2", slots={"2": "two@x\n"})
+    ledger.refresh(removed, force=True)
+    assert {slot: row["calls"] for slot, row in ledger.totals(0).items()} == {"?": 1, "2": 1}
+    ledger.clock = _clock(now)
+    ledger.refresh(removed, force=True)  # folds both requests
+    assert not ledger._requests
+    two = removed.tags()["2"]
+    [count] = ledger.span_totals([tokens.Span(two, now - 10 * DAY)], removed)
+    assert count.sent == 7
+
+
 def test_a_run_session_of_an_account_removed_since_shows_as_unknown(env):
     # Its requests stay with the account's identity, like the hours folded
     # before the removal, rather than going to the default login.

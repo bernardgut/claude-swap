@@ -16885,6 +16885,45 @@ class TestTokenFigures:
         assert "· ↑0 ↓0 since" in first
         assert "· ↑2.1k ↓30 since" in second
 
+    def test_status_credits_a_session_begun_on_another_account_to_the_live_one_after_the_switch(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        # A default-login session owned by slot 2's login sends 300 tokens,
+        # the log switches 2 -> 1, and it sends 2,000 more. Status sums with
+        # the live slot alone, and still credits slot 1 with the 2,000.
+        now = time.time()
+        project = temp_home / ".claude" / "projects" / "-home-x-proj"
+        project.mkdir(parents=True)
+
+        def reply(ts: float, msg_id: str, sent: int) -> dict:
+            return {"type": "assistant", "timestamp": self._iso(ts), "message": {
+                "id": msg_id, "model": "claude-opus-5-5", "content": [],
+                "usage": {"input_tokens": sent, "cache_read_input_tokens": 0,
+                          "cache_creation_input_tokens": 0, "output_tokens": 1}}}
+
+        def prompt(ts: float) -> dict:
+            return {"type": "user", "timestamp": self._iso(ts), "cwd": "/home/x/proj",
+                    "message": {"role": "user", "content": "hello"}}
+
+        records = [
+            {"type": "session-owner", "accountUuid": "uuid-2", "organizationUuid": ""},
+            prompt(now - 290), reply(now - 289, "m1", 300),
+            prompt(now - 100), reply(now - 99, "m2", 2000),
+        ]
+        (project / "s.jsonl").write_text(
+            "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records), encoding="utf-8"
+        )
+        switcher = self._switcher(sample_sequence_data, now, switched=False)
+        stamp = datetime.fromtimestamp(now - 200)
+        (switcher.backup_dir / "claude-swap.log").write_text(
+            f"{stamp:%Y-%m-%d %H:%M:%S},000 - INFO - Switched from account 2 to 1\n", encoding="utf-8"
+        )
+        with self._patched(switcher, now):
+            status = switcher.status(json_output=True)
+            listed = switcher.list_accounts(json_output=True)
+        assert status["active"]["tokens"]["period"]["sent"] == 2000
+        assert [row["tokens"]["period"]["sent"] for row in listed["accounts"]] == [2000, 300]
+
     def test_the_setting_turns_the_figures_off_and_reads_nothing(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
