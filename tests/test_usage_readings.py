@@ -376,6 +376,26 @@ def test_a_held_lock_skips_the_batch_and_the_change_is_written_later(root):
     assert _record(root, _reading(T0, _usage())) == 1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_a_pass_that_finds_the_lock_held_still_makes_the_folder_private(root):
+    # Under a umask that leaves new folders readable by others, the holder's
+    # lock creates history/ open, and the pass writes no state that would
+    # narrow it.
+    directory = _dir(root)
+    umask = os.umask(0o022)
+    try:
+        holder = FileLock(directory / usage_readings.LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+    finally:
+        os.umask(umask)
+    try:
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o755
+        assert _record(root, _reading(T0, _usage())) == 0
+    finally:
+        holder.release()
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
 def test_concurrent_recorders_write_one_row_per_change(root):
     reading = _reading(T0, _usage())
     barrier = threading.Barrier(8)
