@@ -238,20 +238,21 @@ def test_a3_s_unsplit_hours_become_cells_of_no_model_and_the_ledger_keeps_no_uns
 
 
 def test_billing_seven_day_and_previous_figures_of_the_ledger_taken_over_are_a3_s(env):
-    # A subscription begun fifty days ago puts the previous billing period
-    # across A3's unsplit hours and before its history start; the weekly and
-    # the Fable rows read the raw rows.
+    # A subscription begun forty-five days ago puts the previous billing
+    # period, which ends 14 to 17 days ago whatever the months' lengths,
+    # across A3's unsplit hours and the opus hour twenty days ago and before
+    # its history start; the weekly and the Fable rows read the raw rows.
     backup, config, _project = env
     now = time.time()
     raw = _a3_ledger(now)
     _put_a3(backup, raw)
     usage = {"seven_day": {"pct": 40.0, "resets_at": _iso(now + 2 * DAY)},
              "scoped": [{"name": "Fable", "pct": 10.0, "resets_at": _iso(now + 6 * DAY)}]}
-    rows = {tag: token_windows.account_spans(tag, usage, now - 60, now - 50 * DAY, None, now)[0]
+    rows = {tag: token_windows.account_spans(tag, usage, now - 60, now - 45 * DAY, None, now)[0]
             for tag in (ONE, TWO)}
     assert all(set(spans) == {"period", "previous", "seven_day", "scoped:Fable"} for spans in rows.values())
     previous = rows[ONE]["previous"]
-    assert previous.start < raw["historyFrom"] and now - 33 * DAY < previous.end < now - 10 * DAY
+    assert previous.start < raw["historyFrom"] and now - 17 * DAY - H <= previous.end <= now - 14 * DAY
     spans = [span for spans in rows.values() for span in spans.values()]
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     counts = ledger.span_totals(spans, ROSTER)
@@ -291,17 +292,17 @@ def test_a3_s_model_start_is_carried_no_earlier_than_the_hour_after_its_newest_u
 
 
 @pytest.mark.parametrize("damage, slot_one", [
-    (lambda unsplit: unsplit[ONE].update({"not-an-hour": [1, 2]}), 2416),
-    (lambda unsplit: unsplit[ONE].update({"2026-11-10T10": [1]}), 2416),
-    (lambda unsplit: unsplit.update({TWO: 5}), 2416),
-    (lambda unsplit: unsplit.update({ONE: [1000, 10]}), 1416),
+    (lambda unsplit, now: unsplit[ONE].update({"not-an-hour": [1, 2]}), 2416),
+    (lambda unsplit, now: unsplit[ONE].update({tokens._hour_key(now - 36 * DAY): [1]}), 2416),
+    (lambda unsplit, now: unsplit.update({TWO: 5}), 2416),
+    (lambda unsplit, now: unsplit.update({ONE: [1000, 10]}), 1416),
 ], ids=["hour-key", "cell", "tag", "tag-of-slot-one"])
 def test_a_damaged_unsplit_hour_is_left_out_and_moves_the_history_start_to_a3_s_last_save(env, damage, slot_one):
     # As A3 marks a loss on its own file: the spans before that save are lower bounds.
     backup, config, _project = env
     now = time.time()
     raw = _a3_ledger(now)
-    damage(raw["unsplit"])
+    damage(raw["unsplit"], now)
     source = _put_a3(backup, raw)
     os.utime(source, (now - 3 * H, now - 3 * H))
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
