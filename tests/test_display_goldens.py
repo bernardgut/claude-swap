@@ -33,7 +33,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import claude_swap
 from claude_swap import list_view, oauth, printer, switcher, tokens
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
@@ -79,9 +78,10 @@ class Req:
 class Acct:
     """One managed slot and what the views read about it.
 
-    ``entry`` is the usage reading the views are handed through the seam;
-    ``api`` is the usage endpoint's answer for the real collector;
-    ``login_in`` is when the stored login lapses, counted from NOW.
+    ``entry`` is the usage reading ``build`` hands the views in place of
+    ``ClaudeAccountSwitcher._collect_usage_entries``; ``api`` is the usage
+    endpoint's answer for the real collector; ``login_in`` is when the
+    stored login lapses, counted from NOW.
     """
 
     slot: str
@@ -526,9 +526,9 @@ CASES = [
     Case("fleet--switch.txt", "fleet", "switch-2"),
     Case("fleet-off--list.txt", "fleet-off", "list"),
     Case("fleet-off--status.txt", "fleet-off", "status"),
-    # Plain, slot 13's header with "· usable in" is 91 columns and slot 1's 102;
-    # with bars slot 1's is 107, wider than the 102 the bars need, where it would
-    # fit without "· usable in" (87).
+    # Plain, slot 13's header with "· usable in" is 91 columns, as is slot 7's
+    # without it, and slot 1's 102; with bars slot 1's is 107, wider than the
+    # 102 the bars need, where it would fit without "· usable in" (87).
     *(
         Case(golden, "usable-first", view, columns, usable_first=True)
         for golden, view, columns in (
