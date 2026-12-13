@@ -203,29 +203,33 @@ def _carry_history(target: Path, legacy: Path) -> None:
     """Move the target's ``history/`` into the legacy root, which the
     migration then moves to the target with it.
 
-    Across filesystems the history is copied under a temporary name in the
-    legacy root, renamed to ``history/`` once the copy is complete, and the
-    target's original is then set aside to be wiped; a copy that a stopped
-    run left unfinished is removed by the next
-    (:func:`_remove_unfinished_copy`). A run stopped after the carry finds
-    the history in the legacy root and only throwaway artifacts in the
-    target, so the next run carries it on. A ``history/`` holding only lock
-    files stays, and is wiped with the throwaway artifacts.
+    A ``history/`` holding only lock files counts as absent on either side:
+    the target's stays and is wiped with the throwaway artifacts, and the
+    legacy root's is removed before the carry. Across filesystems the
+    history is copied under a temporary name in the legacy root, renamed to
+    ``history/`` once the copy is complete, and the target's original is
+    then set aside to be wiped; a copy that a stopped run left unfinished is
+    removed by the next (:func:`_remove_unfinished_copy`). A run stopped
+    after the carry finds the history in the legacy root and only throwaway
+    artifacts in the target, so the next run carries it on.
 
     Raises:
-        MigrationError: when the legacy root holds a ``history/`` too.
+        MigrationError: when the legacy root's ``history/`` holds more than
+            lock files too.
     """
     history = get_history_dir(target)
     if not _history_holds_data(history):
         return
     destination = get_history_dir(legacy)
     if os.path.lexists(destination):
-        raise MigrationError(
-            f"Both legacy ({legacy}) and new ({target}) backup paths hold token "
-            f"and usage history ({HISTORY_DIRNAME}/). Refusing to merge or "
-            f"overwrite: inspect both {HISTORY_DIRNAME}/ folders and move the "
-            f"stale one aside before re-running."
-        )
+        if _history_holds_data(destination):
+            raise MigrationError(
+                f"Both legacy ({legacy}) and new ({target}) backup paths hold token "
+                f"and usage history ({HISTORY_DIRNAME}/). Refusing to merge or "
+                f"overwrite: inspect both {HISTORY_DIRNAME}/ folders and move the "
+                f"stale one aside before re-running."
+            )
+        _remove_lock_only_history(destination)
     try:
         os.rename(history, destination)
         return
@@ -240,6 +244,17 @@ def _carry_history(target: Path, legacy: Path) -> None:
         shutil.copytree(history, copy, symlinks=True, dirs_exist_ok=True)
     os.rename(copy, destination)
     os.rename(history, target / _HISTORY_CARRIED_NAME)
+
+
+def _remove_lock_only_history(history: Path) -> None:
+    """Remove a ``history/`` that holds nothing but lock files; for a link
+    to one, the link alone."""
+    if os.path.islink(history):
+        os.unlink(history)
+        return
+    for entry in history.iterdir():
+        entry.unlink()
+    history.rmdir()
 
 
 def _remove_unfinished_copy(legacy: Path) -> None:

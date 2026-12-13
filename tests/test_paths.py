@@ -380,26 +380,35 @@ class TestMigrateLegacyBackupDir:
             assert (target / "history").stat().st_mode & 0o777 == 0o700
             assert (target / "history" / "tokens.json").stat().st_mode & 0o777 == 0o600
 
-    @pytest.mark.parametrize("legacy_history", [False, True], ids=["legacy-without", "legacy-with"])
-    def test_a_history_holding_only_lock_files_is_throwaway(
-        self, isolated_home: Path, legacy_history: bool
+    @pytest.mark.parametrize("locks_in, history_in", [
+        ("target", None), ("target", "legacy"), ("legacy", "target"),
+    ], ids=["in-the-target-alone", "in-the-target-beside-a-legacy-history",
+            "in-the-legacy-root-beside-a-target-history"])
+    def test_a_history_holding_only_lock_files_counts_as_absent(
+        self, isolated_home: Path, locks_in: str, history_in: str | None
     ):
-        """A first run stopped before its first save leaves only a lock."""
+        """A first run stopped before its first save leaves only a lock, in
+        the target or, synced from a Mac, in the legacy root."""
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
         (legacy / "sequence.json").write_text('{"src": "legacy"}')
-        if legacy_history:
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        (target / "claude-swap.log").write_text("noise")
+        root = {"target": target, "legacy": legacy}
+        (root[locks_in] / "history").mkdir()
+        (root[locks_in] / "history" / ".tokens.lock").write_text("")
+        (root[locks_in] / "history" / ".usage-readings.lock").write_text("")
+        if history_in == "legacy":
             (legacy / "history").mkdir()
             (legacy / "history" / "tokens.json").write_text('{"src": "legacy"}')
-
-        target = isolated_home / ".local" / "share" / "claude-swap"
-        (target / "history").mkdir(parents=True)
-        (target / "history" / ".tokens.lock").write_text("")
-        (target / "claude-swap.log").write_text("noise")
+        kept = {"tokens.json": b'{"src": "legacy"}'} if history_in == "legacy" else {}
+        if history_in == "target":
+            kept = _fill_history(target, isolated_home)
 
         assert migrate_legacy_backup_dir(target) is True
+        assert not legacy.exists()
         assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
-        kept = {"tokens.json": b'{"src": "legacy"}'} if legacy_history else {}
         assert _history_files(target) == kept
 
     def test_both_roots_holding_history_collide(self, isolated_home: Path):
