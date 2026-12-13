@@ -1677,6 +1677,61 @@ def test_a_session_whose_owner_changes_is_decided_again(env):
     assert calls == [{"2": 1, "1": 1}, {"2": 1, "1": 1}]
 
 
+def test_a_session_decided_again_for_a_stored_login_keeps_that_decision_where_no_login_is_named(env):
+    # As above, with b-new's own record naming account 3, the stored login of
+    # slot 3, which is not active: once a-run is read, b-new is decided for
+    # account 3, and its entry names that owner. A roster that names no
+    # login, or holds the live slot alone as cswap status sums with, keeps
+    # that decision, in this command and the next.
+    backup, config, project = env
+    base = time.time() - 5000
+    copied = [_user(base + 100), _reply(base + 101, "r1")]
+    logins = {**LOGINS, ("acct-3", "org-1"): "3"}
+    roster = _with_logins(logins)
+    _write(project / "b-new.jsonl", [_owner("acct-2"), *copied, _owner("acct-3"),
+                                     _user(base + 2000), _reply(base + 2001, "r2", inp=7)])
+    ledger = _ledger(backup, config, roster)
+    assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"2": 2}
+    _write(project / "a-run.jsonl", [_owner("acct-2"), *copied])
+    ledger.refresh(roster, force=True)
+    assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"2": 1, "3": 1}
+    saved = json.loads((backup / "history" / tokens.CACHE_FILENAME).read_text())
+    assert saved["sessions"]["b-new"][:2] == [tokens._login_hash("acct-3"), tokens._login_hash("acct-3", "org-1")]
+    unnamed = tokens.Roster(ROSTER.slots, "1")
+    live_alone = tokens.Roster({"1": ROSTER.slots["1"]}, "1", logins)
+    for reader in (ledger, tokens.Ledger(backup, config_dir=config)):
+        assert {slot: row["calls"] for slot, row in reader.totals(0, unnamed).items()} == {"2": 1, "3": 1}
+        assert reader.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], live_alone)[0].sent == 0
+
+
+def test_an_owner_change_read_by_a_cancelled_refresh_drops_the_decision_made_for_the_old_owner(env):
+    # The refresh that reads a-run is cancelled once it has read it, so it
+    # records no decision. b-new's owner has changed all the same, to a
+    # login no slot stores: a query does not take the decision recorded for
+    # account 2, and r2 goes by time.
+    backup, config, project = env
+    base = time.time() - 5000
+    copied = [_user(base + 100), _reply(base + 101, "r1")]
+    roster = _with_logins()
+    _write(project / "b-new.jsonl", [_owner("acct-2"), *copied, _owner("acct-9"),
+                                     _user(base + 2000), _reply(base + 2001, "r2")])
+    ledger = _ledger(backup, config, roster)
+    _write(project / "a-run.jsonl", [_owner("acct-2"), *copied])
+    cancel = threading.Event()
+    scan_file = tokens.Ledger._scan_file
+
+    def read_then_cancel(self, *args, **kwargs):
+        finished = scan_file(self, *args, **kwargs)
+        cancel.set()
+        return finished
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(tokens.Ledger, "_scan_file", read_then_cancel)
+        ledger.refresh(roster, cancel=cancel, force=True)
+    assert ledger._sessions["b-new"][tokens._PIN] == ROSTER.tags()["2"]
+    assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"2": 1, "1": 1}
+
+
 def test_a_transcript_read_again_from_its_start_places_each_owner_record_where_it_was(env):
     # A record that repeats the one before it adds nothing, and the last one
     # waits for a request to follow it. Read again from the start, as after
