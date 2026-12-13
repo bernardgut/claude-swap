@@ -1013,6 +1013,7 @@ def _check_golden(case: Case, actual: str, update: bool) -> None:
                 " one of them needs a golden of its own",
                 pytrace=False,
             )
+        GOLDENS.mkdir(parents=True, exist_ok=True)
         path.write_text(actual, encoding="utf-8")
         _SEEN[case.golden] = case
         pytest.fail(f"{case.golden} written", pytrace=False)
@@ -1200,6 +1201,14 @@ def test_an_update_rewrites_each_golden_the_run_renders_differently(tmp_path, mo
     assert (tmp_path / "older--list.txt").read_text(encoding="utf-8") == older_text
     assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
     assert (tmp_path / "edges--list--140.txt").read_text(encoding="utf-8") == "new|\n"
+
+
+def test_an_update_creates_the_goldens_directory(tmp_path, monkeypatch):
+    """An update creates a missing goldens directory, so deleting it records every golden afresh."""
+    _goldens_in(tmp_path / "display", monkeypatch)
+    with pytest.raises(pytest.fail.Exception, match=r"^edges--list\.txt written$"):
+        _check_golden(_case("edges--list.txt"), "new|\n", update=True)
+    assert (tmp_path / "display" / "edges--list.txt").read_text(encoding="utf-8") == "new|\n"
 
 
 def test_an_update_keeps_a_golden_another_case_of_the_run_rendered_otherwise(tmp_path, monkeypatch):
