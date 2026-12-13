@@ -1369,6 +1369,34 @@ def test_an_owner_record_after_the_first_request_still_counts(env):
     assert set(_ledger(backup, config, roster).totals(0, roster)) == {"2"}
 
 
+@pytest.mark.parametrize("copy_read_first", [True, False], ids=["copy-read-first", "original-read-first"])
+def test_a_session_runs_under_the_latest_owner_record_of_its_transcript(env, copy_read_first):
+    # A default-login resume of a `cswap run 2` session whose transcript
+    # carries the original's owner record ahead of its own: the resume runs
+    # under its own, account 1, and the copy stays with account 2.
+    backup, config, project = env
+    base = time.time() - 5000
+    _write(project / "a-run.jsonl", [_owner("acct-2"), _user(base + 100), _reply(base + 101, "r1")])
+    _write(project / "b-resume.jsonl", [_owner("acct-2"), _user(base + 100), _reply(base + 101, "r1"),
+                                        _owner("acct-1"), _user(base + 2000), _reply(base + 2001, "r2")])
+    os.utime(project / ("a-run.jsonl" if copy_read_first else "b-resume.jsonl"), (base + 2002, base + 2002))
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 1, "1": 1}
+
+
+def test_an_owner_record_in_a_subagent_transcript_does_not_override_the_session_s(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 20), _reply(now - 19, "m1")])
+    sub = project / "run" / "subagents"
+    sub.mkdir(parents=True)
+    _write(sub / "agent-1.jsonl", [_owner("acct-1"), _user(now - 15, "do x"), _reply(now - 14, "m2")])
+    roster = _with_logins()
+    totals = _ledger(backup, config, roster).totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 2}
+
+
 def test_a_subagent_of_a_run_session_is_credited_with_it(env):
     backup, config, project = env
     now = time.time()

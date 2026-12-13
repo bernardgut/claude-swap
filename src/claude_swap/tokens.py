@@ -89,7 +89,9 @@ records naming the ``accountUuid`` and ``organizationUuid`` the session runs
 under; a session without one is credited by time. The owner is set when the
 session starts and is not updated after a switch (in 289 local transcripts
 it never changed within one), so it cannot be used per request. It does
-tell the two kinds of session apart. The caller passes the stored logins
+tell the two kinds of session apart. A session's owner is the latest record
+of its main transcript, so a record copied ahead of a resumed session's own
+would not name it. The caller passes the stored logins
 with the roster (:attr:`Roster.logins`), and an owner names the identity of
 the stored login it matches. A session whose owner's identity was active
 neither when its transcript begins nor when it starts is credited to that
@@ -1237,13 +1239,13 @@ class Ledger:
         # docstring, "Past 5-hour windows").
         self._windows: dict[str, list[_Window]] = {}
         # Session id -> [account hash, login hash, pin, begins, first, own]
-        # (module docstring, "Sessions on their own login"): the owner its
-        # file had named at its first request read (None until a record
-        # names one), the identity the last refresh whose roster named that
-        # owner credited it to (None for by time), the earliest time any of
-        # its transcripts begins, its earliest request, and its earliest
-        # request no other session held among those folded. Kept while any
-        # of its transcripts or requests is.
+        # (module docstring, "Sessions on their own login"): its owner, the
+        # latest one its main transcript names (None until a record names
+        # one; _record_owner), the identity the last refresh whose roster
+        # named that owner credited it to (None for by time), the earliest
+        # time any of its transcripts begins, its earliest request, and its
+        # earliest request no other session held among those folded. Kept
+        # while any of its transcripts or requests is.
         self._sessions: dict[str, list] = {}
         # Message id -> the other sessions whose transcripts hold that request
         # too, for the requests kept one by one; a resume or a fork copied it.
@@ -1807,7 +1809,7 @@ class Ledger:
             record_type = record.get("type")
             if record_type == "session-owner":
                 # Carries no timestamp, and triggers no request.
-                self._record_owner(record, session, info)
+                self._record_owner(record, session, info, is_subagent)
                 continue
             ts = _parse_iso_timestamp(record.get("timestamp"))
             if ts is None:
@@ -1835,12 +1837,14 @@ class Ledger:
             # earlier than now: a prompt, a tool result, or the reply before.
             info["prev"] = ts
 
-    def _record_owner(self, record: dict, session: str, info: dict) -> None:
+    def _record_owner(self, record: dict, session: str, info: dict, is_subagent: bool) -> None:
         """Note which login this transcript says it runs under, as hashes.
 
-        The file remembers its latest owner record, for the session's first
-        request to take (:meth:`_note_session`). A session whose entry was
-        made before any owner record was read takes this one.
+        The file remembers its latest owner record, for a session whose
+        first request is read there to take (:meth:`_note_session`). A
+        session takes each record of its main transcript as it is read, so
+        its owner is the latest one there, not one copied ahead of it; a
+        subagent's record names it only while no other has.
         """
         account = record.get("accountUuid")
         if not isinstance(account, str) or not account:
@@ -1849,7 +1853,7 @@ class Ledger:
         owner = [_login_hash(account), _login_hash(account, org) if isinstance(org, str) and org else None]
         info["owner"] = owner
         meta = self._sessions.get(session)
-        if meta is not None and meta[_OWNER_ACCOUNT] is None:
+        if meta is not None and (not is_subagent or meta[_OWNER_ACCOUNT] is None):
             meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN] = owner
 
     def _note_session(self, session: str, info: dict, sent_ts: float) -> None:
