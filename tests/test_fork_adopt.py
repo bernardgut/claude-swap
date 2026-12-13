@@ -23,8 +23,10 @@ from tests.test_tokens import (
     ROSTER,
     _clock,
     _iso,
+    _log_lines,
     _owner,
     _reply,
+    _stamp,
     _ticking_monotonic,
     _user,
     _with_logins,
@@ -306,6 +308,33 @@ def test_a_damaged_unsplit_hour_is_left_out_and_moves_the_history_start_to_a3_s_
     assert ledger.coverage().history_from == source.stat().st_mtime > raw["historyFrom"]
     [count] = ledger.span_totals([tokens.Span(ONE, 0.0)], ROSTER)
     assert (count.sent, count.complete) == (slot_one, False)
+
+
+@pytest.mark.parametrize("org", [" (org: personal)", ""], ids=["with-its-organization", "without"])
+def test_a_plain_add_a3_s_ledger_holds_as_add_and_as_addlive_is_replayed_once(env, org):
+    # A3's ledger holds the add event first, stored by a fork build from
+    # before plain adds counted, then the addlive event of the same line,
+    # read again. The add only renumbers; the addlive also makes slot 3 the
+    # one that pays. Without the organization, as cswap before 0.6.0 logged
+    # the line, the identity comes from the slot, which a replayed add has
+    # taken away.
+    backup, config, project = env
+    base = time.time() - 1000
+    lines = [(base + 100, "Switched from account 1 to 2"),
+             (base + 300, "Added account 3: three@x" + org),
+             (base + 500, "Switched from account 3 to 1")]
+    _log_lines(backup, *lines)
+    events = [list(tokens._parse_event(_stamp(ts) + text)) for ts, text in lines]
+    events.insert(1, [events[1][0], "add", *events[1][2:]])
+    raw = _a3_ledger(time.time()) | {"requests": [], "prompts": {}, "hours": {}, "unsplit": {}, "windows": {},
+                                     "events": events}
+    _put_a3(backup, raw)
+    _write(project / "s.jsonl", [_user(base + 200), _reply(base + 201, "m1"), _user(base + 400),
+                                 _reply(base + 401, "m2"), _user(base + 600), _reply(base + 601, "m3")])
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER, force=True)
+    assert sorted(e.kind for e in ledger._events) == ["addlive", "switch", "switch"]
+    assert [p.account for p in ledger.prompts()] == ["2", "3", "1"]
 
 
 def test_a_dropped_row_moves_the_history_start_to_a3_s_last_save(env):

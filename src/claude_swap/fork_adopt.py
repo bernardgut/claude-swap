@@ -28,6 +28,11 @@ them alike on load: an entry of the wrong shape is dropped, and a dropped
 row or sum moves ``historyFrom`` to the last save, which the built file's
 modification time keeps as A3's.
 
+A fork build from before plain adds counted stored a plain
+``Added account N:`` line in that ledger as an ``add`` event, which only
+renumbers, and A3 read the line again as ``addlive``; such an ``add`` event
+is dropped, so the add is replayed once (:func:`_without_replaced_adds`).
+
 A3 also keeps ``unsplit`` hours, sent and received tokens per hour with no
 model, before its ``modelsFrom``; this build's layout has no such sums.
 Each becomes a cell of the model ``?`` in the hourly sums, its sent tokens
@@ -141,6 +146,8 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
         for key in _CARRIED:
             if key in raw:
                 data[key] = raw[key]
+        if "events" in raw:
+            data["events"] = _without_replaced_adds(raw["events"])
         _take_unsplit(raw.get("unsplit"), data, stat.st_mtime)
         data.update(files={}, sessions={}, copies={})
         atomic_write_bytes(cache_path, json.dumps(data, separators=(",", ":")).encode("utf-8"))
@@ -152,6 +159,21 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
         _logger.info("A3 token ledger taken over as %s/%s", cache_path.parent.name, cache_path.name)
     finally:
         lock.release()
+
+
+def _without_replaced_adds(events: object) -> object:
+    """A3's account events without each ``add`` event of a log line that
+    they also hold as an ``addlive`` event (module docstring). Events of the
+    wrong shape stay, for the ledger's load to drop."""
+    if not isinstance(events, list):
+        return events
+    from claude_swap import tokens
+
+    live = {(row[0], row[2]) for row in events if tokens._valid_event(row) and row[1] == "addlive"}
+    return [
+        row for row in events
+        if not (tokens._valid_event(row) and row[1] == "add" and (row[0], row[2]) in live)
+    ]
 
 
 def _take_unsplit(unsplit: object, data: dict, saved_at: float) -> None:
