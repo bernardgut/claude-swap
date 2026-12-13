@@ -517,6 +517,20 @@ def test_a_ledger_whose_projects_folder_is_gone_reads_the_account_changes_logged
     assert (backup / "history" / tokens.CACHE_FILENAME).read_bytes() == saved
 
 
+def test_a_ledger_without_its_projects_folder_reads_the_log_only_under_its_scan_lock(env):
+    # A thread that holds the lock is scanning: the refresh returns at once
+    # without reading the log, and the next refresh reads it.
+    backup, config, _project = env
+    shutil.rmtree(config / "projects")
+    _log_switches(backup, (time.time() - 100, "1", "2"))
+    ledger = tokens.Ledger(backup, config_dir=config)
+    with ledger._scan_lock:
+        assert ledger.refresh(ROSTER, force=True)
+        assert ledger._events == []
+    assert ledger.refresh(ROSTER, force=True)
+    assert [event.kind for event in ledger._events] == ["switch"]
+
+
 def test_transcripts_and_the_cleanup_period_follow_claude_config_dir(temp_home, monkeypatch):
     # Claude Code keeps its whole config home, transcripts included, where
     # CLAUDE_CONFIG_DIR points; the default profile is then not read.
