@@ -22,11 +22,22 @@ What the ledger carries over
 ----------------------------
 The scan state (``scannedAt``, ``ingestFrom``, ``historyFrom``,
 ``modelsFrom``, ``pendingUntil``, ``pendingBytes``), the raw requests,
-prompts and account events, the hourly sums per model, the unsplit hours
-and the stored 5-hour windows. A3 stores them in the layout this build
-reads and checks them alike on load: an entry of the wrong shape is
-dropped, and a dropped row or sum moves ``historyFrom`` to the last save,
-which the built file's modification time keeps as A3's.
+prompts and account events, the hourly sums per model and the stored
+5-hour windows. A3 stores them in the layout this build reads and checks
+them alike on load: an entry of the wrong shape is dropped, and a dropped
+row or sum moves ``historyFrom`` to the last save, which the built file's
+modification time keeps as A3's.
+
+A3 also keeps ``unsplit`` hours, sent and received tokens per hour with no
+model, before its ``modelsFrom``; this build's layout has no such sums.
+Each becomes a cell of the model ``?`` in the hourly sums, its sent tokens
+as input and its received tokens as output, so every total over all models
+stays A3's while the cache split of those hours is unknown
+(:func:`_take_unsplit`). ``modelsFrom`` is carried no earlier than the
+hour after the newest of them, as A3 loads it, so a sum restricted to a
+model that reaches back before it stays a lower bound. A damaged unsplit
+hour is left out and moves ``historyFrom`` to A3's last save, as A3 marks
+a loss.
 
 A3's read offsets are not carried. This build's entry for a transcript also
 names its session, when it begins and its ``session-owner`` record, which A3
@@ -66,8 +77,11 @@ _MONTH_FILE = re.compile(r"usage-([0-9]{4})-(0[1-9]|1[0-2])\.jsonl")
 # The ledger keys A3's version 4 stores as this build does.
 _CARRIED = (
     "scannedAt", "ingestFrom", "historyFrom", "modelsFrom", "pendingUntil", "pendingBytes",
-    "requests", "prompts", "events", "hours", "unsplit", "windows",
+    "requests", "prompts", "events", "hours", "windows",
 )
+# The model key of A3's unsplit hours in this build's hourly sums, as
+# tokens._add_request names a request without a model.
+_NO_MODEL = "?"
 
 
 def adopt(backup_root: Path, cache_path: Path, lock_path: Path) -> bool:
@@ -127,6 +141,7 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
         for key in _CARRIED:
             if key in raw:
                 data[key] = raw[key]
+        _take_unsplit(raw.get("unsplit"), data, stat.st_mtime)
         data.update(files={}, sessions={}, copies={})
         atomic_write_bytes(cache_path, json.dumps(data, separators=(",", ":")).encode("utf-8"))
         try:
@@ -137,6 +152,53 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
         _logger.info("A3 token ledger taken over as %s/%s", cache_path.parent.name, cache_path.name)
     finally:
         lock.release()
+
+
+def _take_unsplit(unsplit: object, data: dict, saved_at: float) -> None:
+    """Add A3's ``unsplit`` hours to the hourly sums ``data`` carries, as
+    cells of the model ``?``, and move ``modelsFrom`` and, for a damaged
+    hour, ``historyFrom`` as the module docstring says. ``saved_at`` is when
+    A3 last saved its ledger."""
+    if unsplit is None:
+        return
+    from claude_swap import tokens
+
+    hours = data.get("hours")
+    hours = {} if hours is None else hours
+    lost = not isinstance(unsplit, dict) or not isinstance(hours, dict)
+    taken: dict[str, dict[str, list[int]]] = {}
+    if not lost:
+        hours = {
+            tag: dict(cells) if isinstance(cells, dict) else cells for tag, cells in hours.items()
+        }
+        for tag, cells in unsplit.items():
+            target = hours.setdefault(tag, {}) if isinstance(cells, dict) else None
+            if not isinstance(target, dict):
+                lost = True
+                continue
+            for key, cell in cells.items():
+                models = target.get(key, {})
+                no_model = models.get(_NO_MODEL, [0, 0, 0, 0]) if isinstance(models, dict) else None
+                if not (
+                    type(key) is str
+                    and tokens._HOUR_KEY.fullmatch(key)
+                    and tokens._valid_counts(cell, 2)
+                    and tokens._valid_counts(no_model, 4)
+                ):
+                    lost = True
+                    continue
+                sent, received = cell
+                counts = [no_model[0] + sent, no_model[1], no_model[2], no_model[3] + received]
+                target[key] = {**models, _NO_MODEL: counts}
+                taken.setdefault(tag, {})[key] = cell
+        data["hours"] = hours
+    newest = tokens.Ledger._after_newest_hour(taken)
+    models_from = data.get("modelsFrom")
+    if newest and (models_from is None or tokens._is_number(models_from)):
+        data["modelsFrom"] = max(models_from or 0.0, newest)
+    history_from = data.get("historyFrom")
+    if lost and (history_from is None or tokens._is_number(history_from)):
+        data["historyFrom"] = max(history_from or 0.0, saved_at)
 
 
 def _set_aside(source: Path) -> None:

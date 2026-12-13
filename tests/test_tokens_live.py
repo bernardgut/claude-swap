@@ -469,11 +469,39 @@ def _a3_rows(raw: dict) -> list[tokens._Request]:
     return [tokens._Request(*row) for row in raw["requests"] if tokens._valid_request(row)]
 
 
+def _a3_unsplit(raw: dict) -> tuple[dict[str, dict[str, list[int]]], bool]:
+    """A3's unsplit hours, ``[sent, received]`` per identity and hour, as A3
+    loads them: every damaged entry left out, and whether one was."""
+    stored = raw.get("unsplit")
+    unsplit: dict[str, dict[str, list[int]]] = {}
+    lost = stored is not None and not isinstance(stored, dict)
+    for tag, cells in (stored if isinstance(stored, dict) else {}).items():
+        kept = {key: cell for key, cell in (cells if isinstance(cells, dict) else {}).items()
+                if isinstance(key, str) and tokens._HOUR_KEY.fullmatch(key) and tokens._valid_counts(cell, 2)}
+        lost = lost or not isinstance(cells, dict) or len(kept) < len(cells)
+        if kept:
+            unsplit[tag] = kept
+    return unsplit, lost
+
+
 def _a3_models_from(raw: dict) -> float:
     """``modelsFrom`` as A3 loads it: no earlier than the history start and
     the hour after the newest unsplit sum."""
-    unsplit, _lost = tokens._unsplit_hours(raw.get("unsplit"))
+    unsplit, _lost = _a3_unsplit(raw)
     return max(raw["modelsFrom"], raw["historyFrom"], tokens.Ledger._after_newest_hour(unsplit))
+
+
+def _a3_hours_taken_over(raw: dict) -> dict:
+    """A3's hourly sums per model with its unsplit hours added as cells of
+    the model ``?``, sent as input and received as output (fork_adopt)."""
+    hours, _lost = tokens._model_hours(raw["hours"])
+    unsplit, _lost = _a3_unsplit(raw)
+    for tag, cells in unsplit.items():
+        for key, (sent, received) in cells.items():
+            counts = hours.setdefault(tag, {}).setdefault(key, {}).setdefault("?", [0, 0, 0, 0])
+            counts[0] += sent
+            counts[3] += received
+    return hours
 
 
 def _a3_counts(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> list[tokens.Count]:
@@ -488,7 +516,7 @@ def _a3_counts(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> li
     for request in _a3_rows(raw):
         by_tag[timeline.at(request.sent_ts)].append(request)
     hours, _lost = tokens._model_hours(raw["hours"])
-    unsplit, _lost = tokens._unsplit_hours(raw.get("unsplit"))
+    unsplit, _lost = _a3_unsplit(raw)
     models_from = _a3_models_from(raw)
     coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
                                raw["historyFrom"], raw["ingestFrom"], models_from)
@@ -570,7 +598,7 @@ def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_c
         "the snapshot was saved mid-read: copy it again once cswap list shows no lower bound")
     # A clean snapshot: a dropped entry would move historyFrom, and the figures with it.
     assert len(_a3_rows(raw)) == len(raw["requests"])
-    assert not tokens._model_hours(raw["hours"])[1] and not tokens._unsplit_hours(raw.get("unsplit"))[1]
+    assert not tokens._model_hours(raw["hours"])[1] and not _a3_unsplit(raw)[1]
     now = raw["scannedAt"]
     readings = _data_dir() / "cache" / fork_adopt.READINGS_DIRNAME
     if readings.is_dir():
@@ -618,7 +646,7 @@ def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_c
     assert led.coverage() == tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
                                              raw["historyFrom"], raw["ingestFrom"], models_from)
     assert led._windows == tokens._stored_windows(raw["windows"])
-    assert (led._hours, led._unsplit) == (tokens._model_hours(raw["hours"])[0], tokens._unsplit_hours(raw.get("unsplit"))[0])
+    assert led._hours == _a3_hours_taken_over(raw)
     # A3's readings, copied byte for byte.
     copied = root / "cache" / fork_adopt.READINGS_DIRNAME
     months = sorted(path.name for path in copied.glob("usage-*.jsonl")) if readings.is_dir() else []
@@ -659,7 +687,7 @@ def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_c
         f"{len(missing)} rows missing, {len(extra)} more, {len(differ)} differ")
     unnamed = [r for r in piece._requests if not r.msg_id and r.ts <= now - SETTLE_S]
     assert len(unnamed) == sum(1 for r in rows if not r.msg_id and r.ts <= now - SETTLE_S)
-    assert (piece._hours, piece._unsplit, piece._windows) == (led._hours, led._unsplit, led._windows)
+    assert (piece._hours, piece._windows) == (led._hours, led._windows)
     end = now - SETTLE_S - tokens._MAX_REQUEST_S
     closed = [tokens.Span(s.tag, s.start, s.fragment, end if s.end is None else min(s.end, end))
               for s in spans if s.start < end]
@@ -670,7 +698,7 @@ def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_c
     # (5) Counts, dates and timings only.
     print(f"\nL9: {len(roster.slots)} slots, {len(spans)} spans, {len(rows)} rows, "
           f"{sum(len(c) for c in led._hours.values())} model cells, "
-          f"{sum(len(c) for c in led._unsplit.values())} unsplit cells, "
+          f"{sum(len(c) for c in _a3_unsplit(raw)[0].values())} unsplit hours taken as model ?, "
           f"{sum(len(w) for w in led._windows.values())} windows, {len(months)} reading months; "
           f"historyFrom {_utc_day(raw['historyFrom'])}, modelsFrom {_utc_day(models_from)}, "
           f"ingestFrom {_utc_day(raw['ingestFrom'])}; {mb:.1f} MB taken over in {load_s:.2f}s; "

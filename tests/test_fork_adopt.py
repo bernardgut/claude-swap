@@ -16,12 +16,13 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import tokens, usage_readings
+from claude_swap import token_windows, tokens, usage_readings
 from claude_swap.locking import FileLock
 from tests.test_tokens import (
     DAY,
     ROSTER,
     _clock,
+    _iso,
     _owner,
     _reply,
     _ticking_monotonic,
@@ -216,6 +217,95 @@ def test_a3_s_ledger_taken_over_gives_the_same_sums_totals_coverage_and_windows(
     reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     assert reloaded.span_totals(spans, ROSTER) == before
     assert reloaded.coverage() == ledger.coverage()
+
+
+def test_a3_s_unsplit_hours_become_cells_of_no_model_and_the_ledger_keeps_no_unsplit_hours(env):
+    # Sent as input and received as output: every total over all models
+    # stays A3's, while the cache split of those hours is unknown.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    _put_a3(backup, raw)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    saved = json.loads(ledger.cache_path.read_bytes())
+    assert "unsplit" not in saved and saved["modelsFrom"] == raw["modelsFrom"]
+    one, two = tokens._hour_key(now - 35 * DAY), tokens._hour_key(now - 33 * DAY)
+    assert saved["hours"][ONE] == {**raw["hours"][ONE], one: {"?": [1000, 0, 0, 10]}}
+    assert saved["hours"][TWO] == {**raw["hours"][TWO], two: {"?": [2000, 0, 0, 20]}}
+    assert ledger._hours == saved["hours"]
+
+
+def test_billing_seven_day_and_previous_figures_of_the_ledger_taken_over_are_a3_s(env):
+    # A subscription begun fifty days ago puts the previous billing period
+    # across A3's unsplit hours and before its history start; the weekly and
+    # the Fable rows read the raw rows.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    _put_a3(backup, raw)
+    usage = {"seven_day": {"pct": 40.0, "resets_at": _iso(now + 2 * DAY)},
+             "scoped": [{"name": "Fable", "pct": 10.0, "resets_at": _iso(now + 6 * DAY)}]}
+    rows = {tag: token_windows.account_spans(tag, usage, now - 60, now - 50 * DAY, None, now)[0]
+            for tag in (ONE, TWO)}
+    assert all(set(spans) == {"period", "previous", "seven_day", "scoped:Fable"} for spans in rows.values())
+    previous = rows[ONE]["previous"]
+    assert previous.start < raw["historyFrom"] and now - 33 * DAY < previous.end < now - 10 * DAY
+    spans = [span for spans in rows.values() for span in spans.values()]
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    counts = ledger.span_totals(spans, ROSTER)
+    assert counts == _a3_counts(raw, spans, ROSTER)
+    # Slot 1's previous period: its unsplit hour and the opus hour twenty days ago.
+    assert counts[spans.index(previous)] == tokens.Count(1000 + 60, 10 + 40, False)
+
+
+def test_a_model_figure_that_starts_before_a3_s_model_start_is_a_lower_bound(env):
+    # The unsplit hours, cells of no model now, count in no model's figure,
+    # and such a figure that starts before modelsFrom is a lower bound.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    _put_a3(backup, raw)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    spans = [tokens.Span(ONE, now - 36 * DAY, "opus"), tokens.Span(ONE, raw["modelsFrom"], "opus"),
+             tokens.Span(ONE, now - 36 * DAY)]
+    counts = ledger.span_totals(spans, ROSTER)
+    assert counts == [tokens.Count(60 + 6 + 1110, 40 + 4 + 5, False), tokens.Count(60 + 6 + 1110, 40 + 4 + 5, True),
+                      tokens.Count(1000 + 60 + 24 + 1110 + 222, 10 + 40 + 12 + 5 + 7, True)]
+    assert counts == _a3_counts(raw, spans, ROSTER)
+
+
+@pytest.mark.parametrize("models_from", [None, "before-the-unsplit-hours"])
+def test_a3_s_model_start_is_carried_no_earlier_than_the_hour_after_its_newest_unsplit_hour(env, models_from):
+    # As A3 loads its own file.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    raw["modelsFrom"] = None if models_from is None else tokens._floor_hour(now - 38 * DAY)
+    _put_a3(backup, raw)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.coverage().models_from == tokens._floor_hour(now - 33 * DAY) + H
+    [opus] = ledger.span_totals([tokens.Span(ONE, now - 34 * DAY, "opus")], ROSTER)
+    assert not opus.complete
+
+
+@pytest.mark.parametrize("damage, slot_one", [
+    (lambda unsplit: unsplit[ONE].update({"not-an-hour": [1, 2]}), 2416),
+    (lambda unsplit: unsplit[ONE].update({"2026-11-10T10": [1]}), 2416),
+    (lambda unsplit: unsplit.update({TWO: 5}), 2416),
+    (lambda unsplit: unsplit.update({ONE: [1000, 10]}), 1416),
+], ids=["hour-key", "cell", "tag", "tag-of-slot-one"])
+def test_a_damaged_unsplit_hour_is_left_out_and_moves_the_history_start_to_a3_s_last_save(env, damage, slot_one):
+    # As A3 marks a loss on its own file: the spans before that save are lower bounds.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    damage(raw["unsplit"])
+    source = _put_a3(backup, raw)
+    os.utime(source, (now - 3 * H, now - 3 * H))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.coverage().history_from == source.stat().st_mtime > raw["historyFrom"]
+    [count] = ledger.span_totals([tokens.Span(ONE, 0.0)], ROSTER)
+    assert (count.sent, count.complete) == (slot_one, False)
 
 
 def test_a_dropped_row_moves_the_history_start_to_a3_s_last_save(env):
