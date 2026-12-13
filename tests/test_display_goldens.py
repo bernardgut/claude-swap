@@ -56,7 +56,6 @@ FABLE = "claude-fable-5-1"
 OPUS_48 = "claude-opus-4-8"
 
 GOLDENS = Path(__file__).parent / "goldens" / "display"
-UPDATE = os.environ.get("CSWAP_GOLDENS_UPDATE") == "1"
 
 
 # -- Made-up accounts ---------------------------------------------------------
@@ -1032,10 +1031,11 @@ def _check_golden(case: Case, actual: str, update: bool) -> None:
     "case", CASES, ids=lambda case: f"{case.golden}@{case.columns or f'piped{case.piped_columns}'}"
 )
 def test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys):
-    if UPDATE and os.environ.get("PYTEST_XDIST_WORKER"):
+    update = os.environ.get("CSWAP_GOLDENS_UPDATE") == "1"
+    if update and os.environ.get("PYTEST_XDIST_WORKER"):
         # One process sees every case of a golden, so it can tell when two of them differ.
         pytest.fail("CSWAP_GOLDENS_UPDATE runs with -n 0", pytrace=False)
-    _check_golden(case, render(case, temp_home, monkeypatch, capsys), UPDATE)
+    _check_golden(case, render(case, temp_home, monkeypatch, capsys), update)
 
 
 def test_every_golden_belongs_to_a_case():
@@ -1227,3 +1227,32 @@ def test_an_update_keeps_a_golden_another_case_of_the_run_rendered_otherwise(tmp
 
     assert (tmp_path / "older--list.txt").read_text(encoding="utf-8") == older_text
     assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
+
+
+@pytest.mark.parametrize(
+    ("value", "worker", "outcome"),
+    [
+        pytest.param(None, None, "renders differently", id="unset"),
+        pytest.param("0", None, "renders differently", id="zero"),
+        pytest.param("1", None, "written", id="update"),
+        pytest.param("1", "gw0", "runs with -n 0", id="update-under-xdist"),
+    ],
+)
+def test_only_an_update_in_one_process_rewrites_a_stale_golden(
+    value, worker, outcome, tmp_path, temp_home, frozen, monkeypatch, capsys
+):
+    """A case whose golden is stale fails; ``CSWAP_GOLDENS_UPDATE=1`` without xdist rewrites it first."""
+    case = _case("wire-off--list.txt")
+    _goldens_in(tmp_path, monkeypatch, case.golden)
+    golden = tmp_path / case.golden
+    committed = golden.read_text(encoding="utf-8")
+    golden.write_text("stale|\n", encoding="utf-8")
+    for name, setting in (("CSWAP_GOLDENS_UPDATE", value), ("PYTEST_XDIST_WORKER", worker)):
+        if setting is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, setting)
+
+    with pytest.raises(pytest.fail.Exception, match=outcome):
+        test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys)
+    assert golden.read_text(encoding="utf-8") == (committed if outcome == "written" else "stale|\n")
