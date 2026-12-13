@@ -469,6 +469,16 @@ def _a3_rows(raw: dict) -> list[tokens._Request]:
     return [tokens._Request(*row) for row in raw["requests"] if tokens._valid_request(row)]
 
 
+def _a3_events(raw: dict) -> list[tokens._Event]:
+    """A3's account events as A3 loads and replays them, oldest first: an
+    ``add`` event whose stamp and slot an ``addlive`` event also has is
+    left out, as A3's own ``_build_timeline`` skips it."""
+    events = [tokens._Event(*row) for row in raw["events"] if tokens._valid_event(row)]
+    live = {(event.stamp, event.a) for event in events if event.kind == "addlive"}
+    kept = [event for event in events if not (event.kind == "add" and (event.stamp, event.a) in live)]
+    return sorted(kept, key=lambda e: e.ts)
+
+
 def _a3_unsplit(raw: dict) -> tuple[dict[str, dict[str, list[int]]], bool]:
     """A3's unsplit hours, ``[sent, received]`` per identity and hour, as A3
     loads them: every damaged entry left out, and whether one was."""
@@ -510,8 +520,7 @@ def _a3_counts(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> li
     sums of the models a filter selects and the unsplit sums for a span
     without one, from the hour that holds the start up to the one that holds
     the end, and a filtered span that starts before modelsFrom incomplete."""
-    events = sorted((tokens._Event(*row) for row in raw["events"] if tokens._valid_event(row)), key=lambda e: e.ts)
-    timeline = tokens._build_timeline(events, roster)
+    timeline = tokens._build_timeline(_a3_events(raw), roster)
     by_tag: dict[str, list[tokens._Request]] = defaultdict(list)
     for request in _a3_rows(raw):
         by_tag[timeline.at(request.sent_ts)].append(request)
@@ -551,8 +560,7 @@ def _a3_counts(raw: dict, spans: list[tokens.Span], roster: tokens.Roster) -> li
 
 def _a3_totals(raw: dict, roster: tokens.Roster) -> dict[str, dict]:
     """A3's per-slot totals of every raw row, counted without the ledger's code."""
-    events = sorted((tokens._Event(*row) for row in raw["events"] if tokens._valid_event(row)), key=lambda e: e.ts)
-    timeline = tokens._build_timeline(events, roster)
+    timeline = tokens._build_timeline(_a3_events(raw), roster)
     slot_of = roster.slot_of()
     totals: dict[str, dict] = {}
     prompts: dict[str, set] = defaultdict(set)
@@ -618,8 +626,7 @@ def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_c
             subscription.billing_anchor(plans.get(roster.slots[slot])), billing_day, now,
         )
         spans.extend(slot_spans.values())
-    events = sorted((tokens._Event(*row) for row in raw["events"] if tokens._valid_event(row)), key=lambda e: e.ts)
-    timeline = tokens._build_timeline(events, roster)
+    timeline = tokens._build_timeline(_a3_events(raw), roster)
     rows = _a3_rows(raw)
     identities = sorted({timeline.at(r.sent_ts) for r in rows} | set(raw["hours"]) | set(raw.get("unsplit") or {}))
     models_from = _a3_models_from(raw)

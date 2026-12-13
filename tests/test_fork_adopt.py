@@ -143,14 +143,23 @@ def _spans(raw, now):
     return spans
 
 
+def _a3_events(raw):
+    """A3's stored account events as A3 replays them, oldest first: an
+    ``add`` event whose stamp and slot an ``addlive`` event also has is
+    left out, as A3's own ``_build_timeline`` skips it."""
+    events = [tokens._Event(*row) for row in raw["events"]]
+    live = {(event.stamp, event.a) for event in events if event.kind == "addlive"}
+    kept = [event for event in events if not (event.kind == "add" and (event.stamp, event.a) in live)]
+    return sorted(kept, key=lambda e: e.ts)
+
+
 def _a3_counts(raw, spans, roster):
     """What A3 sums over each span of its ledger, counted here without the
     ledger's code: rows credited by the stored account changes, the hourly
     sums of the models a filter selects and the unsplit sums for a span
     without one, from the hour that holds the start up to the one that holds
     the end, and a filtered span that starts before modelsFrom incomplete."""
-    events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
-    timeline = tokens._build_timeline(events, roster)
+    timeline = tokens._build_timeline(_a3_events(raw), roster)
     rows = [tokens._Request(*row) for row in raw["requests"]]
     coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
                                raw["historyFrom"], raw["ingestFrom"], raw["modelsFrom"])
@@ -398,6 +407,29 @@ def test_a_plain_add_a3_s_ledger_holds_as_add_and_as_addlive_is_replayed_once(en
     ledger.refresh(ROSTER, force=True)
     assert sorted(e.kind for e in ledger._events) == ["addlive", "switch", "switch"]
     assert [p.account for p in ledger.prompts()] == ["2", "3", "1"]
+
+
+def test_a3_s_rows_around_a_plain_add_held_as_add_and_as_addlive_are_summed_as_a3_sums_them(env):
+    # A3's rows sent between a switch to 2, the add of account 3 with no
+    # organization and a switch from 3 to 1, taken over and summed with no
+    # transcript read: the row after the add is slot 3's, as A3 credits it.
+    backup, config, _project = env
+    now = time.time()
+    base = now - 1000
+    lines = [(base + 100, "Switched from account 1 to 2"),
+             (base + 300, "Added account 3: three@x"),
+             (base + 500, "Switched from account 3 to 1")]
+    events = [list(tokens._parse_event(_stamp(ts) + text)) for ts, text in lines]
+    events.insert(1, [events[1][0], "add", *events[1][2:]])
+    raw = _a3_ledger(now) | {"events": events, "requests": [
+        _row(base + 200, "s-a", "s-a:1", OPUS, "m1", 1, 0, 0, 1),
+        _row(base + 400, "s-a", "s-a:1", OPUS, "m2", 20, 0, 0, 2),
+        _row(base + 600, "s-a", "s-a:1", OPUS, "m3", 300, 0, 0, 3)]}
+    _put_a3(backup, raw)
+    spans = [tokens.Span(tag, base) for tag in ROSTER.tags().values()]
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert [count.sent for count in ledger.span_totals(spans, ROSTER)] == [300, 1, 20]
+    assert ledger.span_totals(spans, ROSTER) == _a3_counts(raw, spans, ROSTER)
 
 
 @pytest.mark.parametrize("live", [None, (0, "4"), (100, "3")],
