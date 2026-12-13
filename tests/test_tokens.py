@@ -669,6 +669,18 @@ def test_requests_just_after_a_switch_are_reported_as_uncertain(env):
     assert totals["2"]["calls"] == 2  # still credited to the new account
 
 
+@pytest.mark.parametrize("after, uncertain", [(59.5, 1), (60.0, 0)], ids=["inside", "at-the-end"])
+def test_the_uncertain_band_ends_a_minute_after_the_switch(env, after, uncertain):
+    # docs/tokens.md: requests sent within a minute after a switch. Whole
+    # seconds, since a log stamp keeps milliseconds only.
+    backup, config, project = env
+    base = float(int(time.time()) - 1000)
+    _log_switches(backup, (base + 100, "1", "2"))
+    _write(project / "s.jsonl", [_user(base + 100 + after), _reply(base + 101 + after, "m1", inp=3)])
+    totals = _ledger(backup, config).totals(0)
+    assert (totals["2"]["calls"], totals["2"]["uncertain_calls"]) == (1, uncertain)
+
+
 def test_overlapping_sessions_are_each_credited_by_time(env):
     # Two terminals, one login. Session A runs across the switch, session B
     # starts after it. Each request goes to the account of its own send time.
@@ -1905,6 +1917,22 @@ def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
     assert again.prompts()[0].calls == 1
     again.refresh(ROSTER, force=True)
     assert again.prompts()[0].calls == 2
+
+
+def test_a_command_reads_for_three_seconds_and_a_list_at_most_every_fifteen():
+    # docs/tokens.md states both numbers.
+    assert (tokens.SCAN_BUDGET_S, tokens.REFRESH_MIN_S) == (3.0, 15.0)
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_on_windows_any_unread_file_leaves_every_span_incomplete(monkeypatch, platform):
+    # Elsewhere a span that starts after the newest unread file's mtime is
+    # covered (Coverage.covers).
+    monkeypatch.setattr(sys, "platform", platform)
+    coverage = tokens.Coverage(scanned_at=2000.0, pending_until=1500.0, pending_bytes=10,
+                               history_from=1000.0, ingest_from=0.0)
+    assert coverage.covers(1600.0) is (platform != "win32")
+    assert coverage.covers(1400.0) is False
 
 
 def test_the_throttle_does_not_apply_while_files_are_unread(env, monkeypatch):

@@ -17016,6 +17016,31 @@ class TestTokenFigures:
         assert (totals["2"]["sent"], totals["2"]["received"]) == (2100, 30)
         assert [prompt.sent for prompt in prompts] == [2100]
 
+    def test_cswap_tokens_reads_lines_written_since_a_list_a_moment_ago(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        # A list reads at most every tokens.REFRESH_MIN_S; cswap tokens reads
+        # whenever it runs (docs/tokens.md).
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        ledger = tokens.ledger_for(switcher.backup_dir)
+        monkeypatch.setattr(ledger, "clock", lambda: now)
+        ledger.refresh(switcher.token_roster())  # unforced, as list's refresh is
+        records = [
+            {"type": "user", "timestamp": self._iso(now - 50), "cwd": "/home/x/proj",
+             "message": {"role": "user", "content": "again"}},
+            {"type": "assistant", "timestamp": self._iso(now - 49), "message": {
+                "id": "m3", "model": "claude-opus-5-5", "content": [],
+                "usage": {"input_tokens": 7, "cache_read_input_tokens": 0,
+                          "cache_creation_input_tokens": 0, "output_tokens": 1}}},
+        ]
+        # Compact, as Claude Code writes it: the ledger finds prompts by '"type":"user"'.
+        with open(temp_home / ".claude" / "projects" / "-home-x-proj" / "s.jsonl", "a", encoding="utf-8") as fh:
+            fh.writelines(json.dumps(record, separators=(",", ":")) + "\n" for record in records)
+        totals, _prompts, _coverage = switcher.token_report(now - 3600)
+        assert (totals["2"]["sent"], totals["2"]["prompts"]) == (2107, 2)
+
     def test_without_transcripts_nothing_changes(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
