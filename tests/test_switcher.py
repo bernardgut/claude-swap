@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -17517,13 +17518,37 @@ class TestTokenFiguresOff:
             monkeypatch.delitem(sys.modules, name, raising=False)
             monkeypatch.delattr(claude_swap, name.rpartition(".")[2], raising=False)
 
-    def test_importing_the_cli_and_its_views_loads_no_token_module(self, temp_home: Path):
-        code = (
-            "import sys, claude_swap.cli, claude_swap.list_view, claude_swap.transfer; "
-            f"print([name for name in {_TOKEN_MODULES!r} if name in sys.modules])"
+    def test_importing_every_other_module_loads_no_token_module(self, temp_home: Path):
+        # The import rule in docs/architecture.md. The child imports the copy
+        # of the package this process imported, wherever pytest found it.
+        import claude_swap
+        from tests.test_cli import _subprocess_env
+
+        code = textwrap.dedent(f"""\
+            import importlib, json, pkgutil, sys
+            sys.path.insert(0, sys.argv[1])
+            import claude_swap
+            token_modules = {_TOKEN_MODULES!r}
+            names = [
+                module.name
+                for module in pkgutil.walk_packages(claude_swap.__path__, 'claude_swap.')
+                if module.name not in token_modules
+            ]
+            for name in names:
+                importlib.import_module(name)
+            loaded = [name for name in token_modules if name in sys.modules]
+            print(json.dumps(dict(package=claude_swap.__file__, imported=names, loaded=loaded)))
+        """)
+        package = Path(claude_swap.__file__).resolve()
+        out = subprocess.run(
+            [sys.executable, "-c", code, str(package.parents[1])],
+            capture_output=True, text=True, env=_subprocess_env(HOME=str(temp_home)),
         )
-        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-        assert out.stdout.strip() == "[]"
+        assert out.returncode == 0, out.stderr
+        child = json.loads(out.stdout)
+        assert Path(child["package"]).resolve() == package
+        assert {"claude_swap.cli", "claude_swap.list_view", "claude_swap.transfer"} <= set(child["imported"])
+        assert child["loaded"] == []
 
     def test_list_and_status_load_no_token_module(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys, monkeypatch
