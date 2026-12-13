@@ -169,8 +169,8 @@ class TokenSettings:
     section), read from this computer's Claude Code transcripts.
 
     ``show``: draw the tokens sent and received beside each usage window and
-    the billing-period total on the account header. Off, the default, leaves
-    the views as they were, reads no transcript and records no usage reading
+    the billing-period total on the account header. Off, the default, shows
+    no figure, reads no transcript and records no usage reading
     (``usage_readings.py``).
 
     ``billing_day``: the day of the month a billing period starts, for an

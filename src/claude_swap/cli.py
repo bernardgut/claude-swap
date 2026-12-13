@@ -583,8 +583,9 @@ def _tokens_json(hours: float, totals: dict, prompts: list, coverage=None) -> di
         "schemaVersion": 1,
         "hours": hours,
         # The token counts are read from the transcripts. Which account each
-        # request is credited to is estimated from the account changes cswap
-        # logs, so it may not match the server's usage figures.
+        # request is credited to is estimated from cswap's switch log (and,
+        # for `cswap run` sessions, the login the session ran under), so it
+        # may not match the server's usage figures.
         "accountsEstimated": True,
         # One entry per slot; "?" = unknown. "uncertain*" = sent within a
         # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).

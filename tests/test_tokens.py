@@ -1,7 +1,8 @@
 """Token counts read from Claude Code transcripts (tokens.py).
 
 Transcripts are written to a temporary directory in the shape Claude Code
-2.1.287 writes them. Nothing here reads a real ~/.claude.
+2.1.287 writes them, and ``session-owner`` records as 2.1.331 writes them.
+Nothing here reads a real ~/.claude.
 """
 
 import contextlib

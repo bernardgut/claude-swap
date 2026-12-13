@@ -8,7 +8,8 @@ record carries the API ``usage`` block for the request that produced it. This
 module reads those files incrementally, within a time budget, and keeps a
 ledger of what each request cost, who paid for it, and how much each account
 spent per hour and model over the last ``HISTORY_DAYS``. The layout and field
-names described here are as read from Claude Code 2.1.287 transcripts.
+names described here are as read from Claude Code 2.1.287 transcripts, and
+the ``session-owner`` records as 2.1.331 and 2.1.332 write them.
 
 Privacy
 -------
@@ -127,23 +128,25 @@ Known limitation: when a running Claude Code adopts a switch
 -------------------------------------------------------------
 Crediting by send time assumes a running Claude Code uses the new login from
 its first request after cswap writes it. The transcripts do not record which
-login a request used, so this cannot be checked from the logs. Requests sent
-within :data:`UNCERTAIN_AFTER_SWITCH_S` after a switch are reported as
-*uncertain*. Measured on one machine during an auto-switch rotation that
-changed accounts every few minutes, an account whose fresh usage reading
-showed no open 5-hour window was credited 89 requests from the last five
-hours, so a running session (most of them from the VS Code extension) can
-keep an old login far longer than that band. ``cswap list`` shows the
-server's figures beside these counts; where they disagree, the server is
-right about who paid.
+login a request used, so this cannot be checked from the logs. Claude Code
+2.1.332 does compare ``.credentials.json``'s modification time with the last
+one it saw, and drops its cached login when it changed; how often that check
+runs was not traced. Requests sent within :data:`UNCERTAIN_AFTER_SWITCH_S`
+after a switch are reported as *uncertain*. Measured on one machine during an
+auto-switch rotation that changed accounts every few minutes, an account whose
+fresh usage reading showed no open 5-hour window was credited 89 requests from
+the last five hours, so a running session (most of them from the VS Code
+extension) can keep an old login far longer than that band. ``cswap list``
+shows the server's figures beside these counts; where they disagree, the
+server is right about who paid.
 
 Not visible here: usage that never passed through this computer (claude.ai,
 another machine on the same account), Claude Code processes whose
 ``projects/`` is not the one read here (a ``cswap run`` session with
-``run.shareHistory`` off among them), requests that leave no usage block
-(compaction, title generation, away summaries), transcripts Claude Code
-deleted before the first scan, and a login changed outside cswap until
-``cswap add`` records it.
+``run.shareHistory`` off among them), requests Claude Code writes no usage
+block for (compaction, title generation and away summaries may be among
+them), transcripts Claude Code deleted before the first scan, and a login
+changed outside cswap until ``cswap add`` records it.
 
 Duplicate records
 -----------------
@@ -508,9 +511,9 @@ class Coverage:
         that starts after every unread file's mtime cannot be missing one. A
         walk cut by the deadline leaves files unlisted, so ``pending_until`` is
         then at least the scan's start and no span that began before the scan
-        counts as covered. On Windows the modification time of a file still
-        open for writing can lag, so any unread file makes every span
-        incomplete there.
+        counts as covered. On Windows, as a precaution, any unread file makes
+        every span incomplete: nothing here checked that the modification
+        time of a file still open for writing keeps up with its writes there.
         """
         if self.scanned_at is None or self.history_from is None:
             return False
@@ -1092,8 +1095,8 @@ def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
     band: list[float] = []
     before: str | None = None
     saw_switch = False
-    # A ledger written before plain adds counted stored them as ``add``; the
-    # same line read again as ``addlive`` replaces that event.
+    # A stored ledger can hold a plain add's line as an ``add`` event; the
+    # ``addlive`` event read from the same line replaces it.
     live_adds = {(ev.stamp, ev.a) for ev in events if ev.kind == "addlive"}
     for ev in sorted(events, key=lambda e: e.ts, reverse=True):
         if ev.kind == "add" and (ev.stamp, ev.a) in live_adds:

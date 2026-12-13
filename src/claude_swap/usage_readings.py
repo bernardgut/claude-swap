@@ -41,8 +41,8 @@ imported reading), so the use behind a changed row happened between
 ``prev`` and ``ts``, unless that reading could not be recorded (a busy lock,
 a full month or an I/O error) or was taken while ``tokens.show`` was off;
 it is absent when unknown. Spend is not kept. The field names follow the
-rows of realiti4/claude-swap#538 where they overlap, with ``tag`` in place
-of its account uuid.
+rows of https://github.com/realiti4/claude-swap/pull/538 where they
+overlap, with ``tag`` in place of its account uuid.
 
 What counts as a change
 -----------------------

@@ -464,8 +464,8 @@ def token_payload_fields(coverage, *, skipped: bool = False, failed: bool = Fals
     ``tokenScan`` (:func:`token_scan_to_json`) comes also for a run whose
     count was skipped or failed; ``accountsEstimated`` comes with the
     figures, true because which account paid for each request is estimated
-    from the account changes cswap logs (docs/tokens.md). Empty when no
-    figures were asked for.
+    from cswap's switch log and, for a ``cswap run`` session, the login it
+    runs under (docs/tokens.md). Empty when no figures were asked for.
     """
     if coverage is None and not (skipped or failed):
         return {}
