@@ -17054,6 +17054,21 @@ class TestTokenFigures:
         assert out.count("Token counts failed") == 1
         assert payload["tokenScan"]["failed"] is True
 
+    def test_a_ledger_that_cannot_be_opened_does_not_stop_status(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now), \
+             patch("claude_swap.tokens.ledger_for", side_effect=OSError("unreadable")):
+            switcher.status()
+            out = capsys.readouterr().out
+            payload = switcher.status(json_output=True)
+        assert out.count("Status: Account-1 (test@example.com)") == 1 and "↑" not in out
+        assert out.count("Token counts failed") == 1
+        assert payload["tokenScan"]["failed"] is True and "tokens" not in payload["active"]
+
     def test_a_refresh_that_runs_late_is_skipped_and_said_so(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
