@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import tokens, usage_readings
+from claude_swap import paths, tokens, usage_readings
 from claude_swap.exceptions import MigrationError
 from claude_swap.models import Platform
 from claude_swap.paths import (
@@ -30,6 +30,7 @@ from claude_swap.paths import (
     get_global_config_path,
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
+    migration_flag_for,
 )
 
 
@@ -513,6 +514,43 @@ class TestMigrateLegacyBackupDir:
 
         assert migrate_legacy_backup_dir(target) is True
         assert not legacy.exists()
+        assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert _history_files(target) == saved
+        assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
+
+    @pytest.mark.parametrize("filesystems", [1, 2], ids=["one-filesystem", "two-filesystems"])
+    def test_a_move_stopped_between_the_carry_and_the_wipe_is_completed_by_the_next_run(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, filesystems: int
+    ):
+        """The history sits in the legacy root with no migration flag yet, and
+        the target holds only throwaway artifacts, the original a carry
+        across filesystems set aside among them."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        (target / "cache").mkdir(parents=True)
+        (target / "claude-swap.log").write_text("noise")
+        saved = _fill_history(target, isolated_home)
+        if filesystems == 2:
+            _two_filesystems(monkeypatch, target, legacy)
+        wipe = paths._wipe_throwaway_artifacts
+        calls: list[Path] = []
+
+        def stopped_once(root: Path) -> None:
+            calls.append(root)
+            if len(calls) == 1:
+                raise PermissionError("simulated EACCES")
+            wipe(root)
+
+        monkeypatch.setattr(paths, "_wipe_throwaway_artifacts", stopped_once)
+        with pytest.raises(MigrationError, match="failed"):
+            migrate_legacy_backup_dir(target)
+        assert _history_files(legacy) == saved
+        assert not (target / "history").exists() and not migration_flag_for(target).exists()
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert len(calls) == 2 and not legacy.exists()
         assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
         assert _history_files(target) == saved
         assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
