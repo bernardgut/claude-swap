@@ -17116,6 +17116,33 @@ class TestTokenFigures:
         assert "↑" not in out and "since" not in out
         assert not (switcher.backup_dir / "history" / tokens.CACHE_FILENAME).exists()
 
+    def test_without_transcripts_list_and_status_show_no_figures_from_a_kept_ledger(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict,
+        monkeypatch: pytest.MonkeyPatch, capsys,
+    ):
+        # Unlike cswap tokens, the views draw no figure without Claude Code's
+        # projects/ folder, whatever earlier reads kept in the ledger.
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now):
+            switcher.list_accounts()
+        assert "· ↑2.1k ↓30 since" in capsys.readouterr().out
+        shutil.rmtree(temp_home / ".claude" / "projects")
+        monkeypatch.setattr(tokens, "_LEDGERS", {})  # the next command
+        switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        with self._patched(switcher, now), \
+             patch("claude_swap.switcher.get_running_instances", return_value=([], [])):
+            switcher.list_accounts()
+            switcher.status()
+            out = capsys.readouterr().out
+            listed, status = switcher.list_accounts(json_output=True), switcher.status(json_output=True)
+        assert (switcher.backup_dir / "history" / tokens.CACHE_FILENAME).exists()
+        assert "├ 5h:" in out and "↑" not in out and "since" not in out
+        assert all("tokens" not in row for row in listed["accounts"]) and "tokens" not in status["active"]
+        for payload in (listed, status):
+            assert "tokenScan" not in payload and "accountsEstimated" not in payload
+
     def test_a_damaged_ledger_cache_does_not_stop_the_list(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
