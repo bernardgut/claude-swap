@@ -994,26 +994,6 @@ def test_a_plain_add_makes_the_added_account_the_one_that_pays(env):
     assert [p.account for p in _ledger(backup, config).prompts()] == ["2", "3", "1"]
 
 
-@pytest.mark.parametrize("org", [" (org: personal)", ""])
-def test_a_plain_add_counts_where_a_carried_over_ledger_holds_it_as_a_renumbering(env, org):
-    # Without the organization, as cswap before 0.6.0 logged the line, the
-    # identity comes from the slot, so the stored event must not be replayed.
-    backup, config, project = env
-    base = time.time() - 1000
-    lines = (_PLAIN_ADD[0], _PLAIN_ADD[1].replace(" (org: personal)", org), _PLAIN_ADD[2])
-    _log_lines(backup, *zip((base + 100, base + 300, base + 500), lines))
-    _three_prompts(project, base)
-    _ledger(backup, config)
-    cache = backup / "history" / tokens.CACHE_FILENAME
-    raw = json.loads(cache.read_text(encoding="utf-8"))
-    raw["events"] = [[e[0], "add", *e[2:]] if e[1] == "addlive" else e for e in raw["events"]]
-    cache.write_text(json.dumps(raw), encoding="utf-8")
-    ledger = tokens.Ledger(backup, config_dir=config)
-    ledger.refresh(ROSTER, force=True)
-    assert sorted(e.kind for e in ledger._events) == ["add", "addlive", "switch", "switch"]
-    assert [p.account for p in ledger.prompts()] == ["2", "3", "1"]
-
-
 def test_requests_before_the_first_account_line_go_to_the_account_a_plain_add_saved(env):
     # Claude Code was signed in to that account when cswap added it, which is
     # a better guess for the time before than today's live slot.

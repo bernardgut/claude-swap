@@ -1142,13 +1142,7 @@ def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
     band: list[float] = []
     before: str | None = None
     saw_switch = False
-    # A ledger carried over from another layout can hold a plain add's line
-    # as an ``add`` event; the ``addlive`` event read from the same line
-    # replaces it, so the add is replayed once.
-    live_adds = {(ev.stamp, ev.a) for ev in events if ev.kind == "addlive"}
     for ev in sorted(events, key=lambda e: e.ts, reverse=True):
-        if ev.kind == "add" and (ev.stamp, ev.a) in live_adds:
-            continue
         if ev.kind == "switch":
             saw_switch = True
             switches.append((ev.ts, owners.get(ev.b, "?") if ev.b else "?"))
