@@ -17012,7 +17012,8 @@ class TestTokenFigures:
         self._transcript(temp_home, now)
         switcher = self._switcher(sample_sequence_data, now)
         set_setting(switcher.backup_dir, "tokens.show", "false")
-        totals, prompts, _coverage = switcher.token_report(now - 3600)
+        totals, prompts, _coverage, failed = switcher.token_report(now - 3600)
+        assert not failed
         assert (totals["2"]["sent"], totals["2"]["received"]) == (2100, 30)
         assert [prompt.sent for prompt in prompts] == [2100]
 
@@ -17038,8 +17039,42 @@ class TestTokenFigures:
         # Compact, as Claude Code writes it: the ledger finds prompts by '"type":"user"'.
         with open(temp_home / ".claude" / "projects" / "-home-x-proj" / "s.jsonl", "a", encoding="utf-8") as fh:
             fh.writelines(json.dumps(record, separators=(",", ":")) + "\n" for record in records)
-        totals, _prompts, _coverage = switcher.token_report(now - 3600)
+        totals, _prompts, _coverage, _failed = switcher.token_report(now - 3600)
         assert (totals["2"]["sent"], totals["2"]["prompts"]) == (2107, 2)
+
+    def test_cswap_tokens_without_transcripts_reads_nothing_and_has_no_read_state(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        # Claude Code has no projects/ folder here, so no later run adds anything.
+        now = time.time()
+        switcher = self._switcher(sample_sequence_data, now)
+        assert switcher.token_report(now - 3600) == ({}, [], None, False)
+        assert not (switcher.backup_dir / "history").exists()
+
+    def test_cswap_tokens_shows_a_ledger_of_a_later_build_as_failed(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        # The file is neither read nor replaced, so no later run adds anything;
+        # as in list and status, no figure is shown.
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        later = {"version": tokens.CACHE_VERSION + 1}
+        ledger_file = switcher.backup_dir / "history" / tokens.CACHE_FILENAME
+        ledger_file.parent.mkdir()
+        ledger_file.write_text(json.dumps(later), encoding="utf-8")
+        assert switcher.token_report(now - 3600) == ({}, [], None, True)
+        assert json.loads(ledger_file.read_text(encoding="utf-8")) == later
+
+    def test_cswap_tokens_shows_no_figures_from_a_read_an_error_stopped(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        # What the read got to stays unsaved (tokens.Ledger.refresh).
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with patch.object(tokens.Ledger, "_scan_all", side_effect=OSError("disk full")):
+            assert switcher.token_report(now - 3600) == ({}, [], None, True)
 
     def test_without_transcripts_nothing_changes(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys

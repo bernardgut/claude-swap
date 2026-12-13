@@ -567,17 +567,19 @@ def _tokens_command(argv: list[str]) -> None:
     switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
     # A one-off command reads the latest lines, within the same budget as
     # `cswap list` (tokens.SCAN_BUDGET_S from the command's start).
-    totals, prompts, coverage = switcher.token_report(since)
+    totals, prompts, coverage, failed = switcher.token_report(since)
     # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
     listed = prompts[-args.limit:] if args.limit > 0 else []
 
     if args.json:
-        print(json.dumps(_tokens_json(hours, totals, listed, coverage), indent=2))
+        print(json.dumps(_tokens_json(hours, totals, listed, coverage, failed), indent=2))
     else:
-        _print_tokens_report(hours, totals, listed, coverage)
+        _print_tokens_report(hours, totals, listed, coverage, failed)
 
 
-def _tokens_json(hours: float, totals: dict, prompts: list, coverage=None) -> dict:
+def _tokens_json(
+    hours: float, totals: dict, prompts: list, coverage=None, failed: bool = False
+) -> dict:
     """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
     out = {
         "schemaVersion": 1,
@@ -625,12 +627,16 @@ def _tokens_json(hours: float, totals: dict, prompts: list, coverage=None) -> di
             for p in prompts
         ],
     }
-    if coverage is not None:
-        out["tokenScan"] = token_scan_to_json(coverage)
+    # Absent when Claude Code has no transcripts here; null fields and
+    # "failed" when the read failed, as in list and status.
+    if coverage is not None or failed:
+        out["tokenScan"] = token_scan_to_json(coverage, failed=failed)
     return out
 
 
-def _print_tokens_report(hours: float, totals: dict, prompts: list, coverage=None) -> None:
+def _print_tokens_report(
+    hours: float, totals: dict, prompts: list, coverage=None, failed: bool = False
+) -> None:
     """Print `cswap tokens` as two tables: totals per account, then recent prompts."""
     import time
 
@@ -646,7 +652,9 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list, coverage=Non
         "Per-account figures are an estimate: each request is credited from cswap's "
         "switch log, and the server's usage reading wins where they disagree."
     ))
-    if coverage is not None and not coverage.complete:
+    if failed:
+        print(dimmed("Token counts failed: an error stopped them this run (see claude-swap.log)."))
+    elif coverage is not None and not coverage.complete:
         back_to = (
             oauth.login_expiry_clock(coverage.pending_until)
             if coverage.pending_until is not None else "the start"
