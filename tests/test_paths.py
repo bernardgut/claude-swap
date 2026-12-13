@@ -91,7 +91,8 @@ def _copying_history_with(monkeypatch: pytest.MonkeyPatch, history: Path, copy_f
     """Make a copy of ``history`` copy each file through ``copy_function``,
     which ``shutil.copytree`` calls on every platform. On Windows,
     ``shutil.copy2`` of Python 3.12 and later copies through
-    ``_winapi.CopyFile2`` and never calls ``shutil.copyfile``."""
+    ``_winapi.CopyFile2`` and calls ``shutil.copyfile`` only when that
+    refuses the file."""
     copytree = shutil.copytree
 
     def copytree_through(src, dst, *args, **kwargs):
