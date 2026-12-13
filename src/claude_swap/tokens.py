@@ -232,7 +232,7 @@ from typing import NamedTuple
 
 from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
-from claude_swap.paths import get_default_claude_config_home
+from claude_swap.paths import get_claude_config_home
 
 _logger = logging.getLogger("claude-swap")
 
@@ -1116,8 +1116,12 @@ class Ledger:
 
     Use :func:`ledger_for` rather than constructing one directly, so that
     everything in one process shares one instance. ``config_dir`` is the
-    Claude Code config home whose ``projects/`` is read (the default
-    profile's, never a ``cswap run`` profile's); ``log_path`` is
+    Claude Code config home whose ``projects/`` is read and whose
+    ``settings.json`` sets the cleanup period: by default
+    ``CLAUDE_CONFIG_DIR`` when that is set, else ``~/.claude``, as Claude
+    Code itself chooses (``paths.get_claude_config_home``). ``projects/`` is
+    resolved to its real path, so a profile that links it, as ``cswap run``
+    does, names each transcript as the default profile does. ``log_path`` is
     ``claude-swap.log``; ``clock`` is the wall clock, replaceable in tests.
     ``five_hour_resets(since, until)`` gives, per identity tag, the resets of
     the recorded 5-hour readings whose windows opened in ``[since, until)``
@@ -1137,8 +1141,8 @@ class Ledger:
         self.lock_path = backup_root / "cache" / LOCK_FILENAME
         self.legacy_path = backup_root / "cache" / LEGACY_CACHE_FILENAME
         self.log_path = log_path or (backup_root / "claude-swap.log")
-        home = config_dir or get_default_claude_config_home()
-        self.projects_dir = Path(os.path.realpath(home)) / "projects"
+        self.config_home = Path(config_dir) if config_dir is not None else get_claude_config_home()
+        self.projects_dir = Path(os.path.realpath(self.config_home / "projects"))
         self.clock = clock
         self._five_hour_resets = five_hour_resets
 
@@ -1561,7 +1565,7 @@ class Ledger:
             self._history_from = self._models_from = None
             self._raise_history_from(_floor_hour(now))
         self._ingest_events()
-        cleanup_s = _cleanup_period_s(self.projects_dir.parent)
+        cleanup_s = _cleanup_period_s(self.config_home)
         if self._history_from is not None and last_scan is not None and now - last_scan > cleanup_s:
             # Claude Code may have deleted transcripts this ledger never read.
             self._raise_history_from(_history_floor(now, cleanup_s))
@@ -2369,19 +2373,22 @@ _LEDGERS_LOCK = threading.Lock()
 
 
 def ledger_for(backup_root: Path, config_dir: Path | None = None) -> Ledger:
-    """Return the shared :class:`Ledger` for ``backup_root``, creating it once.
+    """Return the shared :class:`Ledger` for ``backup_root`` and the config
+    home (``config_dir``, by default as :class:`Ledger` takes it), creating
+    it once.
 
     The ledger reads the 5-hour resets the usage recorder kept
     (:func:`usage_readings.five_hour_resets`).
     """
     from claude_swap import usage_readings  # it imports this module
 
+    home = Path(config_dir) if config_dir is not None else get_claude_config_home()
     with _LEDGERS_LOCK:
-        key = (str(backup_root), str(config_dir) if config_dir else None)
+        key = (str(backup_root), str(home))
         if key not in _LEDGERS:
             _LEDGERS[key] = Ledger(
                 backup_root,
-                config_dir,
+                home,
                 five_hour_resets=functools.partial(
                     usage_readings.five_hour_resets, backup_root / "cache"
                 ),
@@ -2390,9 +2397,10 @@ def ledger_for(backup_root: Path, config_dir: Path | None = None) -> Ledger:
 
 
 def transcripts_present(config_dir: Path | None = None) -> bool:
-    """Whether Claude Code has a ``projects/`` folder to read here."""
-    home = config_dir or get_default_claude_config_home()
-    return (Path(home) / "projects").is_dir()
+    """Whether Claude Code has a ``projects/`` folder to read here, in the
+    config home a :class:`Ledger` reads by default."""
+    home = Path(config_dir) if config_dir is not None else get_claude_config_home()
+    return (home / "projects").is_dir()
 
 
 def deadline_for(started: float) -> float:

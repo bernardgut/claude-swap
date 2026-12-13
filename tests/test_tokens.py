@@ -455,6 +455,48 @@ def test_missing_projects_dir_is_harmless(tmp_path):
     assert not (tmp_path / "cache").exists()  # no cache file and no lock file
 
 
+def test_transcripts_and_the_cleanup_period_follow_claude_config_dir(temp_home, monkeypatch):
+    # Claude Code keeps its whole config home, transcripts included, where
+    # CLAUDE_CONFIG_DIR points; the default profile is then not read.
+    profile = temp_home / "profile"
+    project = profile / "projects" / "-home-x-myproject"
+    project.mkdir(parents=True)
+    (profile / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 10}), encoding="utf-8")
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    monkeypatch.setattr(tokens, "_LEDGERS", {})
+    assert tokens.transcripts_present()
+    default = temp_home / ".claude" / "projects" / "-home-x-other"
+    default.mkdir(parents=True)
+    _write(default / "d.jsonl", [_user(now - 10), _reply(now - 9, "d1", inp=5)])
+    ledger = tokens.ledger_for(temp_home / "cswap")
+    ledger.refresh(ROSTER, force=True)
+    assert [p.sent for p in ledger.prompts()] == [42]
+    assert ledger.coverage().history_from == tokens._history_floor(ledger.coverage().scanned_at, 10 * DAY)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+def test_a_profile_that_links_projects_knows_each_transcript_under_one_key(temp_home, monkeypatch):
+    # A `cswap run` profile links projects/ to the default one; whichever
+    # home is set, a transcript is read once.
+    shared = temp_home / ".claude" / "projects" / "-home-x-myproject"
+    shared.mkdir(parents=True)
+    now = time.time()
+    _write(shared / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    profile = temp_home / "profile"
+    profile.mkdir()
+    os.symlink(temp_home / ".claude" / "projects", profile / "projects")
+    backup = temp_home / "cswap"
+    by_default = tokens.Ledger(backup)
+    by_default.refresh(ROSTER, force=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    by_profile = tokens.Ledger(backup)
+    assert by_profile.projects_dir == by_default.projects_dir
+    by_profile.refresh(ROSTER, force=True)
+    assert by_profile._files == by_default._files
+
+
 # -- Edge cases raised in review of #612 (zyuzka) ----------------------------
 #
 # A switch can land while a request is in flight, while a prompt is being
