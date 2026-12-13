@@ -17036,7 +17036,7 @@ class TestTokenFigures:
                 "usage": {"input_tokens": 7, "cache_read_input_tokens": 0,
                           "cache_creation_input_tokens": 0, "output_tokens": 1}}},
         ]
-        # Compact, as Claude Code writes it: the ledger finds prompts by '"type":"user"'.
+        # Compact, as Claude Code 2.1.287 writes it: the ledger finds prompts by '"type":"user"'.
         with open(temp_home / ".claude" / "projects" / "-home-x-proj" / "s.jsonl", "a", encoding="utf-8") as fh:
             fh.writelines(json.dumps(record, separators=(",", ":")) + "\n" for record in records)
         totals, _prompts, _coverage, _failed = switcher.token_report(now - 3600)
