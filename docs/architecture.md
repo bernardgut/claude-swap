@@ -27,7 +27,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
-- `usage_readings.py`: every usage reading that changed, kept while `tokens.show` is on to compare token use with the server's percentages over time.
+- `usage_readings.py`: the usage readings that changed, kept to compare token use with the server's percentages over time.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
 - `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.
@@ -67,8 +67,8 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `history/usage-YYYY-MM.jsonl`, `history/usage-state.json` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`); each account's last reading |
-| `history/tokens.json` | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed. The transcripts of another `CLAUDE_CONFIG_DIR` have a ledger of their own, `tokens.<hash of the folder>.json` |
-| `cache/tokens_ledger.json` | none | The ledger `cswap tokens` of the 1.6.0 release keeps; `tokens.py` neither reads nor writes it |
+| `history/tokens.json`, `history/tokens.<hash>.json` (`tokens._ledger_names`) | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed |
+| `cache/tokens_ledger.json` | none | The ledger of `cswap tokens` in the 1.6.0 release ([tokens.md](tokens.md#where-the-history-is-kept)) |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
@@ -86,7 +86,7 @@ A caller only nominates accounts. Whether a request is actually sent is decided 
 
 The fetch runs with no store lock held. `UsageStore.record` then merges the result: a success replaces the last good reading and stores the next poll time from `poll_policy.py`; a failure only updates the backoff fields, so the last good reading keeps being shown.
 
-While `tokens.show` is on, the collector then hands each new reading to `usage_readings.record`, outside the store lock; `cswap import-usage` does the same for the readings `UsageStore.adopt` took. That module's lock (`history/.usage-readings.lock`) is a leaf lock, waited for half a second at most.
+While `tokens.show` is on ([tokens.md](tokens.md#settings)), the collector then hands each new reading to `usage_readings.record`, outside the store lock; `cswap import-usage` does the same for the readings `UsageStore.adopt` took. That module's lock (`history/.usage-readings.lock`) is a leaf lock, waited for half a second at most.
 
 Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snapshot_source.py`.
 

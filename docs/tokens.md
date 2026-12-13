@@ -37,11 +37,11 @@ Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, wh
 
 ## Where the history is kept
 
-The ledger the figures are summed from is `history/tokens.json` under the [backup directory](../README.md#data-locations); the transcripts of another `CLAUDE_CONFIG_DIR` get a ledger of their own beside it. It keeps hourly sums per account and model for 400 days, longer than Claude Code keeps the transcripts they come from. While the figures are on, `history/usage-YYYY-MM.jsonl` also keeps each usage reading that changed, to set the figures beside the server's percentages over time. A first run builds the ledger from the transcripts alone: the ledger `cswap tokens` of the 1.6.0 release keeps in `cache/tokens_ledger.json` is neither read nor written. What each file holds is listed in [architecture.md](architecture.md#state-on-disk).
+The figures and `cswap tokens` are summed from one ledger, `history/tokens.json` under the [backup directory](../README.md#data-locations), so it is there once either has read the transcripts; the transcripts of another `CLAUDE_CONFIG_DIR` get a ledger of their own beside it. It keeps hourly sums per account and model for 400 days, longer than Claude Code keeps the transcripts they come from. `history/usage-YYYY-MM.jsonl` keeps the usage readings that changed ([while the figures are on](#settings)), to set the figures beside the server's percentages over time. A first run builds the ledger from the transcripts alone: the ledger `cswap tokens` of the 1.6.0 release keeps in `cache/tokens_ledger.json` is neither read nor written. What each file holds is listed in [architecture.md](architecture.md#state-on-disk).
 
 ## Settings
 
-- The figures are off by default; `cswap config set tokens.show true` turns them on. Off, no transcript is read and no usage reading is kept, and the views and their `--json` carry no figure, token note or token field. `cswap tokens` reads the transcripts whatever `tokens.show` says, since reading them is what it is for.
+- The figures are off by default; `cswap config set tokens.show true` turns them on. Off, no transcript is read and no usage reading is kept, and the views show no figure or token note; [json-output.md](json-output.md#tokenscan-and-accountsestimated) says which `--json` fields they then leave out. `cswap tokens` reads the transcripts whatever `tokens.show` says, since reading them is what it is for.
 - `cswap config set tokens.billingDay 14` starts the billing period on the 14th for accounts without a usable subscription date: none in the profile, a subscription not begun yet, or a lapsed plan.
 
 ## Not visible here
