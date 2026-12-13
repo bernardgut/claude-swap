@@ -261,8 +261,8 @@ def test_billing_seven_day_and_previous_figures_of_the_ledger_taken_over_are_a3_
 
 
 def test_a_model_figure_that_starts_before_a3_s_model_start_is_a_lower_bound(env):
-    # The unsplit hours, cells of no model now, count in no model's figure,
-    # and such a figure that starts before modelsFrom is a lower bound.
+    # The unsplit hours, taken over as cells of no model, count in no model's
+    # figure, and such a figure that starts before modelsFrom is a lower bound.
     backup, config, _project = env
     now = time.time()
     raw = _a3_ledger(now)
