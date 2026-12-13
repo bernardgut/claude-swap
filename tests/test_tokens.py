@@ -1656,6 +1656,20 @@ def test_only_default_login_requests_near_a_switch_are_uncertain(env):
     assert totals["3"]["uncertain_calls"] == 1
 
 
+def test_an_older_ledger_version_is_rescanned_so_owners_are_read(env):
+    # A ledger file of an older layout is set aside, and the transcripts are
+    # read again, owner records included.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
+    roster = _with_logins()
+    own = backup / "history" / tokens.CACHE_FILENAME
+    own.parent.mkdir()
+    own.write_text(json.dumps({"version": tokens.CACHE_VERSION - 1, "files": {}, "requests": [], "prompts": {}}))
+    assert set(_ledger(backup, config, roster).totals(0, roster)) == {"2"}
+    assert list(own.parent.glob(tokens.CACHE_FILENAME + ".unusable-*"))
+
+
 def test_tokens_command_json_credits_run_sessions(temp_home, mock_claude_config, monkeypatch, capsys):
     from claude_swap import cli
     from claude_swap.switcher import ClaudeAccountSwitcher
