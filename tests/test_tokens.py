@@ -102,6 +102,34 @@ def _utc():
             time.tzset()
 
 
+# Half an hour off UTC's hours and no clock change, as a POSIX rule: log
+# stamps read back unchanged, and a local time taken for UTC is 5:30 off.
+KOLKATA = "IST-5:30"
+
+
+@pytest.fixture
+def zone(request):
+    """The local zone ``request.param`` for one test, over the module's UTC
+    (None keeps UTC); skipped where there is no ``time.tzset``. Hour starts
+    cached in another zone are dropped, so the test computes its own."""
+    spec = getattr(request, "param", None)
+    if spec is None:
+        yield
+        return
+    if not hasattr(time, "tzset"):
+        pytest.skip("no time.tzset")
+    with pytest.MonkeyPatch.context() as local:
+        local.setenv("TZ", spec)
+        time.tzset()
+        tokens._hour_start.cache_clear()
+        try:
+            yield
+        finally:
+            local.undo()
+            time.tzset()
+            tokens._hour_start.cache_clear()
+
+
 @pytest.fixture
 def env(tmp_path, temp_home):
     """A backup root, the default profile's config home in a temporary home,
@@ -3465,7 +3493,8 @@ def _recount(requests, cells, ingest_from, span):
     return tuple(sums)
 
 
-def test_the_history_sums_what_span_totals_sums_with_a_cswap_run_session_pinned(env):
+@pytest.mark.parametrize("zone", [None, KOLKATA], indirect=True, ids=["utc", "kolkata"])
+def test_the_history_sums_what_span_totals_sums_with_a_cswap_run_session_pinned(env, zone):
     # 20 days of seeded requests: default-login sessions that the switch log
     # credits to slots 1 and 3, and a `cswap run 2` session and its resume
     # five days ago, which copies it up to then and goes on beside it, both
@@ -3474,7 +3503,8 @@ def test_the_history_sums_what_span_totals_sums_with_a_cswap_run_session_pinned(
     # history sums what span_totals sums, so a graph and the list credit
     # every request alike.
     backup, config, project = env
-    now = float(int(time.time()))
+    # A fixed clock off the whole hour, so the seed decides every time.
+    now = _when(2026, 12, 20, 8, 40, 17)
     rng = random.Random(23)
     roster = _with_logins()
     tags = roster.tags()
@@ -3499,6 +3529,7 @@ def test_the_history_sums_what_span_totals_sums_with_a_cswap_run_session_pinned(
     _log_switches(backup, *switches)
     for name, records in files.items():
         _write(project / f"{name}.jsonl", records)
+        os.utime(project / f"{name}.jsonl", (now - 30, now - 30))
     _ledger(backup, config, roster, clock=_clock(now))
     # Sums per model from later on than the history start.
     own = backup / "history" / tokens.CACHE_FILENAME
@@ -3556,6 +3587,7 @@ def test_the_history_holds_the_requests_by_send_time_and_the_hourly_sums_by_hour
         _user(now - 60), _reply(now - 59, "m3"), _user(now - 120), _reply(now - 119, "m4"),
     ])
     ledger = _ledger(backup, config, clock=_clock(now))
+    saved = _files_as_they_are(backup)
     history = ledger.history(ROSTER, [one, ROSTER.tags()["2"]])
     requests, cells = history[one]
     assert [r.msg_id for r in requests] == ["m4", "m3"]
@@ -3564,14 +3596,23 @@ def test_the_history_holds_the_requests_by_send_time_and_the_hourly_sums_by_hour
     assert history[ROSTER.tags()["2"]] == ([], [])
     assert set(history) == {one, ROSTER.tags()["2"]}
     assert ledger.history(ROSTER, []) == {}
+    # Reading the history writes nothing.
+    assert _files_as_they_are(backup) == saved
 
 
-def test_an_hour_key_reads_back_as_the_hour_it_names():
+def _files_as_they_are(root):
+    """Each file under ``root`` with its inode and modification time."""
+    return {path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("zone", [None, KOLKATA], indirect=True, ids=["utc", "kolkata"])
+def test_an_hour_key_reads_back_as_the_hour_it_names(zone):
     start = _when(2027, 12, 31, 20)
     for hour in range(0, 2 * 366 * 24, 7):
         ts = start + hour * 3600 + 1799.5
         assert tokens._hour_start(tokens._hour_key(ts)) == tokens._floor_hour(ts)
     assert tokens._hour_start("2028-02-29T05") == _when(2028, 2, 29, 5)
+    assert tokens._hour_start("2026-02-30T05") == _when(2026, 2, 28, 23, 30)
 
 
 def test_a_damaged_hour_key_sums_in_the_history_as_span_totals_sums_it(env):
