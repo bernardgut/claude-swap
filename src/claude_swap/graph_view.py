@@ -326,7 +326,7 @@ def _cell(row: _Row, window: Window, graph: TokenGraph, palette: Palette, marks:
 def _row_line(row: _Row, page: Layout, graph: TokenGraph, palette: Palette, marks: _Marks) -> Text:
     """One row after its tree glyph: label, cells, rule, running window, figures, percentage."""
     text = Text()
-    text.append(f"{row.label:<{page.label_width}}", style=palette.muted)
+    text.append(row.label + " " * (page.label_width - cell_len(row.label)), style=palette.muted)
     text.append(" ")
     past = row.past
     cells: list[tuple[str, str]] = []

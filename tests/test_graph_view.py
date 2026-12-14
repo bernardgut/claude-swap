@@ -217,6 +217,12 @@ class TestCells:
         lines = _page(_graph(_account(scoped=[row])))
         assert _row(lines, "Opus 4.8 wi… ")
 
+    def test_a_label_of_wide_characters_keeps_the_rule_in_its_column(self):
+        # Five characters of two cells each.
+        graph = _graph(_account(scoped=[_series("模型名字五", [5 * M, 6 * M], 50.0)]))
+        rule = graph_view.page_layout(graph, 100).rule
+        assert [cell_len(line[:line.index("│")]) for line in _rows(_page(graph))] == [rule, rule]
+
     def test_a_row_without_a_window_is_not_drawn(self):
         lines = _page(_graph(_account(seven_day=Series("7d", (), 12.0), five_hour=Series("5h", (), 0.0),
                                       scoped=[_series("Fable", [1 * M], 3.0)])))
