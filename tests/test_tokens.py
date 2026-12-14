@@ -3843,7 +3843,8 @@ def test_windows_are_stored_once_at_the_fold_and_completed_across_the_line(env):
 def test_two_folds_of_a_fixed_history_save_these_windows_byte_for_byte(env):
     # Read at X and two days later: rebuilt windows that wait for five quiet
     # hours, chain and cross a fold line; observed ones with a request, without
-    # one, and one that leaves a request in no window; a reading only; no account.
+    # one, and one that leaves a request in no window; a reading only; no account;
+    # a request sent as a stored window resets; and the requests read out of order.
     backup, config, project = env
     first, second = float(X), float(X + 2 * DAY)
     history = int(tokens._floor_hour(first - 30 * DAY))
@@ -3851,7 +3852,8 @@ def test_two_folds_of_a_fixed_history_save_these_windows_byte_for_byte(env):
     _log_switches(backup, (X - 16 * DAY, "1", "2"), (X - 12 * DAY + 6 * H, "2", "8"),
                   (X - 10 * DAY, "8", "1"), (X - 7 * DAY - H, "1", "2"))
     opus, fable = "claude-opus-5-5", "claude-fable-5-1"
-    records = []
+    # The later requests go in the newer transcript, which the ledger reads first.
+    earlier, later = [], []
     for at, msg_id, inp, model in [
         (history + 2 * H, "a1", 10, opus), (history + 3 * H, "a2", 20, opus),
         (history + 9 * H, "a3", 30, opus), (history + 12 * H, "a4", 40, fable),
@@ -3859,12 +3861,16 @@ def test_two_folds_of_a_fixed_history_save_these_windows_byte_for_byte(env):
         (X - 15 * DAY + 1200, "b1", 60, opus), (X - 14 * DAY, "b2", 70, opus),
         (X - 13 * DAY + 300, "b3", 80, opus), (X - 13 * DAY + 3 * H, "b4", 90, fable),
         (X - 11 * DAY + H, "q1", 100, opus),
-        (line - 2 * H + 180, "a6", 110, opus), (line + H, "a7", 120, fable), (line + 3 * H + 120, "a8", 130, opus),
+        (line - 2 * H + 180, "a6", 110, opus), (line + H, "a7", 120, fable),
+        (line + 3 * H, "a9", 125, fable), (line + 3 * H + 120, "a8", 130, opus),
         (X - 7 * DAY + 600, "b5", 140, opus), (next_line - H, "b6", 150, fable), (next_line + 2 * H, "b7", 160, opus),
     ]:
-        records += [_user(at), _reply(at + 1, msg_id, inp=inp, cache_read=2 * inp, out=inp // 10, model=model)]
-    _write(project / "s.jsonl", records)
-    os.utime(project / "s.jsonl", (first - 60, first - 60))
+        (earlier if at < X - 9 * DAY else later).extend(
+            [_user(at), _reply(at + 1, msg_id, inp=inp, cache_read=2 * inp, out=inp // 10, model=model)])
+    _write(project / "a.jsonl", earlier)
+    _write(project / "b.jsonl", later)
+    os.utime(project / "a.jsonl", (first - 120, first - 120))
+    os.utime(project / "b.jsonl", (first - 60, first - 60))
     tags = ROSTER.tags()
     recorded = {
         tags["2"]: [X - 15 * DAY + 5 * H + 0.4, X - 13 * DAY + 7 * H, X - 12 * DAY + 5 * H, X - 7 * DAY + 5 * H],
@@ -3880,7 +3886,7 @@ def test_two_folds_of_a_fixed_history_save_these_windows_byte_for_byte(env):
         [history + 9 * H, history + 14 * H, "rebuilt", None, {opus: [30, 60, 0, 3], fable: [40, 80, 0, 4]}],
         [history + 14 * H, history + 19 * H, "rebuilt", None, {opus: [50, 100, 0, 5]}],
         [line - 2 * H, line + 3 * H, "rebuilt", None, {opus: [110, 220, 0, 11], fable: [120, 240, 0, 12]}],
-        [line + 3 * H, line + 8 * H, "rebuilt", None, {opus: [130, 260, 0, 13]}],
+        [line + 3 * H, line + 8 * H, "rebuilt", None, {fable: [125, 250, 0, 12], opus: [130, 260, 0, 13]}],
     ]
     two = [
         [X - 15 * DAY, X - 15 * DAY + 5 * H, "observed", X - 15 * DAY + 1200, {opus: [60, 120, 0, 6]}],
@@ -3906,6 +3912,69 @@ def test_two_folds_of_a_fixed_history_save_these_windows_byte_for_byte(env):
     ledger.refresh(ROSTER, force=True)
     assert ledger.coverage().ingest_from == next_line
     saved({tags["1"]: one, tags["2"]: two, tags["3"]: three})
+
+
+def _folds_around_the_line(env, sent, ends):
+    """Slot 1's 5-hour windows, in times from the fold line of a read at X:
+    those the fold at X stores, those five_hour_history then places, and
+    those the fold two days later stores. ``sent`` are its requests and
+    ``ends`` its recorded resets, in times from the same line."""
+    backup, config, project = env
+    first, line = float(X), int(tokens._floor_hour(X - 8 * DAY))
+    _write(project / "s.jsonl", [record for i, at in enumerate(sent)
+                                 for record in (_user(line + at), _reply(line + at + 1, f"m{i}"))])
+    os.utime(project / "s.jsonl", (first - 60, first - 60))
+    one = ROSTER.tags()["1"]
+
+    def resets(since, until):
+        """The recorded resets of the windows that start in the range, as usage_readings reads them."""
+        return {one: [line + end for end in ends if since <= line + end - 5 * H < until]}
+
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(first), five_hour_resets=resets)
+    ledger.refresh(ROSTER, force=True)
+    stored = _shape(ledger._windows[one], line)
+    rows = ledger.history(ROSTER, [one])[one][0]
+    placed = [(w[0] - line, w[1] - line, w[6]) for w in ledger.five_hour_history({one: rows}, {}, None, first)[one][0]]
+    later = tokens.Ledger(backup, config_dir=config, clock=_clock(first + 2 * DAY), five_hour_resets=resets)
+    later.refresh(ROSTER, force=True)
+    return stored, placed, _shape(later._windows[one], line)
+
+
+def test_a_recorded_window_that_opens_where_the_stored_ones_end_is_placed_as_recorded(env):
+    # Use across the fold line with resets on the grid: the window recorded
+    # after the one the first fold stores opens the moment that one resets.
+    stored, placed, later = _folds_around_the_line(env, [-2 * H, 3 * H], [2 * H, 7 * H])
+    assert stored == [(-3 * H, 2 * H, "observed", -2 * H)]
+    assert placed == [(-3 * H, 2 * H, False), (2 * H, 7 * H, False)]
+    assert later == [(-3 * H, 2 * H, "observed", -2 * H), (2 * H, 7 * H, "observed", 3 * H)]
+
+
+def test_a_window_recorded_past_the_fold_line_leaves_the_request_before_it_in_no_window(env):
+    # The window recorded past the line opens two hours after it, so the
+    # request an hour before the line would open one that overlaps it.
+    stored, placed, later = _folds_around_the_line(env, [-14 * H, -H], [-10 * H, 7 * H])
+    assert stored == [(-15 * H, -10 * H, "observed", -14 * H)]
+    assert placed == [(-15 * H, -10 * H, False), (2 * H, 7 * H, False)]
+    assert later == [(-15 * H, -10 * H, "observed", -14 * H), (2 * H, 7 * H, "observed", None)]
+
+
+def test_a_stored_window_chains_from_the_moment_it_resets_even_at_the_history_start(env):
+    backup, config, _ = env
+    ledger = tokens.Ledger(backup, config_dir=config)
+    line = int(tokens._floor_hour(X))
+    ledger._history_from = ledger._ingest_from = line
+    ledger._windows = {"t": [tokens._Window(line - 5 * H, line, "rebuilt", None, {})]}
+
+    def after(sent):
+        """The windows requests ``sent`` (from the line) open after the stored one."""
+        rows = [_row(line + at) for at in sent]
+        return _shape(ledger._windows_after_stored("t", rows, (), float("inf"), float("inf")), line)
+
+    # A request sent the second the stored window resets opens the next one.
+    assert after([0]) == [(0, 5 * H, "rebuilt", None)]
+    # Chained, a request opens a window though five quiet hours inside the
+    # history are not known before it.
+    assert after([600]) == [(600, 5 * H + 600, "rebuilt", None)]
 
 
 def test_recorded_resets_reach_the_fold(env):
@@ -4174,6 +4243,13 @@ def test_the_5h_history_confirms_a_rebuild_the_recorded_resets_agree_with(env):
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
                            five_hour_resets=lambda since, until: recorded)
     ledger.refresh(ROSTER, force=True)
+
+    def saved():
+        """Each file the ledger keeps, by name: its inode, modification time and bytes."""
+        return {path.name: (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes())
+                for path in (backup / "history").iterdir() if path.is_file()}
+
+    before = saved()
     rows = ledger.history(ROSTER, [one])[one][0]
     week = now - 7 * DAY
     windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, week, now)[one]
@@ -4190,6 +4266,8 @@ def test_the_5h_history_confirms_a_rebuild_the_recorded_resets_agree_with(env):
     windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, week, now)[one]
     assert (windows[1][0] - X, windows[1][6], confirmed) == (7 * H - 1200, False, False)
     assert ledger.five_hour_history({ROSTER.tags()["2"]: []}, {}, week, now) == {ROSTER.tags()["2"]: ([], False)}
+    # The view stores nothing.
+    assert saved() == before
 
 
 def test_a_stored_reading_s_reset_checks_the_rebuild_but_places_no_window(env):
@@ -4255,14 +4333,15 @@ def test_a_window_rebuilt_since_the_fold_line_is_not_final_until_every_transcrip
     assert last(ledger) == (18 * H + 1800, 23 * H + 1800, 2000, True, True)
 
 
-def test_the_5h_history_rebuilds_every_window_while_the_resets_are_unreadable(env, caplog):
+@pytest.mark.parametrize("error", [OSError("unreadable"), ValueError("unreadable")], ids=["os-error", "other-error"])
+def test_the_5h_history_rebuilds_every_window_while_the_resets_are_unreadable(env, caplog, error):
     backup, config, project = env
     now = float(X + DAY)
     _write(project / "s.jsonl", [record for at in _SENT for record in (_user(X + at), _reply(X + at + 1, f"m{at}"))])
     one = ROSTER.tags()["1"]
 
     def broken(since, until):
-        raise OSError("unreadable")
+        raise error
 
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now), five_hour_resets=broken)
     ledger.refresh(ROSTER, force=True)
