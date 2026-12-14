@@ -316,6 +316,13 @@ _MAX_REQUEST_S = 15 * 60
 # login at once (see "Known limitation" above).
 UNCERTAIN_AFTER_SWITCH_S = 60.0
 
+# The sentence cswap tokens and its graph state the estimate in
+# (docs/tokens.md, "Which account a request is charged to").
+ESTIMATE_NOTE = (
+    "Per-account figures are an estimate: each request is credited from cswap's "
+    "switch log, and the server's usage reading wins where they disagree."
+)
+
 # The model id Claude Code writes on records it made up locally (for example
 # an interruption notice). These made no API request, so they are skipped.
 _SYNTHETIC_MODEL = "<synthetic>"

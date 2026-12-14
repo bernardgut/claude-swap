@@ -641,7 +641,7 @@ def _print_tokens_report(
     """Print `cswap tokens` as two tables: totals per account, then recent prompts."""
     import time
 
-    from claude_swap.tokens import UNCERTAIN_AFTER_SWITCH_S, human, short_model
+    from claude_swap.tokens import ESTIMATE_NOTE, UNCERTAIN_AFTER_SWITCH_S, human, short_model
 
     print(
         f"Tokens from this computer's Claude Code logs, last {hours:g}h "
@@ -649,10 +649,7 @@ def _print_tokens_report(
     )
 
     # What qualifies every figure below goes first.
-    print(dimmed(
-        "Per-account figures are an estimate: each request is credited from cswap's "
-        "switch log, and the server's usage reading wins where they disagree."
-    ))
+    print(dimmed(ESTIMATE_NOTE))
     if failed:
         print(dimmed("Token counts failed: an error stopped them this run (see claude-swap.log)."))
     elif coverage is not None and not coverage.complete:
