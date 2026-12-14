@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import random
 import re
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -654,6 +655,34 @@ def _tall_legend(lines: list[str]) -> str:
     return " ".join(lines[last + 1:])
 
 
+def _five_hours(starts: list[float]) -> GraphAccount:
+    """An account whose 5h row has a closed window at each of ``starts`` and the running one."""
+    windows = tuple(Window(start, start + 5 * H, 1 * M, 0, 0, 0, True, False, False) for start in starts)
+    windows += (Window(NOW - H, NOW + 4 * H, 1 * M, 0, 0, 0, True, False, True),)
+    return _account(five_hour=Series("5h", windows, 30.0, _iso(NOW + 4 * H), NOW - 60), billing=(5 * M,),
+                    billing_incomplete=())
+
+
+# Central European Time as a POSIX rule, the zone of the graph goldens.
+CET = "CET-1CEST,M3.5.0,M10.5.0/3"
+
+
+@pytest.fixture
+def cet():
+    """The local zone set to :data:`CET` for one test, restored after;
+    skipped where ``time.tzset`` is missing, that is on Windows."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("the time zone needs time.tzset")
+    with pytest.MonkeyPatch.context() as zone:
+        zone.setenv("TZ", CET)
+        time.tzset()
+        try:
+            yield
+        finally:
+            zone.undo()
+            time.tzset()
+
+
 class TestTall:
     def test_the_mockup(self):
         billing = [_utc(2026, 10, 9, 6), _utc(2026, 11, 9, 6), _utc(2026, 12, 10, 6)]
@@ -741,13 +770,32 @@ class TestTall:
 
     def test_the_first_5h_window_of_each_day_carries_its_date(self):
         starts = [_local(2026, 12, day, hour, 30) for day in (15, 16, 17, 18) for hour in (11, 12)]
-        windows = tuple(Window(start, start + 5 * H, 1 * M, 0, 0, 0, True, False, False) for start in starts)
-        windows += (Window(NOW - H, NOW + 4 * H, 1 * M, 0, 0, 0, True, False, True),)
-        five = Series("5h", windows, 30.0, _iso(NOW + 4 * H), NOW - 60)
-        measure = _measure(_tall(_graph(_account(five_hour=five, billing=(5 * M,), billing_incomplete=()))), "5h")
+        measure = _measure(_tall(_graph(_five_hours(starts))), "5h")
         # Dec 18's date would run into the rule, and Dec 16's into Dec 17's.
         assert _dates(measure) == f"{_day(starts[0]):<8}{_day(starts[4]):<8}"
         assert _after(measure[3]) == _clock(NOW - H)
+
+    def test_the_day_a_5h_window_is_dated_by_is_the_local_one(self, cet):
+        # In Central European Time a window opened at 23:30 UTC is the first
+        # of the next day, and one opened at 10:00 UTC the second.
+        starts = [_utc(2026, 12, day, hour, minute) for day in (15, 16, 17) for hour, minute in ((10, 0), (23, 30))]
+        measure = _measure(_tall(_graph(_five_hours(starts))), "5h")
+        # Dec 17's and Dec 18's dates would run into the rule, Dec 15's into Dec 16's.
+        assert _dates(measure) == "  " + f"{_day(starts[1]):<10}"
+
+    def test_a_row_whose_windows_share_one_day_dates_the_oldest(self):
+        starts = [_local(2026, 12, 18, hour, 30) for hour in (0, 5, 10, 15)]
+        assert _dates(_measure(_tall(_graph(_five_hours(starts))), "5h")) == f"{_day(starts[0]):<8}"
+
+    def test_every_billing_period_carries_its_date_two_in_one_month_too(self):
+        starts = [_local(2026, 10, 1), _local(2026, 10, 31), _local(2026, 11, 30), _local(2026, 12, 31)]
+        billing = Series("billing", tuple(
+            Window(start, end, 5 * M, 0, 0, 0, True, False, start <= NOW < end)
+            for start, end in zip(starts, starts[1:])
+        ))
+        account = _account()
+        measure = _measure(_tall(_graph(replace(account, series=replace(account.series, billing=billing)))), "billing")
+        assert _dates(measure) == f"{_day(starts[0]):<7}{_day(starts[1]):<7}"
 
     def test_the_rule_carries_the_running_window_s_start_only_while_its_bounds_stand(self):
         rebuilt = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(1,))
