@@ -18108,6 +18108,118 @@ class TestTokenGraph:
             tokens.SCAN_BUDGET_S - 0.3 - 1_000 * 3e-6, abs=1e-6)
 
 
+class TestTokenQuota:
+    """The weeks of ``cswap tokens --graph --quota`` (token_quota)."""
+
+    def _readings(self, switcher: ClaudeAccountSwitcher, now: float, *ages: float) -> None:
+        """A Fable reading of each of the two slots at each age, recorded."""
+        from claude_swap import usage_readings
+
+        iso = TestTokenFigures()._iso
+        readings = [
+            usage_readings.Reading(slot, email, "", {"scoped": [
+                {"name": "Fable", "pct": 30.0 + age / 86400, "resets_at": iso(now + 2 * 86400 - age // 604800 * 604800)}
+            ]}, now - age)
+            for age in ages for slot, email in (("1", "test@example.com"), ("2", "account2@example.com"))
+        ]
+        assert usage_readings.record(switcher.backup_dir, readings, now) == len(readings)
+
+    def test_no_managed_account_reads_or_writes_anything(self, temp_home: Path):
+        def tree():
+            return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}
+
+        switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        before = tree()
+        with patch("claude_swap.tokens.ledger_for", side_effect=AssertionError("ledger opened")):
+            assert switcher.token_quota() is None
+        assert tree() == before
+
+    @pytest.mark.parametrize("show", [True, False])
+    def test_without_a_recorded_reading_there_is_no_block(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, show: bool
+    ):
+        now = time.time()
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        quota = figures._switcher(sample_sequence_data, now, show=show).token_quota()
+        assert (quota.blocks, quota.readings_from, quota.recording) == ((), None, show)
+        assert quota.coverage is not None and not quota.failed
+
+    def test_a_failed_read_gives_no_block(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        switcher = TestTokenGraph()._graph_switcher(temp_home, sample_sequence_data, time.time())
+
+        def fail(*_args, **_kwargs):
+            raise OSError("failed read")
+
+        monkeypatch.setattr(tokens.Ledger, "_scan_all", fail)
+        quota = switcher.token_quota()
+        assert (quota.blocks, quota.coverage, quota.failed) == ((), None, True)
+
+    def test_without_transcripts_or_a_ledger_there_is_nothing_to_draw(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        quota = TestTokenFigures()._switcher(sample_sequence_data, time.time()).token_quota()
+        assert (quota.blocks, quota.coverage, quota.failed) == ((), None, False)
+
+    @pytest.mark.parametrize("weeks", [None, 1, 4])
+    def test_the_readings_are_read_from_the_week_before_the_first_one_drawn_until_their_stop(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch, weeks
+    ):
+        from claude_swap import switcher as switcher_module
+        from claude_swap import token_series, usage_readings
+
+        now = time.time()
+        switcher = TestTokenGraph()._graph_switcher(temp_home, sample_sequence_data, now)
+        self._readings(switcher, now, 20 * 86400, 86400)
+        calls = []
+        scoped_points = usage_readings.scoped_points
+
+        def recorded(backup_root, since, until, stop_at=None):
+            calls.append((since, until, stop_at))
+            return scoped_points(backup_root, since, until, stop_at)
+
+        monkeypatch.setattr(usage_readings, "scoped_points", recorded)
+        quota = switcher.token_quota(weeks=weeks)
+        [(since, until, stop_at)] = calls
+        first = usage_readings.first_row_at(switcher.backup_dir)
+        assert first == pytest.approx(now - 20 * 86400, abs=1)
+        drawn_from = first if weeks is None else max(first, quota.now - weeks * token_series.WEEK_S)
+        assert since == pytest.approx(drawn_from - token_series.WEEK_S, abs=1e-6)
+        assert until == quota.now and quota.readings_from == first
+        assert stop_at == switcher._token_budget_from + switcher_module._QUOTA_READ_UNTIL_S
+        [block] = quota.blocks
+        assert block.name == "Fable" and [row.number for row in block.rows] == [1, 2]
+        assert all(row.weeks[0].end > drawn_from >= row.weeks[0].start for row in block.rows)
+
+    def test_every_account_is_compared_and_the_named_ones_drawn(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        from claude_swap import token_quota
+
+        now = time.time()
+        switcher = TestTokenGraph()._graph_switcher(temp_home, sample_sequence_data, now)
+        self._readings(switcher, now, 86400)
+        calls = []
+        blocks = token_quota.blocks
+
+        def recorded(accounts, points, coverage, at, since, complete_from, drawn=None):
+            calls.append((accounts, drawn))
+            return blocks(accounts, points, coverage, at, since, complete_from, drawn)
+
+        monkeypatch.setattr(token_quota, "blocks", recorded)
+        # The 5-hour windows are not placed for the quota.
+        monkeypatch.setattr(tokens.Ledger, "five_hour_history", lambda *_a: pytest.fail("5-hour windows placed"))
+        quota = switcher.token_quota(["account2@example.com"])
+        [(accounts, drawn)] = calls
+        assert [account.number for account in accounts] == [1, 2] and drawn == {2}
+        assert [row.number for row in quota.blocks[0].rows] == [2]
+        # Each with its stored reading, slot 1's although its login cannot be read here.
+        assert [account.usage["seven_day"]["pct"] for account in accounts] == [40.0, 40.0]
+        assert [account.tag for account in accounts] == [switcher.token_roster().tags()[n] for n in ("1", "2")]
+
+
 # The modules a run with the token figures off never loads (tokens.show).
 _TOKEN_MODULES = (
     "claude_swap.tokens", "claude_swap.token_windows", "claude_swap.token_series", "claude_swap.token_quota",
