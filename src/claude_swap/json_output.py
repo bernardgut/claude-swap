@@ -461,9 +461,9 @@ def token_scan_to_json(coverage, *, skipped: bool = False, failed: bool = False)
 def _graph_window_fields(window, models_from: float | None) -> dict:
     """One window of the graph (``token_series.Window``) as JSON.
 
-    Its cache counts are null when it starts before ``models_from``, since
-    the hourly sums kept from before then may not split them out
-    (``tokens.Coverage.models_from``).
+    Its cache counts are null when it starts before ``models_from``, whose
+    hourly sums may not split them out (``tokens.Coverage.models_from``), and
+    for every window while that is None.
     """
     split = models_from is not None and window.start >= models_from
     return {
