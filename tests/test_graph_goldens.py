@@ -380,13 +380,16 @@ CASES = [
     *_forms("help--100.txt", ("--help",), ("-h",), scenario="none"),
     # The graph of every account's tokens per usage window, piped 100 columns
     # wide by COLUMNS or by default, on a terminal of that width, with colour
-    # off by NO_COLOR over FORCE_COLOR, and with --weeks reaching past the
-    # history.
+    # off by NO_COLOR over FORCE_COLOR, with --weeks reaching past the
+    # history, and from what the ledger kept once projects/ is gone. No line
+    # of the fleet's page is wider than 80 columns; the year's below tells
+    # the widths apart.
     *_forms("graph.txt", ("--graph",), ("--g",), ("--graph", "--weeks", "58"), ("--graph", "--weeks", "1000"),
             scenario="graph"),
     Case("graph.txt", "graph", ("--graph",), columns=None),
     Case("graph.txt", "graph", ("--graph",), terminal=True),
     Case("graph.txt", "graph", ("--graph",), no_color=True),
+    Case("graph.txt", "graph", ("--graph",), state="kept"),
     *[Case(f"graph--{width}.txt", "graph", ("--graph",), columns=width) for width in (40, 52, 60, 80, 200)],
     Case("graph--dark.txt", "graph", ("--graph",), colour=True),
     Case("graph--light.txt", "graph", ("--graph",), colour=True, palette="light"),
@@ -399,9 +402,12 @@ CASES = [
             scenario="graph"),
     *_forms("graph--weeks2.txt", ("--graph", "--weeks", "2"), ("--weeks", "2", "--graph"), ("--graph", "--we=2"),
             scenario="graph"),
-    # A history that begins this hour; one of 400 days, at three widths and for one account.
+    # A history that begins this hour; one of 400 days at three widths, 100
+    # columns wide by default and on a terminal, and for one account.
     Case("graph--fresh.txt", "graph-fresh", ("--graph",)),
     Case("year.txt", "graph-year", ("--graph",)),
+    Case("year.txt", "graph-year", ("--graph",), columns=None),
+    Case("year.txt", "graph-year", ("--graph",), terminal=True),
     Case("year--60.txt", "graph-year", ("--graph",), columns=60),
     Case("year--200.txt", "graph-year", ("--graph",), columns=200),
     Case("year--one.txt", "graph-year", ("--graph", "3")),
@@ -550,6 +556,17 @@ def test_every_golden_belongs_to_a_case():
     assert {path.name for path in GOLDENS.iterdir()} == {case.golden for case in CASES}
 
 
+@needs_tzset
+def test_the_graph_of_no_account_writes_nothing(temp_home, frozen, monkeypatch, capsys):
+    """The run ``graph--nobody.txt`` pins leaves the temporary home as it was."""
+    def tree():
+        return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}
+
+    before = tree()
+    render(_case("graph--nobody.txt"), temp_home, monkeypatch, capsys)
+    assert tree() == before
+
+
 # -- Refusals -----------------------------------------------------------------
 
 
@@ -566,6 +583,9 @@ REFUSALS = [
     (("--weeks", "2"), "--weeks can only be used with --graph"),
     (("--hours", "24", "--graph"), "--hours cannot be combined with --graph"),
     (("--graph", "1", "--li", "3"), "--limit cannot be combined with --graph"),
+    (("--graph", "--limit", "1", "--hours", "1"), "--hours cannot be combined with --graph"),
+    (("--graph", "--hours", "1", "--json"), "--hours cannot be combined with --graph"),
+    (("--graph", "--limit", "1", "--json"), "--limit cannot be combined with --graph"),
     (("--graph", "--json"), "--json cannot be combined with --graph"),
     (("--graph", "--weeks", "0"), "--weeks must be a positive number of weeks"),
     (("--graph", "--weeks", "-3", "--json"), "--json cannot be combined with --graph"),
@@ -602,17 +622,20 @@ def _figure(window, closed: bool) -> dict:
 
 
 @needs_tzset
-def test_each_window_the_list_shows_is_the_same_on_the_graph(temp_home, frozen, monkeypatch):
+@pytest.mark.parametrize(("scenario", "count"), [(display.fleet, 36), (display.billing_day, 13)],
+                         ids=["fleet", "billing-day"])
+def test_each_window_the_list_shows_is_the_same_on_the_graph(scenario, count, temp_home, frozen, monkeypatch):
     """The list and the graph sum one ledger over the same spans.
 
-    On the fleet, every account the list shows usage for (a sentinel aside):
-    the billing period and the one before it, while it is on the graph, and
+    On the fleet, and on three of its accounts with ``tokens.billingDay``
+    set, every account the list shows usage for (a sentinel aside): the
+    billing period and the one before it, while it is on the graph, and
     each running window. A window whose reset has passed (the graph rolls it
     forward) and a 5-hour reading with no window open (the list counts it
     from the reading) have no list figure or no graph window to compare.
     """
-    sw = SCENARIOS["graph"](temp_home, monkeypatch)
-    sentinels = {a.slot for a in display.fleet().accounts if a.entry is not None and a.entry.sentinel is not None}
+    sw = _stored(scenario)(temp_home, monkeypatch)
+    sentinels = {a.slot for a in scenario().accounts if a.entry is not None and a.entry.sentinel is not None}
     listed = {str(row["number"]): row["tokens"] for row in sw.list_accounts(json_output=True)["accounts"]}
     compared = []
     for account in sw.token_graph().accounts:
@@ -635,7 +658,7 @@ def test_each_window_the_list_shows_is_the_same_on_the_graph(temp_home, frozen, 
             row = next(row for row in series.scoped if row.label == figure["name"])
             assert {**figure, "name": None} == {"name": None, **_figure(row.now, False)}, (slot, figure["name"])
             compared.append(figure["name"])
-    assert len(compared) == 36
+    assert len(compared) == count, compared
 
 
 # -- The update ---------------------------------------------------------------
