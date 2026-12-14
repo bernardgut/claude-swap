@@ -382,6 +382,25 @@ def test_a_ledger_a3_saved_before_its_first_complete_read_keeps_model_figures_be
     assert not opus.complete and every.sent == 1000 + 1110 + 222
 
 
+def test_an_a3_ledger_with_no_history_start_and_no_unsplit_hours_gets_its_history_start_from_the_first_complete_read(
+    env
+):
+    # A3 writes an empty unsplit when it has none. Nothing taken or lost
+    # moves the history start, so a complete read sets it to the history
+    # floor, thirty days back, as A3's own read does.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now) | {"historyFrom": None, "modelsFrom": None, "hours": {}, "windows": {}, "unsplit": {}}
+    source = _put_a3(backup, raw)
+    os.utime(source, (now - 3 * H, now - 3 * H))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.coverage().history_from is None
+    assert ledger.refresh(ROSTER, force=True) and ledger.coverage().complete
+    assert ledger.coverage().history_from == tokens._floor_hour(now - 30 * DAY)
+    [every] = ledger.span_totals([tokens.Span(ONE, now - 20 * DAY)], ROSTER)
+    assert every == tokens.Count(1110 + 222, 5 + 7, True)
+
+
 @pytest.mark.parametrize("damage, slot_one", [
     (lambda unsplit, now: unsplit[ONE].update({"not-an-hour": [1, 2]}), 2416),
     (lambda unsplit, now: unsplit[ONE].update({tokens._hour_key(now - 36 * DAY): [1]}), 2416),
