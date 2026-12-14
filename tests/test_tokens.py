@@ -2157,6 +2157,92 @@ def test_a_refresh_that_stops_on_an_error_says_so_and_names_only_its_type(env, m
     assert refresh.wait(10.0) and not refresh.failed
 
 
+def _held_load(monkeypatch) -> tuple[threading.Event, list[float]]:
+    """Hold ``tokens.ledger_for`` until the returned event is set. The list
+    gets the ``time.monotonic`` each load returned at."""
+    release = threading.Event()
+    loads: list[float] = []
+    load = tokens.ledger_for
+
+    def held(*args, **kwargs):
+        assert release.wait(10.0)
+        ledger = load(*args, **kwargs)
+        loads.append(time.monotonic())
+        return ledger
+
+    monkeypatch.setattr(tokens, "ledger_for", held)
+    return release, loads
+
+
+def test_a_scan_loads_the_ledger_on_a_thread_of_its_own_then_refreshes_it(env, monkeypatch):
+    # start_scan returns while the load is held, so the caller fetches usage
+    # meanwhile; the refresh started on the loaded ledger reads the transcript.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    release, loads = _held_load(monkeypatch)
+    before = time.monotonic()
+    scan = tokens.start_scan(backup, ROSTER, time.monotonic())
+    returned = time.monotonic()
+    assert loads == [] and scan.load_s is None
+    release.set()
+    refresh = scan.loaded()
+    # How long the load took, held until the release.
+    [loaded_at] = loads
+    assert loaded_at - returned <= scan.load_s <= time.monotonic() - before
+    assert refresh.wait(10.0) and not refresh.failed
+    assert refresh.ledger is tokens.ledger_for(backup, config)
+    assert refresh.ledger.totals(0)["1"]["sent"] == 7
+
+
+@pytest.mark.parametrize("spent", [False, True], ids=["budget-left", "budget-spent"])
+def test_a_scan_takes_its_deadline_once_the_ledger_is_loaded(env, monkeypatch, spent):
+    # The load counts against the command's budget, and a refresh started
+    # after the budget is spent still reads for MIN_SCAN_S.
+    backup, _config, _project = env
+    started = time.monotonic() - (10.0 if spent else 0.0)
+    release, loads = _held_load(monkeypatch)
+    scan = tokens.start_scan(backup, ROSTER, started)
+    release.set()
+    refresh = scan.loaded()
+    after = time.monotonic()
+    [loaded_at] = loads
+    budget_end = started + tokens.SCAN_BUDGET_S
+    assert max(budget_end, loaded_at + tokens.MIN_SCAN_S) <= refresh.deadline
+    assert refresh.deadline <= max(budget_end, after + tokens.MIN_SCAN_S)
+
+
+def test_a_scan_loads_the_config_home_of_when_it_started(env, monkeypatch, tmp_path):
+    # The load thread resolves no path, so one that outlives its command,
+    # or its test, still reads the ledger it was started for.
+    backup, config, _project = env
+    release, _loads = _held_load(monkeypatch)
+    scan = tokens.start_scan(backup, ROSTER, time.monotonic())
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "elsewhere"))
+    release.set()
+    refresh = scan.loaded()
+    assert refresh.ledger.config_home == config
+    assert refresh.ledger is tokens.ledger_for(backup, config)
+
+
+class _Stop(BaseException):
+    """Raised past every ``except Exception``, as the suite's write guard is."""
+
+
+@pytest.mark.parametrize("error", [OSError("unreadable"), _Stop("refused")], ids=["error", "base-exception"])
+def test_a_scan_whose_load_fails_raises_that_where_it_is_waited_for(env, monkeypatch, error):
+    backup, _config, _project = env
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(tokens, "ledger_for", fail)
+    scan = tokens.start_scan(backup, ROSTER, time.monotonic())
+    with pytest.raises(type(error)) as raised:
+        scan.loaded()
+    assert raised.value is error
+
+
 def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
     backup, config, project = env
     now = time.time()

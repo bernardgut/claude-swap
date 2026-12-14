@@ -11,6 +11,7 @@ import sys
 import textwrap
 import time
 import urllib.error
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -16917,6 +16918,110 @@ class TestTokenFigures:
         assert "· ↑2.1k ↓30 since" in second
         assert second.count("↑   2.1k ↓     30") == 2  # the 5h and 7d rows
         assert "still reading" not in out and "skipped" not in out
+
+    @contextmanager
+    def _load_awaiting_a_usage_request(self, now: float):
+        """Stand in for the usage endpoint, over any stand-in entered before,
+        and hold each load of the ledger until a usage request has gone out,
+        ten seconds at most. Gives a list of, per load, whether one went out
+        meanwhile."""
+        import threading
+
+        requested = threading.Event()
+        response = self._usage_response(now)
+        loads: list[bool] = []
+        load = tokens.ledger_for
+
+        def urlopen(*_args, **_kwargs):
+            requested.set()
+            return response
+
+        def ledger_for(*args, **kwargs):
+            loads.append(requested.wait(timeout=10.0))
+            return load(*args, **kwargs)
+
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=urlopen), \
+             patch("claude_swap.tokens.ledger_for", side_effect=ledger_for):
+            yield loads
+
+    @pytest.mark.parametrize("view", ["list", "status"])
+    @pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+    def test_the_ledger_loads_while_usage_is_fetched(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys,
+        view: str, json_output: bool,
+    ):
+        # A large ledger takes a second or more to load, as long as a fetch
+        # of several accounts' usage: the two overlap rather than add up.
+        # The load here waits for a usage request, which only a fetch that
+        # runs meanwhile sends.
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now, switched=False)
+        # A live login status can fetch with.
+        live = ActiveCredentials(json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}}), False)
+        with self._patched(switcher, now), \
+             patch.object(switcher, "_read_active_credentials", return_value=live), \
+             self._load_awaiting_a_usage_request(now) as loads:
+            shown = getattr(switcher, "list_accounts" if view == "list" else "status")(json_output=json_output)
+        out = capsys.readouterr().out
+        assert loads == [True]
+        # No switch is logged, so the live slot 1 sent every request.
+        if json_output:
+            row = shown["accounts"][0] if view == "list" else shown["active"]
+            assert row["tokens"]["period"]["sent"] == 2100
+        else:
+            head = "  1: " if view == "list" else "Status: Account-1 ("
+            [line] = [line for line in out.splitlines() if line.startswith(head)]
+            assert "· ↑2.1k ↓30 since" in line
+
+    def test_a_refresh_past_its_deadline_has_as_long_after_the_load_as_the_fetch_took(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
+    ):
+        # The ledger takes 0.4 s to load and the usage fetch as long beside it.
+        # A refresh whose deadline has passed still gets as long after the
+        # load as the fetch took, the time a load before the fetch would
+        # have left it, so one that ends 0.2 s into the wait shows its figures.
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now, switched=False)
+        tokens.ledger_for(switcher.backup_dir).refresh(switcher.token_roster(), force=True)
+        load = tokens.ledger_for
+        offered: list[float] = []
+
+        def slow_load(*args, **kwargs):
+            time.sleep(0.4)
+            return load(*args, **kwargs)
+
+        class Late:
+            """A refresh that has read everything, past its deadline, and ends
+            0.2 s into a wait."""
+
+            def __init__(self, ledger, *_args, **_kwargs):
+                self.ledger, self.deadline, self.failed = ledger, time.monotonic() - 10, False
+
+            def wait(self, timeout):
+                offered.append(timeout)
+                return timeout >= 0.2
+
+            def cancel(self):
+                raise AssertionError("cancelled")
+
+        response = self._usage_response(now)
+
+        def slow_urlopen(*_args, **_kwargs):
+            time.sleep(0.4)
+            return response
+
+        live = ActiveCredentials(json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}}), False)
+        with self._patched(switcher, now), \
+             patch.object(switcher, "_read_active_credentials", return_value=live), \
+             patch("claude_swap.oauth.urllib.request.urlopen", side_effect=slow_urlopen), \
+             patch("claude_swap.tokens.ledger_for", side_effect=slow_load), \
+             patch("claude_swap.tokens.start_refresh", side_effect=Late):
+            switcher.status()
+        out = capsys.readouterr().out
+        assert offered[0] >= 0.2
+        assert "· ↑2.1k ↓30 since" in out.splitlines()[0] and "skipped" not in out
 
     def test_a_cswap_run_session_counts_on_the_account_it_runs_as(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys

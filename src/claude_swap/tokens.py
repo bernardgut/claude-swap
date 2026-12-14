@@ -2520,9 +2520,58 @@ def start_refresh(
     ledger: Ledger, roster: Roster, deadline: float | None, *, force: bool = False
 ) -> Refresh:
     """Run ``ledger.refresh`` in a daemon thread, so a command can collect
-    usage over the network meanwhile. The ledger's paths were resolved by the
-    caller, on its own thread."""
+    usage over the network meanwhile. The ledger holds its paths, so the
+    thread resolves none."""
     return Refresh(ledger, roster, deadline, force)
+
+
+class Scan:
+    """A ledger loaded in a daemon thread that then starts its
+    :class:`Refresh` (``start_scan``). ``load_s`` is how many seconds the
+    load took, once it is done."""
+
+    def __init__(self, backup_root: Path, config_dir: Path, roster: Roster, started: float):
+        self.load_s: float | None = None
+        self._refresh: Refresh | None = None
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(
+            target=self._load,
+            args=(backup_root, config_dir, roster, started),
+            name="cswap-tokens-load",
+            daemon=True,
+        )
+        self._begun = time.monotonic()
+        self._thread.start()
+
+    def _load(self, backup_root: Path, config_dir: Path, roster: Roster, started: float) -> None:
+        try:
+            ledger = ledger_for(backup_root, config_dir)
+            self.load_s = time.monotonic() - self._begun
+            self._refresh = start_refresh(ledger, roster, deadline_for(started))
+        except BaseException as e:  # noqa: BLE001 - raised again by loaded()
+            self._error = e
+
+    def loaded(self) -> Refresh:
+        """Wait for the load and return the refresh it started, or raise,
+        on the waiting thread, what stopped the load."""
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._refresh
+
+
+def start_scan(backup_root: Path, roster: Roster, started: float) -> Scan:
+    """Load the shared ledger of ``backup_root`` in a daemon thread, which
+    then starts its refresh with ``roster`` (:func:`start_refresh`), so a
+    command collects usage over the network while both run.
+
+    The refresh reads until :func:`deadline_for` of ``started``, the
+    command's start, taken once the ledger is loaded: the load counts
+    against the budget, and a refresh that starts after the budget is spent
+    still reads for :data:`MIN_SCAN_S`. The config home is resolved here, on
+    the calling thread, so the thread resolves no path.
+    """
+    return Scan(backup_root, get_claude_config_home(), roster, started)
 
 
 def human(n: int | float) -> str:

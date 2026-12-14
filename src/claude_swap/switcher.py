@@ -7931,16 +7931,16 @@ class ClaudeAccountSwitcher:
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] | None = None,
         data: dict | None = None,
         active: str | None = None,
-    ) -> token_ledger.Refresh | TokenView | None:
-        """Start reading the transcripts in a thread while usage is collected,
+    ) -> token_ledger.Scan | TokenView | None:
+        """Start loading the ledger and reading the transcripts in threads
+        of their own while usage is collected (``tokens.start_scan``),
         crediting by the :meth:`token_roster` of the same arguments.
         None when this switcher has no budget origin (the menu bar, the TUI
         and ``cswap auto`` read no transcripts), when the figures are off
         (``tokens.show``) or when Claude Code has no transcripts here, so such
         a run pays nothing, and with the figures off loads no token module;
         a failed :class:`TokenView`, which :meth:`_token_counts` passes on,
-        when the read could not start, so the view goes on with one note.
-        The ledger's paths are resolved here, on the calling thread."""
+        when the read could not start, so the view goes on with one note."""
         if self._token_budget_from is None:
             return None
         if not load_token_settings(self.backup_dir).show:
@@ -7951,10 +7951,7 @@ class ClaudeAccountSwitcher:
             return None
         roster = self.token_roster(accounts_info, data, active)
         try:
-            ledger = token_ledger.ledger_for(self.backup_dir)
-            return token_ledger.start_refresh(
-                ledger, roster, token_ledger.deadline_for(self._token_budget_from)
-            )
+            return token_ledger.start_scan(self.backup_dir, roster, self._token_budget_from)
         except Exception as e:
             self._logger.warning("Token figures failed: %s", type(e).__name__)
             self._logger.debug("Token figures failed", exc_info=True)
@@ -7962,21 +7959,27 @@ class ClaudeAccountSwitcher:
 
     def _token_counts(
         self,
-        refresh: token_ledger.Refresh | TokenView | None,
+        scan: token_ledger.Scan | TokenView | None,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None,
     ) -> TokenView | None:
-        """The token figures of this pass: wait for the refresh (up to
-        ``_TOKEN_WAIT_SLACK_S`` past its deadline), join each slot's usage
-        reading and plan into spans, and sum them in one pass over the
-        ledger. Never raises: a failure shows one note and no figures."""
-        if refresh is None or isinstance(refresh, TokenView):
-            return refresh
+        """The token figures of this pass: wait for the ledger to load and
+        for its refresh, until ``_TOKEN_WAIT_SLACK_S`` past its deadline or,
+        when later, as long after this call as the load took, so the refresh
+        has at least as long after the load as the usage fetch took; then
+        join each slot's usage reading and plan into spans, and sum them in
+        one pass over the ledger. Never raises: a failure, the load's
+        included, shows one note and no figures."""
+        if scan is None or isinstance(scan, TokenView):
+            return scan
         from claude_swap import token_windows
 
+        called = time.monotonic()
         try:
-            if not refresh.wait(refresh.deadline + _TOKEN_WAIT_SLACK_S - time.monotonic()):
+            refresh = scan.loaded()
+            until = max(refresh.deadline + _TOKEN_WAIT_SLACK_S, called + scan.load_s)
+            if not refresh.wait(until - time.monotonic()):
                 refresh.cancel()
                 return TokenView({}, None, skipped=True)
             if refresh.failed:
@@ -8018,12 +8021,16 @@ class ClaudeAccountSwitcher:
             self._logger.debug("Token figures failed", exc_info=True)
             return TokenView({}, None, failed=True)
 
-    def _finish_token_scan(self, refresh: token_ledger.Refresh | TokenView | None) -> None:
+    def _finish_token_scan(self, scan: token_ledger.Scan | TokenView | None) -> None:
         """Let a refresh that is still reading save its progress, until
         ``_TOKEN_SAVE_WAIT_S`` after the command started; then cancel it."""
-        if refresh is None or isinstance(refresh, TokenView):
+        if scan is None or isinstance(scan, TokenView):
             return
-        # A refresh exists only when the switcher has a budget origin.
+        try:
+            refresh = scan.loaded()
+        except Exception:
+            return  # the load failed, and _token_counts shows that
+        # A scan exists only when the switcher has a budget origin.
         if not refresh.wait(self._token_budget_from + _TOKEN_SAVE_WAIT_S - time.monotonic()):
             refresh.cancel()
 
@@ -8154,16 +8161,16 @@ class ClaudeAccountSwitcher:
             return None
 
         accounts_info = self._build_accounts_info()
-        refresh = self._start_token_scan(accounts_info)
+        scan = self._start_token_scan(accounts_info)
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
-        tokens = self._token_counts(refresh, accounts_info, entries, plans)
+        tokens = self._token_counts(scan, accounts_info, entries, plans)
 
         if json_output:
             payload = self._build_list_payload(
                 accounts_info, entries, plans, usable_first=usable_first, tokens=tokens
             )
-            self._finish_token_scan(refresh)
+            self._finish_token_scan(scan)
             return payload
 
         availability: dict[str, oauth.Availability] = {}
@@ -8307,7 +8314,7 @@ class ClaudeAccountSwitcher:
                         print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
         except Exception:
             self._logger.debug("Failed to detect running instances", exc_info=True)
-        self._finish_token_scan(refresh)
+        self._finish_token_scan(scan)
 
     def _bar_layout(
         self, indent: int, blocks: list[tuple[UsageEntry, float | None, AccountTokens | None]]
@@ -8391,15 +8398,15 @@ class ClaudeAccountSwitcher:
         org_name = acct.get("organizationName", "") or ""
         org_uuid = acct.get("organizationUuid", "") or ""
         alias = acct.get("alias", "") or ""
-        refresh = self._start_token_scan(data=data, active=account_num)
+        scan = self._start_token_scan(data=data, active=account_num)
         entry, _login_expires_at = self._active_account_usage(
             account_num, email, org_uuid, live
         )
         tokens = None
-        if refresh is not None:
+        if scan is not None:
             info = (int(account_num), email, org_name, org_uuid, True, "", alias)
             tokens = self._token_counts(
-                refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
+                scan, [info], {account_num: entry}, self._stored_subscription_plans([info])
             )
         # Decision-grade projection, same rule as the --list payload: stale
         # beyond STALE_OK_S reports unavailable, not "ok" with old numbers.
@@ -8441,7 +8448,7 @@ class ClaudeAccountSwitcher:
             payload.update(
                 token_payload_fields(tokens.coverage, skipped=tokens.skipped, failed=tokens.failed)
             )
-        self._finish_token_scan(refresh)
+        self._finish_token_scan(scan)
         return payload
 
     def status(self, json_output: bool = False) -> dict | None:
@@ -8475,21 +8482,21 @@ class ClaudeAccountSwitcher:
             )
             total = len(data.get("accounts", {}))
             header = f"{bolded('Status:')} {accent(f'Account-{account_num}')} ({email}{tag})"
-            refresh = self._start_token_scan(data=data, active=account_num)
+            scan = self._start_token_scan(data=data, active=account_num)
             # Without token figures the header needs no usage reading, so it
             # is printed before the fetch; with them it waits for the count.
-            if refresh is None:
+            if scan is None:
                 print(header)
                 print(f"  {dimmed(f'Total managed accounts: {total}')}")
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )
             tokens = account_tokens = None
-            if refresh is not None:
+            if scan is not None:
                 alias = acct.get("alias", "") or ""
                 info = (int(account_num), email, org_name, org_uuid, True, "", alias)
                 tokens = self._token_counts(
-                    refresh, [info], {account_num: entry}, self._stored_subscription_plans([info])
+                    scan, [info], {account_num: entry}, self._stored_subscription_plans([info])
                 )
                 account_tokens = tokens.accounts.get(account_num) if tokens is not None else None
                 previous = _previous_figures(
@@ -8510,7 +8517,7 @@ class ClaudeAccountSwitcher:
                 print(f"  {line}")
             for note in _token_notes(tokens):
                 print(f"  {dimmed(note)}")
-            self._finish_token_scan(refresh)
+            self._finish_token_scan(scan)
         elif self._find_account_slot(data, current_email, current_org_uuid):
             # The config names a managed account, and the login is not its.
             print(
