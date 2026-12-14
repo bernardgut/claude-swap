@@ -146,25 +146,51 @@ def _spans(raw, now):
 
 
 def _a3_events(raw):
-    """A3's stored account events as A3 replays them, oldest first: an
-    ``add`` event whose stamp and slot an ``addlive`` event also has is
-    left out, as A3's own ``_build_timeline`` skips it."""
-    events = [tokens._Event(*row) for row in raw["events"]]
+    """A3's stored account events as A3 loads and replays them, oldest
+    first: an event of another shape is left out, and so is an ``add`` event
+    whose stamp and slot an ``addlive`` event also has, as A3's own
+    ``_build_timeline`` skips it."""
+    stored = raw["events"] if isinstance(raw["events"], list) else []
+    events = [tokens._Event(*row) for row in stored if tokens._valid_event(row)]
     live = {(event.stamp, event.a) for event in events if event.kind == "addlive"}
     kept = [event for event in events if not (event.kind == "add" and (event.stamp, event.a) in live)]
     return sorted(kept, key=lambda e: e.ts)
 
 
-def _a3_counts(raw, spans, roster):
+def _a3_unsplit(raw):
+    """A3's unsplit hours, ``[sent, received]`` per identity and hour, as A3
+    loads them: every entry of another shape left out, and whether one was."""
+    stored = raw.get("unsplit")
+    unsplit = {}
+    lost = stored is not None and not isinstance(stored, dict)
+    for tag, cells in (stored if isinstance(stored, dict) else {}).items():
+        kept = {key: cell for key, cell in (cells if isinstance(cells, dict) else {}).items()
+                if type(key) is str and tokens._HOUR_KEY.fullmatch(key) and tokens._valid_counts(cell, 2)}
+        lost = lost or not isinstance(cells, dict) or len(kept) < len(cells)
+        if kept:
+            unsplit[tag] = kept
+    return unsplit, lost
+
+
+def _a3_counts(raw, spans, roster, saved_at=None):
     """What A3 sums over each span of its ledger, counted here without the
     ledger's code: rows credited by the stored account changes, the hourly
     sums of the models a filter selects and the unsplit sums for a span
     without one, from the hour that holds the start up to the one that holds
-    the end, and a filtered span that starts before modelsFrom incomplete."""
+    the end, and a filtered span that starts before modelsFrom incomplete.
+    An entry the ledger's checks reject is left out, as A3 loads its file,
+    and a dropped row or sum moves the history start to A3's last save,
+    ``saved_at``."""
     timeline = tokens._build_timeline(_a3_events(raw), roster)
-    rows = [tokens._Request(*row) for row in raw["requests"]]
+    rows = [tokens._Request(*row) for row in raw["requests"] if tokens._valid_request(row)]
+    hours, lost_hours = tokens._model_hours(raw["hours"])
+    unsplit, lost_unsplit = _a3_unsplit(raw)
+    history_from = raw["historyFrom"]
+    if lost_hours or lost_unsplit or len(rows) < len(raw["requests"]):
+        history_from = max(history_from, saved_at)
+    models_from = max(raw["modelsFrom"], history_from, tokens.Ledger._after_newest_hour(unsplit))
     coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
-                               raw["historyFrom"], raw["ingestFrom"], raw["modelsFrom"])
+                               history_from, raw["ingestFrom"], models_from)
     counts = []
     for span in spans:
         count = tokens.Count()
@@ -177,18 +203,18 @@ def _a3_counts(raw, spans, roster):
         if span.start < raw["ingestFrom"]:
             low = tokens._hour_key(span.start)
             high = tokens._hour_key(span.end) if span.end is not None else None
-            for key, models in raw["hours"].get(span.tag, {}).items():
+            for key, models in hours.get(span.tag, {}).items():
                 if key >= low and (high is None or key < high):
                     for model, (inp, read, write, out) in models.items():
                         if span.fragment is None or span.fragment in model:
                             count.sent += inp + read + write
                             count.received += out
             if span.fragment is None:
-                for key, (sent, received) in raw["unsplit"].get(span.tag, {}).items():
+                for key, (sent, received) in unsplit.get(span.tag, {}).items():
                     if key >= low and (high is None or key < high):
                         count.sent += sent
                         count.received += received
-            elif span.start < raw["modelsFrom"]:
+            elif span.start < models_from:
                 count.complete = False
         count.complete = count.complete and coverage.covers(span.start)
         counts.append(count)
@@ -382,27 +408,36 @@ def test_a_damaged_model_or_history_start_makes_the_load_forget_the_scan_state_a
     assert ledger.coverage() == tokens.Coverage(None, None, 0, saved, tokens._floor_hour(now - 10 * DAY) + H, saved)
 
 
-@pytest.mark.parametrize("damage", [
-    lambda raw, now: raw.update(unsplit=[1]),
-    lambda raw, now: raw.update(unsplit=5),
-    lambda raw, now: raw.update(hours=[1]),
-    lambda raw, now: raw["hours"].update({ONE: [1]}),
-    lambda raw, now: raw["hours"][ONE].update({tokens._hour_key(now - 35 * DAY): [1, 2, 3, 4]}),
-    lambda raw, now: raw["hours"][ONE].update({tokens._hour_key(now - 35 * DAY): {"?": [1, 2]}}),
-    lambda raw, now: raw.update(events=5),
+@pytest.mark.parametrize("damage, moved", [
+    (lambda raw, now: raw.update(unsplit=[1]), True),
+    (lambda raw, now: raw.update(unsplit=5), True),
+    (lambda raw, now: raw.update(hours=[1]), True),
+    (lambda raw, now: raw["hours"].update({ONE: [1]}), True),
+    (lambda raw, now: raw["hours"][ONE].update({tokens._hour_key(now - 35 * DAY): [1, 2, 3, 4]}), True),
+    (lambda raw, now: raw["hours"][ONE].update({tokens._hour_key(now - 35 * DAY): {"?": [1, 2]}}), True),
+    (lambda raw, now: raw["hours"][ONE].update({tokens._hour_key(now - 35 * DAY): {OPUS: [1, 2, 3, 4], "?": [-1]}}),
+     True),
+    (lambda raw, now: raw.update(events=5), False),
 ], ids=["unsplit-a-list", "unsplit-a-number", "hours-a-list", "hours-of-slot-one-a-list",
         "models-at-an-unsplit-hour-a-list", "no-model-cell-at-an-unsplit-hour-of-two-counts",
-        "events-a-number"])
-def test_an_a3_ledger_with_entries_of_another_shape_is_taken_over_all_the_same(env, damage):
-    # The takeover leaves what it cannot add to for the ledger's load to
-    # drop; were it to fail, every later load would fail the same way.
+        "no-model-cell-at-an-unsplit-hour-negative-beside-opus", "events-a-number"])
+def test_an_a3_ledger_with_entries_of_another_shape_is_taken_over_as_a3_reads_it(env, damage, moved):
+    # An entry of another shape is left out, as A3's load drops it, and a
+    # dropped sum moves the history start to A3's last save; an unsplit hour
+    # still counts where the hourly sums it joins are damaged. Were the
+    # takeover to fail, every later load would fail the same way.
     backup, config, _project = env
     now = time.time()
     raw = _a3_ledger(now)
     damage(raw, now)
-    _put_a3(backup, raw)
+    source = _put_a3(backup, raw)
+    os.utime(source, (now - 3 * H, now - 3 * H))
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     assert ledger.cache_path.exists()
+    saved = source.stat().st_mtime
+    assert ledger.coverage().history_from == (saved if moved else raw["historyFrom"])
+    spans = _spans(raw, now)
+    assert ledger.span_totals(spans, ROSTER) == _a3_counts(raw, spans, ROSTER, saved)
     assert ledger.refresh(ROSTER, force=True)
 
 

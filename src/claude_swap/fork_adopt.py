@@ -47,7 +47,9 @@ model that reaches back before it stays a lower bound. This build drops
 ledger before its first complete read, with no ``historyFrom``, taking
 unsplit hours over moves the history start to A3's last save. A damaged
 unsplit hour is left out and moves ``historyFrom`` there too, as A3 marks
-a loss.
+a loss; so does damage in the hourly sums an unsplit hour joins, which are
+replaced while the unsplit hour still counts, as A3 drops them and keeps
+it.
 
 A3's read offsets are not carried. This build's entry for a transcript also
 names its session, when it begins and its ``session-owner`` record, which A3
@@ -191,41 +193,48 @@ def _without_replaced_adds(events: object) -> object:
 def _take_unsplit(unsplit: object, data: dict, saved_at: float) -> None:
     """Add A3's ``unsplit`` hours to the hourly sums ``data`` carries, as
     cells of the model ``?``, and move ``modelsFrom`` and, for a damaged
-    hour or a ledger with no history start, ``historyFrom`` as the module
-    docstring says. ``saved_at`` is when A3 last saved its ledger."""
+    entry or a ledger with no history start, ``historyFrom`` as the module
+    docstring says. ``saved_at`` is when A3 last saved its ledger.
+
+    Where the hourly sums an unsplit hour joins are of another shape (the
+    sums, a slot's hours, the hour's models or its ``?`` cell), they are
+    replaced, as the load would drop them, and count as damaged: the
+    unsplit hour still counts, as in A3's own sums."""
     if unsplit is None:
         return
     from claude_swap import tokens
 
+    lost = not isinstance(unsplit, dict)
     hours = data.get("hours")
-    hours = {} if hours is None else hours
-    lost = not isinstance(unsplit, dict) or not isinstance(hours, dict)
+    if hours is None:
+        hours = {}
+    elif not isinstance(hours, dict):
+        hours, lost = {}, True
+    hours = {tag: dict(cells) if isinstance(cells, dict) else cells for tag, cells in hours.items()}
     taken: dict[str, dict[str, list[int]]] = {}
-    if not lost:
-        hours = {
-            tag: dict(cells) if isinstance(cells, dict) else cells for tag, cells in hours.items()
-        }
-        for tag, cells in unsplit.items():
-            target = hours.setdefault(tag, {}) if isinstance(cells, dict) else None
-            if not isinstance(target, dict):
+    for tag, cells in unsplit.items() if isinstance(unsplit, dict) else ():
+        if not isinstance(cells, dict):
+            lost = True
+            continue
+        for key, cell in cells.items():
+            if not (type(key) is str and tokens._HOUR_KEY.fullmatch(key) and tokens._valid_counts(cell, 2)):
                 lost = True
                 continue
-            for key, cell in cells.items():
-                models = target.get(key, {})
-                no_model = models.get(_NO_MODEL, [0, 0, 0, 0]) if isinstance(models, dict) else None
-                if not (
-                    type(key) is str
-                    and tokens._HOUR_KEY.fullmatch(key)
-                    and tokens._valid_counts(cell, 2)
-                    and tokens._valid_counts(no_model, 4)
-                ):
-                    lost = True
-                    continue
-                sent, received = cell
-                counts = [no_model[0] + sent, no_model[1], no_model[2], no_model[3] + received]
-                target[key] = {**models, _NO_MODEL: counts}
-                taken.setdefault(tag, {})[key] = cell
-        data["hours"] = hours
+            target = hours.setdefault(tag, {})
+            if not isinstance(target, dict):
+                target = hours[tag] = {}
+                lost = True
+            models = target.get(key, {})
+            if not isinstance(models, dict):
+                models, lost = {}, True
+            no_model = models.get(_NO_MODEL, [0, 0, 0, 0])
+            if not tokens._valid_counts(no_model, 4):
+                no_model, lost = [0, 0, 0, 0], True
+            sent, received = cell
+            counts = [no_model[0] + sent, no_model[1], no_model[2], no_model[3] + received]
+            target[key] = {**models, _NO_MODEL: counts}
+            taken.setdefault(tag, {})[key] = cell
+    data["hours"] = hours
     # A time of another shape stays as it is, for the load to forget the
     # scan state as A3 does.
     newest = tokens.Ledger._after_newest_hour(taken)
