@@ -9,7 +9,7 @@ import pytest
 
 from claude_swap import token_quota, tokens
 from claude_swap.token_quota import (
-    BEFORE, LATE, UNCUT, UNKNOWN_PLAN, UNREAD, WEIGHTS, Account, Row, Week, Weights,
+    BEFORE, LATE, UNCUT, UNREAD, WEIGHTS, Account, Row, Week, Weights,
 )
 from claude_swap.token_series import TokenIndex
 from claude_swap.usage_readings import Point
@@ -249,7 +249,7 @@ class TestAccountRows:
                                    Point(NOW - 2 * DAY, 30.0, RESET - 30)]}
         account = Account(1, "t", None, _reading(pct=None, reset=None), None, _index())
         [(name, row)] = token_quota.account_rows(account, points, _coverage(), NOW, NOW - WEEK, 0.0)
-        assert (name, row.plan, row.now) == ("Fable", UNKNOWN_PLAN, None)
+        assert (name, row.plan, row.now) == ("Fable", None, None)
         assert [w.end for w in row.weeks] == [RESET - 30 - WEEK, RESET - 30]
 
     def test_a_window_with_no_reset_anywhere_has_no_row(self):
@@ -295,11 +295,11 @@ class TestBlocks:
         [block] = self._blocks([(1, "Team", 100), (2, "Ultra", 300), (3, "Team", 100), (4, None, 100)])
         assert block.name == "Fable"
         assert [(row.number, row.plan) for row in block.rows] == [(1, "Team"), (3, "Team"), (2, "Ultra"),
-                                                                   (4, UNKNOWN_PLAN)]
+                                                                   (4, None)]
         # The 50 % reading is cut at 11:00, the hour that holds the start counted: 11 hours.
         assert block.rows[0].median == pytest.approx(11 * 100 * 2)
         assert block.scales == {"Team": pytest.approx(2200), "Ultra": pytest.approx(6600),
-                                UNKNOWN_PLAN: pytest.approx(2200)}
+                                None: pytest.approx(2200)}
 
     @pytest.mark.parametrize("base, third, marked", [(100, 150, False), (100, 151, True), (150, 100, False),
                                                      (150, 99, True)])

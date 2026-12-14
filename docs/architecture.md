@@ -15,7 +15,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 **Surfaces.** They parse input and render output, and hold no account logic.
 
 - `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status, switch and `cswap tokens --graph`.
-- `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with. `graph_view.py` draws `cswap tokens --graph` in that palette, a row per measure or with `--tall` three, the one output fitted to `COLUMNS` also when piped.
+- `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with. `graph_view.py` draws `cswap tokens --graph` in that palette, a row per measure or with `--tall` three, and `graph_quota.py` its `--quota` page, the one output fitted to `COLUMNS` also when piped.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.
 - `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier.
 
@@ -155,7 +155,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **Polling numbers live in `poll_policy.py` only.**
 - **Collection and the engine tick never raise.** A failure becomes a state or an event.
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
-- **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it. `tokens.py`, `token_windows.py`, `token_series.py`, `token_quota.py`, `usage_readings.py` and `graph_view.py` are imported only on the paths that use them, so while `tokens.show` is off no command but `cswap tokens` loads them.
+- **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it. `tokens.py`, `token_windows.py`, `token_series.py`, `token_quota.py`, `usage_readings.py`, `graph_view.py` and `graph_quota.py` are imported only on the paths that use them, so while `tokens.show` is off no command but `cswap tokens` loads them.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
 - **`cache/` holds only what can be fetched or read again.** The move from `~/.claude-swap-backup` may wipe it. What cannot be rebuilt, the token ledger and the usage readings, lives in `history/` (`paths.get_history_dir`), which that move carries across instead of wiping.
 

@@ -45,13 +45,13 @@ median of the weeks before it, once :data:`CHANGE_MIN_WEEKS` of them are.
 
 Marks and scales
 ----------------
-Per window and plan (``subscription.plan_label``; the accounts without a
-plan record form a group no account is compared within), an account whose
-median lies more than :data:`OUTLIER_FACTOR` from the median of the plan's
-medians is marked, once :data:`OUTLIER_MIN_ACCOUNTS` of them are known. A
-plan's scale is the largest figure of its unmarked accounts. Both are taken
-over every account, whichever are drawn, so naming accounts changes no
-mark and no bar.
+Per window and plan (``subscription.plan_label``), an account whose median
+lies more than :data:`OUTLIER_FACTOR` from the median of the plan's medians
+is marked, once :data:`OUTLIER_MIN_ACCOUNTS` of them are known; the
+accounts without a plan record form a group of their own, in which none is
+marked. A plan's scale is the largest figure of its unmarked accounts. Both
+are taken over every account, whichever are drawn, so naming accounts
+changes no mark and no bar.
 """
 
 from __future__ import annotations
@@ -77,8 +77,6 @@ CHANGE_MIN_WEEKS = 3
 # plan has this many medians.
 OUTLIER_FACTOR = 1.5
 OUTLIER_MIN_ACCOUNTS = 3
-# The group of the accounts without a plan record.
-UNKNOWN_PLAN = "?"
 _HOUR_S = 3600
 
 # Why a week is not counted in full (Week.cause): it began before the
@@ -160,8 +158,8 @@ class Week:
 class Row:
     """One account's weeks of one per-model window, oldest first.
 
-    ``plan`` is its plan's label (:data:`UNKNOWN_PLAN` without a record) and
-    ``record`` the plan record; ``now`` the stored reading's percentage
+    ``plan`` is its plan's label and ``record`` the plan record, both None
+    without a record; ``now`` the stored reading's percentage
     while the week it describes runs; ``median`` and ``last`` those of its
     closed weeks counted above 0, ``change`` the last against the median of
     the weeks before it (a fraction), and ``marked`` whether its median lies
@@ -169,7 +167,7 @@ class Row:
     """
 
     number: int
-    plan: str
+    plan: str | None
     record: dict | None
     weeks: tuple[Week, ...]
     now: float | None = None
@@ -187,7 +185,7 @@ class Block:
 
     name: str
     rows: tuple[Row, ...]
-    scales: Mapping[str, float]
+    scales: Mapping[str | None, float]
 
 
 @dataclass(frozen=True)
@@ -370,7 +368,7 @@ def account_rows(
         )
         median, last, change = summary(weeks)
         rows.append((name, Row(
-            account.number, label or UNKNOWN_PLAN, account.record, weeks,
+            account.number, label, account.record, weeks,
             pct if reset is not None and reset > now else None, median, last, change,
         )))
     return rows
@@ -425,10 +423,10 @@ def blocks(
             by_name.setdefault(name, []).append(row)
     out = []
     for name, rows in by_name.items():
-        plans: dict[str, list[Row]] = {}
+        plans: dict[str | None, list[Row]] = {}
         for row in rows:
             plans.setdefault(row.plan, []).append(row)
-        marked = set().union(*(_marked(group) for plan, group in plans.items() if plan != UNKNOWN_PLAN))
+        marked = set().union(*(_marked(group) for plan, group in plans.items() if plan is not None))
         rows = [replace(row, marked=row.number in marked) for row in rows]
         scales = {plan: _scale([row for row in rows if row.plan == plan]) for plan in plans}
         shown = [row for row in rows if drawn is None or row.number in drawn]
