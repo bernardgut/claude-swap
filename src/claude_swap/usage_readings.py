@@ -580,25 +580,27 @@ def _read(directory: Path, since: float, until: float) -> list[Row]:
 
 def _stamped_lines(directory: Path, since: float, until: float) -> Iterable[bytes]:
     """Yield the lines whose stamp lies from ``since`` to ``until``, to the
-    second, unparsed. A file that cannot be read is skipped whole."""
+    second, unparsed, month by month. A file that cannot be read is skipped
+    whole."""
     low = _iso(math.floor(_clamp(since)))
     high = _iso(math.ceil(_clamp(until)))
-    low_stamp, high_stamp = low.encode("ascii"), high.encode("ascii")
+    for month, path in _month_files(directory):
+        if low[:7] <= month <= high[:7]:
+            yield from _lines_in(path, low.encode("ascii"), high.encode("ascii"))
+
+
+def _lines_in(path: Path, low: bytes, high: bytes) -> list[bytes]:
+    """The lines of the month file ``path`` whose stamp lies from ``low`` to
+    ``high`` (both spelled as rows spell them), unparsed; none when the file
+    cannot be read."""
     start = len(_ROW_PREFIX)
     end = start + _STAMP_LEN
-    for month, path in _month_files(directory):
-        if not low[:7] <= month <= high[:7]:
-            continue
-        try:
-            with open(path, "rb") as handle:
-                found = [
-                    line for line in handle
-                    if line.startswith(_ROW_PREFIX) and low_stamp <= line[start:end] <= high_stamp
-                ]
-        except OSError:
-            _logger.debug("Usage readings: %s not read", path.name, exc_info=True)
-            continue
-        yield from found
+    try:
+        with open(path, "rb") as handle:
+            return [line for line in handle if line.startswith(_ROW_PREFIX) and low <= line[start:end] <= high]
+    except OSError:
+        _logger.debug("Usage readings: %s not read", path.name, exc_info=True)
+        return []
 
 
 def _parse_row(line: bytes) -> Row | None:

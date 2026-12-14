@@ -515,6 +515,118 @@ def test_five_hour_resets_lists_each_account_s_distinct_resets_by_window_start(t
     ) == {alice: [_at("2026-12-01T01:09:59Z"), _at("2026-12-01T01:10:00Z")]}
 
 
+_A, _B = "a1a1a1a1a1a1a1a1", "b2b2b2b2b2b2b2b2"
+# Month files as a reader may find them, line by line: rows a writer
+# appended, lines that are no row (one with a time where a row's stamp
+# stands), a line a crash tore and the writer's next append ended, a last
+# row without its newline, and a reset with a fraction.
+_FIXED_MONTHS = {
+    "2026-10": (
+        f'{{"ts":"2026-10-31T22:00:00Z","tag":"{_A}","acct":1,"h5":10,"h5_reset":"2026-11-01T02:00:00Z",'
+        f'"d7":3,"d7_reset":"2026-11-06T09:00:00Z"}}\n'
+        f'{{"ts":"2026-10-31T23:59:59Z","tag":"{_B}","acct":2,"d7":40,"d7_reset":"2026-11-05T10:00:00Z",'
+        f'"models":{{"Fable":{{"pct":55.5,"reset":"2026-11-05T10:00:00Z"}}}}}}\n'
+    ),
+    "2026-11": (
+        f'{{"ts":"2026-11-01T00:00:00Z","tag":"{_A}","acct":1,"h5":15,"h5_reset":"2026-11-01T02:00:01Z",'
+        f'"prev":"2026-10-31T22:00:00Z"}}\n'
+        "not a row\n"
+        f'{{"tz":"2026-11-01T01:00:00Z","tag":"{_A}","h5":2,"h5_reset":"2026-11-01T06:00:00Z"}}\n'
+        f'{{"ts":"2026-11-01T01:30:00Z","tag":"{_B}","h5":null,"h5_reset":"2026-11-01T05:30:00Z"}}\n'
+        f'{{"ts":"2026-11-01T02:00:00Z","tag":"{_A}","h5":20,"h5_re\n'
+        f'{{"ts":"2026-11-01T03:00:00Z","tag":"{_A}","acct":1,"h5":1,"h5_reset":"2026-11-01T08:00:00Z"}}\n'
+        f'{{"ts":"2026-11-30T23:59:59Z","tag":"{_B}","acct":2,"h5":30,"h5_reset":"2026-12-01T01:00:00Z",'
+        f'"models":{{"Fable":{{"pct":60,"reset":"2026-12-03T10:00:00Z"}},"Opus 4.8":{{"pct":null}}}}}}\n'
+        f'{{"ts":"2026-11-30T23:59:59Z","tag":"{_A}","h5":40,"h5_reset":"2026-12-01T03:59:59Z"}}'
+    ),
+    "2026-12": (
+        f'{{"ts":"2026-12-01T00:00:00Z","tag":"{_A}","acct":3,"h5":45,"h5_reset":"2026-12-01T04:00:00Z","d7":50}}\n'
+        f'{{"ts":"2026-12-01T00:00:00Z","tag":"{_B}","acct":"2","d7":41}}\n'
+        "\n"
+        f'{{"ts":"2026-12-01T06:00:00Z","tag":"{_B}","h5":5,"h5_reset":"2026-12-01T10:59:59.600Z"}}\n'
+    ),
+}
+
+
+def _fixed_history(root) -> None:
+    """Write :data:`_FIXED_MONTHS`, a month that cannot be opened (a
+    folder), and files whose names are no month's, each holding a row."""
+    directory = _dir(root)
+    directory.mkdir(parents=True)
+    for month, text in _FIXED_MONTHS.items():
+        (directory / f"usage-{month}.jsonl").write_bytes(text.encode("ascii"))
+    (directory / "usage-2026-09.jsonl").mkdir()
+    stray = f'{{"ts":"2026-11-15T12:00:00Z","tag":"{_A}","h5":99,"h5_reset":"2026-11-15T16:00:00Z"}}\n'
+    for name in ("usage-2026-13.jsonl", "usage-2026-11.jsonl.tmp", "notes.txt"):
+        (directory / name).write_text(stray, encoding="ascii")
+
+
+def test_the_readers_take_a_fixed_history_line_by_line(tmp_path):
+    """What read_rows and five_hour_resets return from the fixed months:
+    each reads the month files its range reaches, oldest first, and of them
+    the lines stamped in that range, to the second; read_rows parses each
+    such line whole, and five_hour_resets only a whole line's tag and 5-hour
+    reset."""
+    root = tmp_path / "cswap"
+    _fixed_history(root)
+    at = _at
+
+    def row(ts, tag, slot=None, five_hour=None, seven_day=None, scoped=None, prev=None):
+        return usage_readings.Row(at(ts), tag, slot, five_hour, seven_day, scoped or {}, prev and at(prev))
+
+    rows = [
+        row("2026-10-31T22:00:00Z", _A, 1, Window(10.0, at("2026-11-01T02:00:00Z")),
+            Window(3.0, at("2026-11-06T09:00:00Z"))),
+        row("2026-10-31T23:59:59Z", _B, 2, None, Window(40.0, at("2026-11-05T10:00:00Z")),
+            {"Fable": Window(55.5, at("2026-11-05T10:00:00Z"))}),
+        row("2026-11-01T00:00:00Z", _A, 1, Window(15.0, at("2026-11-01T02:00:01Z")),
+            prev="2026-10-31T22:00:00Z"),
+        row("2026-11-01T01:30:00Z", _B, None, Window(None, at("2026-11-01T05:30:00Z"))),
+        row("2026-11-01T03:00:00Z", _A, 1, Window(1.0, at("2026-11-01T08:00:00Z"))),
+        row("2026-11-30T23:59:59Z", _B, 2, Window(30.0, at("2026-12-01T01:00:00Z")), None,
+            {"Fable": Window(60.0, at("2026-12-03T10:00:00Z")), "Opus 4.8": Window(None, None)}),
+        row("2026-11-30T23:59:59Z", _A, None, Window(40.0, at("2026-12-01T03:59:59Z"))),
+        row("2026-12-01T00:00:00Z", _A, 3, Window(45.0, at("2026-12-01T04:00:00Z")), Window(50.0, None)),
+        row("2026-12-01T00:00:00Z", _B, None, None, Window(41.0, None)),
+        row("2026-12-01T06:00:00Z", _B, None, Window(5.0, at("2026-12-01T10:59:59.600Z"))),
+    ]
+    assert usage_readings.read_rows(root, 0, 2e9) == rows
+    # From the last second of one month to the first of the next, both included.
+    assert usage_readings.read_rows(root, at("2026-11-30T23:59:59Z"), at("2026-12-01T00:00:00Z")) == rows[5:9]
+    assert usage_readings.read_rows(root, at("2026-10-31T23:59:59Z"), at("2026-11-01T00:00:00Z")) == rows[1:3]
+    # A range that does not start or end on a whole second.
+    assert usage_readings.read_rows(
+        root, at("2026-11-01T00:00:00Z") + 0.5, at("2026-11-01T03:00:00Z") - 0.5
+    ) == rows[3:4]
+    assert usage_readings.read_rows(
+        root, at("2026-11-01T00:00:00Z") - 0.5, at("2026-11-01T03:00:00Z") + 0.5
+    ) == rows[2:5]
+    # The folder named as a month, and a range between rows.
+    assert usage_readings.read_rows(root, at("2026-09-01T00:00:00Z"), at("2026-09-30T23:59:59Z")) == []
+    assert usage_readings.read_rows(root, at("2026-11-15T00:00:00Z"), at("2026-11-16T00:00:00Z")) == []
+
+    assert usage_readings.five_hour_resets(root, 0, 2e9) == {
+        _A: [at("2026-11-01T02:00:00Z"), at("2026-11-01T02:00:01Z"), at("2026-11-01T08:00:00Z"),
+             at("2026-12-01T04:00:00Z")],
+        _B: [at("2026-11-01T05:30:00Z"), at("2026-12-01T01:00:00Z"), at("2026-12-01T11:00:00Z")],
+    }
+    # A window counts by its start, since included and until not; the rows
+    # read reach five hours past until, into the next month.
+    assert usage_readings.five_hour_resets(
+        root, at("2026-10-31T21:00:00Z"), at("2026-10-31T21:00:01Z")
+    ) == {_A: [at("2026-11-01T02:00:00Z")]}
+    assert usage_readings.five_hour_resets(
+        root, at("2026-10-31T21:00:00Z"), at("2026-10-31T21:00:02Z")
+    ) == {_A: [at("2026-11-01T02:00:00Z"), at("2026-11-01T02:00:01Z")]}
+    assert usage_readings.five_hour_resets(
+        root, at("2026-11-30T20:00:00Z"), at("2026-12-01T06:00:00Z")
+    ) == {_A: [at("2026-12-01T04:00:00Z")], _B: [at("2026-12-01T01:00:00Z")]}
+    assert usage_readings.five_hour_resets(
+        root, at("2026-11-30T20:00:00Z"), at("2026-12-01T06:00:00Z") + 0.5
+    ) == {_A: [at("2026-12-01T04:00:00Z")], _B: [at("2026-12-01T01:00:00Z"), at("2026-12-01T11:00:00Z")]}
+    assert usage_readings.five_hour_resets(root, at("2026-09-01T00:00:00Z"), at("2026-09-30T00:00:00Z")) == {}
+
+
 def test_polling_stays_under_100_kib_a_day(root):
     accounts, interval, days = 15, 300, 2
     passes = days * 86400 // interval
