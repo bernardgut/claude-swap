@@ -60,11 +60,12 @@ window's of each day, the newest first wherever a date fits before the
 next one, and right of the rule the running window's (its time of day for
 a 5-hour window whose bounds stand). A window takes two cells and a
 billing period :data:`BILLING_CELLS`, so its date fits under it, while
-that leaves room for three of them. ``now`` and the percentage follow the
-running window on the first line and ``last`` on the second; while fewer
-than :data:`MIN_TALL_CELLS` cells of windows would fit, the percentage
-alone stays. A row cut to its newest windows shows ``‹`` on its lowest
-line.
+that leaves room for three periods, or for each where there are fewer.
+``now`` and the percentage follow the running window on the first line
+and ``last`` on the second while that leaves the windows
+:data:`MIN_TALL_CELLS` cells, or all the longest row takes; else the
+percentage alone stays. A row cut to its newest windows shows ``‹`` on its
+lowest line.
 """
 
 from __future__ import annotations
