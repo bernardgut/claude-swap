@@ -17837,7 +17837,9 @@ class TestTokenBudgetOrigin:
 
 
 # The modules a run with the token figures off never loads (tokens.show).
-_TOKEN_MODULES = ("claude_swap.tokens", "claude_swap.token_windows", "claude_swap.usage_readings")
+_TOKEN_MODULES = (
+    "claude_swap.tokens", "claude_swap.token_windows", "claude_swap.token_series", "claude_swap.usage_readings"
+)
 
 
 class TestTokenFiguresOff:
