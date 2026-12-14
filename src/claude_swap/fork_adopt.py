@@ -287,18 +287,20 @@ def _readings_due(backup_root: Path) -> bool:
     return not os.path.lexists(state) and (backup_root / "cache" / READINGS_DIRNAME).is_dir()
 
 
-def copy_readings(backup_root: Path) -> None:
+def copy_readings(backup_root: Path) -> bool:
     """Copy A3's month files and state into ``history/`` unless its readings
     state exists there; the caller holds the recorder's lock.
 
     A month file already there is kept, a copy a stopped pass made, and the
-    state is copied last, so a pass that stops partway is completed by the
-    next one. Never raises: a file that cannot be copied is logged and left
-    out, and the recorder writes on.
+    state is copied last, once every month file is there, so a pass that
+    stops partway is completed by the next one. A file that cannot be read
+    is logged and left out. Returns False when a copy could not be written:
+    the pass stops before the state, and the recorder writes nothing in it,
+    since its state would mark the copy done. Never raises.
     """
     try:
         if not _readings_due(backup_root):
-            return
+            return True
         from claude_swap import usage_readings
 
         source = backup_root / "cache" / READINGS_DIRNAME
@@ -307,18 +309,30 @@ def copy_readings(backup_root: Path) -> None:
         make_private_dir(history)
         for name in names:
             if _MONTH_FILE.fullmatch(name) and not os.path.lexists(history / name):
-                _copy(source / name, history / name)
+                if not _copy(source / name, history / name):
+                    return False
         if READINGS_STATE_FILENAME in names:
-            _copy(source / READINGS_STATE_FILENAME, history / usage_readings.STATE_FILENAME)
+            return _copy(source / READINGS_STATE_FILENAME, history / usage_readings.STATE_FILENAME)
+        return True
     except Exception as exc:  # noqa: BLE001 - recording goes on without the copy
         _logger.warning("A3 usage readings not copied: %s", type(exc).__name__)
         _logger.debug("A3 usage readings not copied", exc_info=True)
+        return True
 
 
-def _copy(source: Path, target: Path) -> None:
-    """Copy one file by temp file and rename, readable by this user only.
-    A3 caps a month file near 128 MB, which bounds what is held at once."""
+def _copy(source: Path, target: Path) -> bool:
+    """Copy one file by temp file and rename, readable by this user only;
+    False when the copy cannot be written, True when it is done or the
+    source cannot be read. A3 caps a month file near 128 MB, which bounds
+    what is held at once."""
     try:
-        atomic_write_bytes(target, source.read_bytes())
+        content = source.read_bytes()
+    except OSError as exc:
+        _logger.warning("A3 usage readings file %s not read: %s", source.name, type(exc).__name__)
+        return True
+    try:
+        atomic_write_bytes(target, content)
     except OSError as exc:
         _logger.warning("A3 usage readings file %s not copied: %s", source.name, type(exc).__name__)
+        return False
+    return True

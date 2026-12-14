@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import token_windows, tokens, usage_readings
+from claude_swap import fork_adopt, token_windows, tokens, usage_readings
 from claude_swap.locking import FileLock
 from tests.test_tokens import (
     DAY,
@@ -879,6 +879,79 @@ def test_a_pass_that_stopped_partway_is_completed_and_keeps_its_copies(env):
     (history / NOVEMBER).write_bytes(b"a copy a stopped pass made\n")
     tokens.Ledger(backup, config_dir=config)
     assert (history / NOVEMBER).read_bytes() == b"a copy a stopped pass made\n"
+    assert (history / DECEMBER).read_bytes() == (folder / DECEMBER).read_bytes()
+    assert (history / usage_readings.STATE_FILENAME).read_bytes() == (folder / "state.json").read_bytes()
+
+
+@pytest.mark.parametrize("first", ["a-ledger-load", "a-recorder-pass"])
+def test_a_readings_copy_that_cannot_be_written_stops_before_the_state_and_a_later_pass_completes_it(
+    env, monkeypatch, first
+):
+    # The state marks the copy done, and so does the recorder's own: either
+    # written after a month that failed would leave that month out for good.
+    backup, config, _project = env
+    folder = _a3_readings(backup)
+    history = backup / "history"
+    write = fork_adopt.atomic_write_bytes
+
+    def disk_full(path, data, *args, **kwargs):
+        if pathlib.Path(path).name == NOVEMBER:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, data, *args, **kwargs)
+
+    changed = _reset_reading(T0 + 2 * H, T0 + 60, pct=55.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(fork_adopt, "atomic_write_bytes", disk_full)
+        if first == "a-ledger-load":
+            tokens.Ledger(backup, config_dir=config)
+        else:
+            assert usage_readings.record(backup, [changed], changed.ts) == 0
+    assert not list(history.glob("usage-*"))
+    assert usage_readings.record(backup, [changed], changed.ts) == 1
+    assert (history / NOVEMBER).read_bytes() == (folder / NOVEMBER).read_bytes()
+    rows = (history / DECEMBER).read_bytes().splitlines()
+    assert rows[:-1] == (folder / DECEMBER).read_bytes().splitlines() and json.loads(rows[-1])["h5"] == 55
+
+
+def test_a_readings_file_that_cannot_be_read_is_left_out_and_the_copy_goes_on(env, monkeypatch):
+    # It may never be readable, and the recorder writes nothing until the copy is done.
+    backup, config, _project = env
+    folder = _a3_readings(backup)
+    history = backup / "history"
+    read_bytes = pathlib.Path.read_bytes
+
+    def failing(path):
+        if path == folder / NOVEMBER:
+            raise OSError(errno.EIO, "Input/output error")
+        return read_bytes(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pathlib.Path, "read_bytes", failing)
+        tokens.Ledger(backup, config_dir=config)
+    assert not (history / NOVEMBER).exists()
+    assert (history / DECEMBER).read_bytes() == (folder / DECEMBER).read_bytes()
+    assert (history / usage_readings.STATE_FILENAME).read_bytes() == (folder / "state.json").read_bytes()
+
+
+def test_a_readings_copy_stopped_partway_is_completed_by_the_next_pass_with_the_state_last(env, monkeypatch):
+    # Stopped by Ctrl-C, or killed, after a month file, the pass leaves the
+    # state still to copy, so the next one copies on.
+    backup, config, _project = env
+    folder = _a3_readings(backup)
+    history = backup / "history"
+    write = fork_adopt.atomic_write_bytes
+
+    def stopped(path, data, *args, **kwargs):
+        if pathlib.Path(path).name == DECEMBER:
+            raise KeyboardInterrupt
+        return write(path, data, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fork_adopt, "atomic_write_bytes", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            tokens.Ledger(backup, config_dir=config)
+    assert [path.name for path in history.glob("usage-*")] == [NOVEMBER]
+    tokens.Ledger(backup, config_dir=config)
     assert (history / DECEMBER).read_bytes() == (folder / DECEMBER).read_bytes()
     assert (history / usage_readings.STATE_FILENAME).read_bytes() == (folder / "state.json").read_bytes()
 

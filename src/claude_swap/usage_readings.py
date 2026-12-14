@@ -295,10 +295,12 @@ def _record(backup_root: Path, readings: Iterable[Reading], now: float) -> int:
         _logger.debug("Usage readings: lock busy, the change waits for a later pass")
         return 0
     try:
-        # This machine's readings of the fork build A3 come first (fork_adopt).
+        # This machine's readings of the fork build A3 come first (fork_adopt);
+        # while a copy cannot be written, the pass writes nothing.
         from claude_swap import fork_adopt
 
-        fork_adopt.copy_readings(backup_root)
+        if not fork_adopt.copy_readings(backup_root):
+            return 0
         return _write(directory, pending, now)
     finally:
         lock.release()
