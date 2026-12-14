@@ -304,10 +304,12 @@ class Case:
     the run, ``colour`` turns the styling on, ``terminal`` makes stdout a
     terminal, and ``columns`` is ``COLUMNS``: the width argparse wraps the
     help to and the graph is drawn at, also the terminal's with
-    ``terminal``; None leaves it unset on a stdout of no size. ``palette``
-    is the graph's: ``dark`` and ``light`` by the CLI theme on a terminal
-    of every colour, ``basic`` on one of 16. ``no_color`` sets ``NO_COLOR``
-    and ``FORCE_COLOR`` for the colour detection to read.
+    ``terminal``; None leaves it unset on a stdout of no size. Without
+    ``exported``, ``COLUMNS`` is unset and the terminal alone is
+    ``columns`` wide, as under a shell that does not export it.
+    ``palette`` is the graph's: ``dark`` and ``light`` by the CLI theme on
+    a terminal of every colour, ``basic`` on one of 16. ``no_color`` sets
+    ``NO_COLOR`` and ``FORCE_COLOR`` for the colour detection to read.
     """
 
     golden: str
@@ -319,6 +321,7 @@ class Case:
     terminal: bool = False
     palette: str = "dark"
     no_color: bool = False
+    exported: bool = True
 
 
 def _forms(golden: str, *forms: tuple[str, ...], scenario: str = "fleet", **kw) -> list[Case]:
@@ -403,12 +406,14 @@ CASES = [
     *_forms("graph--weeks2.txt", ("--graph", "--weeks", "2"), ("--weeks", "2", "--graph"), ("--graph", "--we=2"),
             scenario="graph"),
     # A history that begins this hour; one of 400 days at three widths, 100
-    # columns wide by default and on a terminal, and for one account.
+    # columns wide by default and on a terminal, as wide as the terminal
+    # without COLUMNS, and for one account.
     Case("graph--fresh.txt", "graph-fresh", ("--graph",)),
     Case("year.txt", "graph-year", ("--graph",)),
     Case("year.txt", "graph-year", ("--graph",), columns=None),
     Case("year.txt", "graph-year", ("--graph",), terminal=True),
     Case("year--60.txt", "graph-year", ("--graph",), columns=60),
+    Case("year--60.txt", "graph-year", ("--graph",), columns=60, terminal=True, exported=False),
     Case("year--200.txt", "graph-year", ("--graph",), columns=200),
     Case("year--one.txt", "graph-year", ("--graph", "3")),
     # Nothing to draw.
@@ -459,13 +464,15 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     # The program name in the help and errors comes from argv[0]; argparse
     # wraps to COLUMNS.
     monkeypatch.setattr(sys, "argv", ["cswap", "tokens", *case.argv])
-    if case.columns is None:
+    if case.columns is None or not case.exported:
         monkeypatch.delenv("COLUMNS", raising=False)
 
-        def no_size(*_args):
-            raise OSError("not a terminal")
+        def size(*_args):
+            if case.columns is None:
+                raise OSError("not a terminal")
+            return os.terminal_size((case.columns, 24))
 
-        monkeypatch.setattr(os, "get_terminal_size", no_size)
+        monkeypatch.setattr(os, "get_terminal_size", size)
     else:
         monkeypatch.setenv("COLUMNS", str(case.columns))
     capsys.readouterr()
@@ -526,7 +533,7 @@ def _check_golden(case: Case, actual: str, update: bool) -> None:
 
 def _case_id(case: Case) -> str:
     terminal = f"@terminal-{case.columns}" if case.terminal else ""
-    unset = "@no-columns" if case.columns is None else ""
+    unset = "@no-columns" if case.columns is None or not case.exported else ""
     no_color = "@no-color" if case.no_color else ""
     return f"{case.golden}@{case.state}{terminal}{unset}{no_color}:{' '.join(case.argv) or 'no-args'}"
 
