@@ -1268,8 +1268,8 @@ class Ledger:
 
         if cache_name == CACHE_FILENAME:
             # This machine's ledger and readings of the fork build A3, taken
-            # over on the first load (fork_adopt); a load whose takeover
-            # failed neither scans nor saves, so the next one tries again.
+            # over on the first load (fork_adopt); a load that leaves the
+            # takeover to a later one neither scans nor saves.
             from claude_swap import fork_adopt
 
             self._foreign = not fork_adopt.adopt(backup_root, self.cache_path, self.lock_path)

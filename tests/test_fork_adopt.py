@@ -659,6 +659,30 @@ def test_a_held_ledger_lock_leaves_the_takeover_to_a_later_load(env):
     assert len(ledger._requests) == 4
 
 
+def test_a_load_that_found_the_ledger_lock_held_saves_nothing_when_the_holder_built_no_ledger(env):
+    # A holder whose takeover failed or was stopped leaves no ledger file; a
+    # ledger this load built from the transcripts would keep A3's from ever
+    # being taken over.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
+    _put_a3(backup, _a3_ledger(now))
+    (backup / "history").mkdir()
+    held = FileLock(backup / "history" / tokens.LOCK_FILENAME, timeout=0)
+    assert held.acquire()
+    try:
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    finally:
+        held.release()
+    assert not ledger.refresh(ROSTER, force=True)
+    assert not ledger.cache_path.exists()
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.refresh(ROSTER, force=True)
+    # Slot 1 holds A3's history; the request read from the transcript, sent after the switch, is slot 2's.
+    assert [count.sent for count in ledger.span_totals([tokens.Span(ONE, 0.0), tokens.Span(TWO, 0.0)], ROSTER)] == [
+        2416, 3377 + 42]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
 def test_the_ledger_and_readings_taken_over_are_readable_by_this_user_only(env):
     backup, config, _project = env

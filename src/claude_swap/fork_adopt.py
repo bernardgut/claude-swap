@@ -14,7 +14,8 @@ Neither source is written to, so reinstalling A3 finds both as it left
 them. A ledger file that cannot be read as A3's version 4 is renamed aside,
 as A3 renames one (``.unusable-<mtime>``), and one of a later version is
 left alone; the ledger is then built from the transcripts, as without A3's
-file. A load whose takeover fails otherwise neither scans nor saves, so a
+file. A load whose takeover fails otherwise, or that finds the ledger's lock
+held before ``history/tokens.json`` exists, neither scans nor saves, so a
 later load tries again: a ledger built from the transcripts meanwhile would
 keep A3's from ever being taken over.
 
@@ -98,12 +99,13 @@ def adopt(backup_root: Path, cache_path: Path, lock_path: Path) -> bool:
 
     Takes the ledger's lock ``lock_path`` without waiting: a process that
     holds it is scanning or taking over the ledger itself. Never raises; an
-    error is logged. Returns False when taking the ledger over failed, and
-    the caller then neither scans nor saves (module docstring).
+    error is logged. Returns False when A3's ledger may still be taken over
+    by a later load: taking it over failed, or the lock was held and
+    ``cache_path`` does not exist. The caller then neither scans nor saves
+    (module docstring).
     """
-    taken = True
     try:
-        _adopt_ledger(backup_root, cache_path, lock_path)
+        taken = _adopt_ledger(backup_root, cache_path, lock_path)
     except Exception as exc:  # noqa: BLE001 - see docstring
         taken = False
         _logger.warning("A3 token ledger not taken over: %s", type(exc).__name__)
@@ -116,24 +118,25 @@ def adopt(backup_root: Path, cache_path: Path, lock_path: Path) -> bool:
     return taken
 
 
-def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
-    """:func:`adopt`'s ledger part, without its guard."""
+def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> bool:
+    """:func:`adopt`'s ledger part, without its guard; False while the
+    holder of the ledger's lock has built no ledger file."""
     source = backup_root / "cache" / LEDGER_FILENAME
     if os.path.lexists(cache_path) or not os.path.lexists(source):
-        return
+        return True
     # Before the lock, which would create the folder with the umask's mode.
     make_private_dir(cache_path.parent)
     lock = FileLock(lock_path, timeout=0)
     if not lock.acquire(timeout=0):
-        return
+        return os.path.lexists(cache_path)
     try:
         if os.path.lexists(cache_path):
-            return  # built by another process meanwhile
+            return True  # built by another process meanwhile
         try:
             stat = source.stat()
             raw = json.loads(source.read_bytes())
         except FileNotFoundError:
-            return
+            return True
         except (OSError, ValueError, RecursionError):
             raw = None
         from claude_swap import tokens
@@ -144,7 +147,7 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
                 _logger.warning("A3 token ledger of a later version: not taken over, left alone")
             else:
                 _set_aside(source)
-            return
+            return True
         data: dict = {"version": tokens.CACHE_VERSION}
         for key in _CARRIED:
             if key in raw:
@@ -160,6 +163,7 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> None:
             # A dropped entry then moves historyFrom to this save instead.
             _logger.debug("A3 token ledger time not kept: %s", type(exc).__name__)
         _logger.info("A3 token ledger taken over as %s/%s", cache_path.parent.name, cache_path.name)
+        return True
     finally:
         lock.release()
 
