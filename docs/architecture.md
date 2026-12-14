@@ -15,7 +15,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 **Surfaces.** They parse input and render output, and hold no account logic.
 
 - `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status and switch.
-- `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with.
+- `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with. `graph_view.py` draws `cswap tokens --graph` in that palette, the one output fitted to `COLUMNS` also when piped.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.
 - `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier.
 
@@ -54,7 +54,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |
 | What dashboards read | `accounts_snapshot` |
 | `cswap list` and `cswap status` | `list_accounts`, `status` |
-| Token figures beside the usage rows | `token_roster`, `_token_counts`, `token_report` |
+| Token figures beside the usage rows | `token_roster`, `_token_counts`, `token_report`, `token_graph` |
 | Switching | `switch`, `switch_to`, `_classify_outgoing_credential`, `_perform_switch` |
 
 ## State on disk
@@ -92,7 +92,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 
 ### Token figures
 
-With `tokens.show` on, `list_accounts` and `status` call `tokens.start_scan` right after the account list is built: a thread loads the ledger and starts a `tokens.Refresh` thread on it, so the ledger is loaded and the transcripts are read while usage is collected over the network. The refresh stops reading at a deadline counted from the start the CLI passes as `token_budget_from` for `list`, `status` and a switch (`tokens.deadline_for`); a switcher built without one, as the menu bar, the TUI and `cswap auto` hold, starts no scan. The refresh saves where it got to, and the next command continues; `_token_counts` waits for the load and then for the refresh (its docstring says how long), then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`.
+With `tokens.show` on, `list_accounts` and `status` call `tokens.start_scan` right after the account list is built: a thread loads the ledger and starts a `tokens.Refresh` thread on it, so the ledger is loaded and the transcripts are read while usage is collected over the network. The refresh stops reading at a deadline counted from the start the CLI passes as `token_budget_from` for `list`, `status` and a switch (`tokens.deadline_for`); a switcher built without one, as the menu bar, the TUI and `cswap auto` hold, starts no scan. The refresh saves where it got to, and the next command continues; `_token_counts` waits for the load and then for the refresh (its docstring says how long), then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`, and `cswap tokens --graph` through `token_graph`, which keeps part of the budget to sum every window of each account in one pass (`Ledger.history`, `token_series.TokenIndex`).
 
 Every caller passes the ledger a `tokens.Roster` built by `token_roster`: each slot's identity today, the live slot and the stored logins (`_stored_logins`). The ledger replays the logged account changes from it to credit each request to an identity, and credits a `cswap run` session to the identity of the stored login its transcript names.
 
@@ -165,4 +165,4 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 
 Tests cannot write the real account store: `tests/conftest.py` installs a process-wide guard that refuses any write under the real data paths, on top of the per-test temporary home.
 
-`tests/test_display_goldens.py` pins the token figures of list and status byte for byte; its docstring says how to rewrite a golden after a change to the views. `tests/test_graph_goldens.py` pins `cswap tokens` the same way, with goldens and an update variable of its own.
+`tests/test_display_goldens.py` pins the token figures of list and status byte for byte; its docstring says how to rewrite a golden after a change to the views. `tests/test_graph_goldens.py` pins `cswap tokens` and its graph the same way, with goldens and an update variable of its own.

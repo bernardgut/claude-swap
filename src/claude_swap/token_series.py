@@ -67,6 +67,8 @@ from claude_swap.poll_policy import parse_reset_ts
 from claude_swap.tokens import FIVE_HOUR_S, HISTORY_S, Coverage
 
 WEEK_S = pace.WEEKLY_PERIOD_S
+# The most weeks a row reaches back: those the history keeps, and the one running.
+MAX_WEEKS = int(HISTORY_S // WEEK_S) + 1
 # Two weekly rows whose running windows end this close run on one schedule:
 # resets jitter by under a second around their grid (token_windows).
 SAME_SCHEDULE_S = 60.0
