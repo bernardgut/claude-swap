@@ -17905,22 +17905,36 @@ class TestTokenGraph:
         one = switcher.token_graph(["2"], weeks=1).accounts[0].series.seven_day.windows
         assert one == weeks[-2:]
 
-    def test_an_email_two_accounts_share_keeps_its_tag_when_one_is_named(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    @pytest.mark.parametrize("mode, apart, shared", [
+        ("auto", [None, None], ["personal", "Beta"]),
+        ("on", ["personal", "Beta"], ["personal", "Beta"]),
+        ("off", [None, None], [None, None]),
+    ], ids=["auto", "on", "off"])
+    def test_the_org_tag_follows_ui_org_tag_among_every_managed_account(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, mode, apart, shared
     ):
+        # ``apart``: the tags while the two emails differ; ``shared``: once
+        # they are one, which naming one of the accounts does not change.
         now = time.time()
         sample_sequence_data["accounts"]["2"].update(organizationUuid="org-b", organizationName="Beta")
         switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        set_setting(switcher.backup_dir, "ui.orgTag", mode)
+        assert [account.tag for account in switcher.token_graph().accounts] == apart
         data = switcher._get_sequence_data()
         data["accounts"]["2"]["email"] = "test@example.com"
         switcher._write_json(switcher.sequence_file, data)
-        assert [account.tag for account in switcher.token_graph().accounts] == ["personal", "Beta"]
-        assert [account.tag for account in switcher.token_graph(["2"]).accounts] == ["Beta"]
+        assert [account.tag for account in switcher.token_graph().accounts] == shared
+        assert [account.tag for account in switcher.token_graph(["2"]).accounts] == shared[1:]
 
-    def test_no_managed_account_reads_nothing(self, temp_home: Path):
+    def test_no_managed_account_reads_or_writes_anything(self, temp_home: Path):
+        def tree():
+            return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}
+
         switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        before = tree()
         with patch("claude_swap.tokens.ledger_for", side_effect=AssertionError("ledger opened")):
             assert switcher.token_graph() is None
+        assert tree() == before
 
     def test_a_failed_read_gives_no_rows(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
@@ -17944,10 +17958,23 @@ class TestTokenGraph:
     def test_the_read_leaves_time_for_the_sums_by_the_requests_held(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
     ):
-        switcher = self._graph_switcher(temp_home, sample_sequence_data, time.time())
+        now = time.time()
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        # A ledger of 1,000 requests, the transcript's two and 998 more, read
+        # before the command.
+        iso = TestTokenFigures()._iso
+        records = [{"type": "user", "timestamp": iso(now - 2000), "cwd": "/home/x/proj",
+                    "message": {"role": "user", "content": "more"}}]
+        records += [{"type": "assistant", "timestamp": iso(now - 1999 + k), "message": {
+            "id": f"n{k}", "model": "claude-opus-5-5", "content": [],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}} for k in range(998)]
+        project = temp_home / ".claude" / "projects" / "-home-x-proj"
+        (project / "more.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        ledger = tokens.ledger_for(switcher.backup_dir)
+        ledger.refresh(switcher.token_roster(), force=True)
+        assert ledger.request_count() == 1_000
         # The budget counts from a start far enough ahead that no floor applies.
         switcher._token_budget_from = time.monotonic() + 100.0
-        monkeypatch.setattr(tokens.Ledger, "request_count", lambda self: 100_000)
         deadlines = []
         refresh = tokens.Ledger.refresh
 
@@ -17957,7 +17984,11 @@ class TestTokenGraph:
 
         monkeypatch.setattr(tokens.Ledger, "refresh", recorded)
         switcher.token_graph()
-        assert deadlines == [pytest.approx(switcher._token_budget_from + tokens.SCAN_BUDGET_S - 0.3 - 0.3)]
+        # Measured from the start: a tolerance relative to the deadline itself
+        # would grow with the time since the machine started.
+        assert len(deadlines) == 1
+        assert deadlines[0] - switcher._token_budget_from == pytest.approx(
+            tokens.SCAN_BUDGET_S - 0.3 - 1_000 * 3e-6, abs=1e-6)
 
 
 # The modules a run with the token figures off never loads (tokens.show).

@@ -2441,6 +2441,20 @@ def test_old_requests_are_folded_into_hourly_sums_and_the_period_sum_is_unchange
     assert (after.sent, after.received) == (107, 4)
 
 
+def test_the_requests_held_are_those_kept_one_by_one_and_a_load_holds_them(env):
+    # What cswap tokens --graph sizes its read reserve by before it reads:
+    # a folded request does not count, and a response seen twice counts once.
+    backup, config, project = env
+    now = time.time()
+    old, recent = now - 20 * DAY, now - 2 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1"), _reply(old + 2, "m2"),
+                                 _user(recent), _reply(recent + 1, "m3"), _reply(recent + 1, "m3"),
+                                 _reply(recent + 2, "m4")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger._hours and ledger.request_count() == 2
+    assert tokens.Ledger(backup, config_dir=config, clock=_clock(now)).request_count() == 2
+
+
 def test_the_fold_waits_for_a_complete_scan(env, monkeypatch):
     backup, config, project = env
     now = time.time()
