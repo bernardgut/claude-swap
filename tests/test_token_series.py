@@ -158,6 +158,8 @@ class TestWeeklyAnchor:
 
     def test_without_one_the_newest_recorded_reset(self):
         assert token_series.weekly_anchor(None, [RESET - 3 * WEEK + 0.2, RESET - WEEK - 0.4]) == RESET - WEEK
+        # The newest listed first, then an older reset on another schedule.
+        assert token_series.weekly_anchor(None, [RESET - WEEK - 0.4, RESET - 3 * WEEK + 5 * H]) == RESET - WEEK
         assert token_series.weekly_anchor("garbage", [RESET - WEEK]) == RESET - WEEK
         assert token_series.weekly_anchor(None) is None
         assert token_series.weekly_anchor(None, []) is None
@@ -324,13 +326,36 @@ class TestAccountSeries:
         for row in (rows.billing, rows.seven_day, *rows.scoped):
             assert row.windows[0].start <= NOW - 2 * WEEK < row.windows[0].end
         assert len(rows.seven_day.windows) == 3
+        # A since inside the current billing period leaves the periods before it out.
+        rows = _series(_max_reading(), since=NOW - 3 * DAY)
+        periods, _anchor = token_windows.billing_periods(SUBSCRIBED, None, NOW, NOW - 3 * DAY)
+        assert [(w.start, w.end) for w in rows.billing.windows] == periods and len(periods) == 1
+
+    def test_a_since_before_the_history_start_reaches_back_only_to_it(self):
+        rows = _series(_max_reading(), since=NOW - 60 * DAY)
+        for row in (rows.billing, rows.seven_day, *rows.scoped):
+            assert row.windows[0].start <= NOW - 30 * DAY < row.windows[0].end, row.label
 
     def test_the_rows_keep_the_reading_as_read(self):
         rows = _series(_max_reading())
-        assert (rows.seven_day.pct, rows.seven_day.resets_at, rows.seven_day.fetched_at) == (
-            73.0, _iso(RESET + 0.31), NOW - 2 * H)
-        assert (rows.five_hour.pct, rows.scoped[1].pct) == (61.0, 5.0)
-        assert (rows.billing.pct, rows.billing.resets_at, rows.billing.fetched_at) == (None, None, None)
+        assert [(row.label, row.pct, row.resets_at, row.fetched_at) for row in rows.rows()] == [
+            ("billing", None, None, None),
+            ("7d", 73.0, _iso(RESET + 0.31), NOW - 2 * H),
+            ("Fable", 99.0, _iso(RESET + 0.4), NOW - 2 * H),
+            ("Opus 4.8", 5.0, _iso(RESET - 3 * H), NOW - 2 * H),
+            ("5h", 61.0, _iso(_utc(2026, 12, 20, 11, 20) + 0.4), NOW - 2 * H),
+        ]
+        assert [row.pct_now(NOW) for row in rows.rows()] == [None, 73.0, 99.0, 5.0, 61.0]
+
+    def test_a_value_of_another_type_is_not_read(self):
+        usage = _max_reading()
+        usage["seven_day"]["pct"] = True
+        usage["five_hour"]["resets_at"] = int(NOW + H)
+        usage["scoped"] += [{"pct": 3.0, "resets_at": _iso(RESET)}, "junk", {"name": 7, "pct": 3.0}]
+        rows = _series(usage)
+        assert (rows.seven_day.pct, rows.seven_day.resets_at) == (None, _iso(RESET + 0.31))
+        assert (rows.five_hour.pct, rows.five_hour.resets_at, rows.five_hour.windows) == (61.0, None, ())
+        assert [row.label for row in rows.rows()] == ["billing", "7d", "Fable", "Opus 4.8", "5h"]
 
     def test_a_reading_without_a_weekly_window_has_no_7d_row(self):
         usage = _max_reading()
@@ -383,6 +408,26 @@ class TestAccountSeries:
         assert [(w.start, w.end) for w in five.windows] == [(reset - 10 * H, reset - 5 * H), (reset - 5 * H, reset)]
         assert five.windows[0] == Window(reset - 10 * H, reset - 5 * H, 50, 6, 1, 2, True, False, False)
         assert five.rebuild_confirmed and five.now == five.windows[1]
+
+    def test_the_5h_row_starts_at_the_placed_window_that_holds_the_row_s_start(self):
+        placed = [(NOW - DAY - 7 * H, NOW - DAY - 2 * H, 5, 5, 0, 0, False),
+                  (NOW - DAY - 2 * H, NOW - DAY + 3 * H, 9, 9, 0, 0, False)]
+        five = _series(_max_reading(), since=NOW - DAY, five_hour_past=placed).five_hour
+        assert [(w.start, w.end, w.sent) for w in five.windows[:-1]] == [(NOW - DAY - 2 * H, NOW - DAY + 3 * H, 9)]
+
+    def test_a_placed_5h_window_is_complete_by_the_coverage(self):
+        coverage = _coverage(history_from=NOW - 30 * DAY, ingest_from=FOLD, pending_until=NOW - 3 * DAY)
+        placed = [
+            (NOW - 30 * DAY - 2 * H, NOW - 30 * DAY + 3 * H, 5, 5, 0, 0, False),  # starts before the history
+            (NOW - 20 * DAY, NOW - 20 * DAY + 5 * H, 6, 6, 0, 0, False),  # ended by the fold line
+            (NOW - 4 * DAY, NOW - 4 * DAY + 5 * H, 7, 7, 0, 0, False),  # starts before an unread file
+            (NOW - 2 * DAY, NOW - 2 * DAY + 5 * H, 8, 8, 0, 0, False),
+        ]
+        five = _series(_max_reading(), coverage, five_hour_past=placed).five_hour
+        assert [w.sent for w in five.windows[:-1]] == [5, 6, 7, 8]
+        assert [w.complete for w in five.windows] == [False, True, False, True, True]
+        assert [w.complete for w in five.windows] == [
+            token_series.complete(w.start, w.end, coverage) for w in five.windows]
 
     def test_a_rebuilt_window_still_running_is_current_when_the_reading_names_none(self):
         usage = _max_reading()
