@@ -17985,6 +17985,26 @@ class TestTokenGraph:
         switcher.token_graph()
         assert calls == [{switcher.token_roster().tags()["2"]: [pytest.approx(reset, abs=1e-3)]}]
 
+    def test_an_idle_5h_reading_s_row_draws_the_window_requests_opened_since(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        from claude_swap import graph_view
+        from claude_swap.usage_bars import Palette
+
+        now = time.time()
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        switcher = figures._switcher(sample_sequence_data, now)
+        # Read five minutes ago, before the transcript's requests.
+        switcher._usage_store.adopt({"2": ({"five_hour": {"pct": 0.0}}, 300.0)}, {"2": ("account2@example.com", "")})
+        graph = switcher.token_graph()
+        five_hour = graph.accounts[1].series.five_hour
+        [window] = five_hour.windows
+        assert window.current and window.approximate and window.start <= now - 100 < window.end
+        # Rebuilt and not confirmed, it draws right of the rule with no figure.
+        lines = [line.plain for line in graph_view.compact(graph, 100, Palette.DARK)]
+        assert [line.split() for line in lines if line.split()[1:2] == ["5h"]] == [["└", "5h", "│░"]]
+
     @pytest.mark.parametrize("show", [True, False])
     def test_the_graph_says_whether_usage_readings_are_recorded(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, show: bool

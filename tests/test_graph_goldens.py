@@ -697,8 +697,8 @@ def test_each_window_the_list_shows_is_the_same_on_the_graph(scenario, count, te
     billing period and the one before it, while it is on the graph, and
     each running window. A window whose reset has passed (the graph rolls it
     forward) and a 5-hour reading that names no running window (the list
-    counts it from the reading, the graph has only past windows) have no
-    list figure or no graph window to compare.
+    counts it from the reading, the graph rebuilds any window opened since)
+    have no list figure or no graph window to compare.
     """
     sw = _stored(scenario)(temp_home, monkeypatch)
     sentinels = {a.slot for a in scenario().accounts if a.entry is not None and a.entry.sentinel is not None}
