@@ -25,6 +25,11 @@ def _utc(*args) -> float:
     return datetime(*args, tzinfo=timezone.utc).timestamp()
 
 
+def _local(*args) -> float:
+    """A local wall-clock time, so that a test of local days holds in every zone."""
+    return datetime(*args).timestamp()
+
+
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -735,16 +740,13 @@ class TestTall:
         assert _after(measure[3]) == _day(end - WEEK)
 
     def test_the_first_5h_window_of_each_day_carries_its_date(self):
-        windows = tuple(
-            Window(start, start + 5 * H, 1 * M, 0, 0, 0, True, False, False)
-            for start in (_utc(2026, 12, 15, 11, 30), _utc(2026, 12, 15, 12, 30), _utc(2026, 12, 16, 11, 30),
-                          _utc(2026, 12, 16, 12, 30), _utc(2026, 12, 17, 11, 30), _utc(2026, 12, 17, 12, 30),
-                          _utc(2026, 12, 18, 11, 30), _utc(2026, 12, 18, 12, 30))
-        ) + (Window(NOW - H, NOW + 4 * H, 1 * M, 0, 0, 0, True, False, True),)
+        starts = [_local(2026, 12, day, hour, 30) for day in (15, 16, 17, 18) for hour in (11, 12)]
+        windows = tuple(Window(start, start + 5 * H, 1 * M, 0, 0, 0, True, False, False) for start in starts)
+        windows += (Window(NOW - H, NOW + 4 * H, 1 * M, 0, 0, 0, True, False, True),)
         five = Series("5h", windows, 30.0, _iso(NOW + 4 * H), NOW - 60)
         measure = _measure(_tall(_graph(_account(five_hour=five, billing=(5 * M,), billing_incomplete=()))), "5h")
         # Dec 18's date would run into the rule, and Dec 16's into Dec 17's.
-        assert _dates(measure) == f"{_day(_utc(2026, 12, 15, 12)):<8}{_day(_utc(2026, 12, 17, 12)):<8}"
+        assert _dates(measure) == f"{_day(starts[0]):<8}{_day(starts[4]):<8}"
         assert _after(measure[3]) == _clock(NOW - H)
 
     def test_the_rule_carries_the_running_window_s_start_only_while_its_bounds_stand(self):
