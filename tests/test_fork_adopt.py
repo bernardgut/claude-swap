@@ -7,8 +7,10 @@ layout A3 writes. The tests go through ``tokens.Ledger`` and
 """
 
 import dataclasses
+import errno
 import json
 import os
+import pathlib
 import stat
 import sys
 import time
@@ -563,6 +565,45 @@ def test_an_a3_ledger_that_cannot_be_read_is_set_aside_and_the_ledger_built_from
     ledger.refresh(ROSTER, force=True)
     assert [r.sent for r in ledger._requests] == [42]
     assert json.loads(ledger.cache_path.read_bytes())["version"] == tokens.CACHE_VERSION
+
+
+@pytest.mark.parametrize("unreadable", [
+    "an-io-error",
+    pytest.param("no-read-permission", marks=pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0, reason="POSIX file modes, which root reads past")),
+])
+def test_an_a3_ledger_that_cannot_be_opened_stays_and_a_later_load_takes_it_over(env, monkeypatch, caplog, unreadable):
+    # An I/O or permission error says nothing of the content: set aside, the
+    # ledger would be neither taken over nor found by a reinstalled A3.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
+    source = _put_a3(backup, _a3_ledger(now))
+    before = source.read_bytes()
+    with monkeypatch.context() as patch:
+        if unreadable == "an-io-error":
+            read_bytes = pathlib.Path.read_bytes
+
+            def failing(path):
+                if path == source:
+                    raise OSError(errno.EIO, "Input/output error")
+                return read_bytes(path)
+
+            patch.setattr(pathlib.Path, "read_bytes", failing)
+        else:
+            source.chmod(0)
+        try:
+            ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+            assert not ledger.refresh(ROSTER, force=True)
+        finally:
+            source.chmod(0o600)
+    assert source.read_bytes() == before and not list((backup / "cache").glob("*.unusable-*"))
+    assert not ledger.cache_path.exists()
+    assert "A3 token ledger not taken over" in caplog.text
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.refresh(ROSTER, force=True)
+    assert [count.sent for count in ledger.span_totals([tokens.Span(ONE, 0.0), tokens.Span(TWO, 0.0)], ROSTER)] == [
+        2416, 3377 + 42]
 
 
 def test_an_a3_ledger_of_a_later_version_is_left_alone(env, caplog):

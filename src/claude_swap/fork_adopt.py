@@ -11,13 +11,14 @@ comes first, and only while ``history/`` holds no readings state
 (:func:`copy_readings`).
 
 Neither source is written to, so reinstalling A3 finds both as it left
-them. A ledger file that cannot be read as A3's version 4 is renamed aside,
+them. A ledger file whose content is not A3's version 4 is renamed aside,
 as A3 renames one (``.unusable-<mtime>``), and one of a later version is
 left alone; the ledger is then built from the transcripts, as without A3's
-file. A load whose takeover fails otherwise, or that finds the ledger's lock
-held before ``history/tokens.json`` exists, neither scans nor saves, so a
-later load tries again: a ledger built from the transcripts meanwhile would
-keep A3's from ever being taken over.
+file. A load whose takeover fails otherwise, an I/O or permission error
+reading A3's file included, or that finds the ledger's lock held before
+``history/tokens.json`` exists, neither scans nor saves, so a later load
+tries again: a ledger built from the transcripts meanwhile would keep A3's
+from ever being taken over.
 
 What the ledger carries over
 ----------------------------
@@ -132,12 +133,16 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> bool:
     try:
         if os.path.lexists(cache_path):
             return True  # built by another process meanwhile
+        # Another OSError than a missing file says nothing of the content: it
+        # reaches adopt, and the load holds (module docstring).
         try:
             stat = source.stat()
-            raw = json.loads(source.read_bytes())
+            content = source.read_bytes()
         except FileNotFoundError:
             return True
-        except (OSError, ValueError, RecursionError):
+        try:
+            raw = json.loads(content)
+        except (ValueError, RecursionError):
             raw = None
         from claude_swap import tokens
 
@@ -232,7 +237,7 @@ def _take_unsplit(unsplit: object, data: dict, saved_at: float) -> None:
 
 
 def _set_aside(source: Path) -> None:
-    """Rename A3's ledger file that cannot be read as its version 4, as A3
+    """Rename A3's ledger file whose content is not its version 4, as A3
     renames one it cannot read, so nothing tries it again."""
     try:
         stamp = source.stat().st_mtime_ns
