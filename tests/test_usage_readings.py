@@ -305,7 +305,7 @@ def test_a_full_month_takes_no_more_rows(root, monkeypatch, caplog):
 @pytest.mark.parametrize("bad", ["time", "identity"])
 def test_a_reading_that_cannot_be_spelled_costs_only_its_own_row(root, bad):
     if bad == "time":
-        broken = _reading(1e12, _usage())  # past the last year a datetime spells
+        broken = _reading(1e12, _usage())  # past the latest time a row can carry
     else:
         broken = Reading("9", "\ud800@example.com", ORG, _usage(), T0)  # a lone surrogate
     written = usage_readings.record(root, [broken, _reading(T0, _usage())], T0)
@@ -427,6 +427,27 @@ def test_a_torn_last_line_is_skipped_and_the_next_row_starts_on_its_own_line(roo
     assert json.loads(row)["h5"] == 70
     rows = usage_readings.read_rows(root, T0 - 1, T0 + 3600)
     assert [r.five_hour.pct for r in rows] == [61.0, 70.0]
+
+
+# The last second Windows' gmtime spells, 3000-12-31 23:59:59 UTC (Microsoft's _gmtime64 documentation).
+_WINDOWS_LAST_SECOND = 32535215999.0
+
+
+class _GmtimeTo3000(datetime):
+    """A datetime whose fromtimestamp fails past 3000, as on Windows."""
+
+    @classmethod
+    def fromtimestamp(cls, t, tz=None):
+        if t > _WINDOWS_LAST_SECOND:
+            raise OSError(22, "Invalid argument")
+        return super().fromtimestamp(t, tz)
+
+
+def test_rows_are_read_up_to_any_time_where_gmtime_stops_after_3000(root, monkeypatch):
+    monkeypatch.setattr(usage_readings, "datetime", _GmtimeTo3000)
+    assert _record(root, _reading(T0, _usage())) == 1
+    [row] = usage_readings.read_rows(root, 0, float("inf"))
+    assert row.ts == T0
 
 
 def test_read_rows_returns_the_range_oldest_first(tmp_path):

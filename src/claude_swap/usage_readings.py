@@ -128,8 +128,9 @@ LOCK_TIMEOUT_S = 0.5
 MONTH_CAP_BYTES = 128 * 1024 * 1024
 # A failure that repeats on every poll is logged as a warning at most this often.
 _WARN_EVERY_S = 3600.0
-# The last second datetime can spell; a reset past it is treated as absent.
-_MAX_EPOCH = 253402300799.0
+# The last second every platform's gmtime spells, 2999-12-31 23:59:59 UTC (Windows' stops after
+# 3000); a reset past it is treated as absent.
+_MAX_EPOCH = 32503679999.0
 # Every row starts with its stamp, so a reader can skip a line without parsing it.
 _ROW_PREFIX = b'{"ts":"'
 # Length of that stamp, YYYY-MM-DDTHH:MM:SSZ.

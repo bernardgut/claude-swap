@@ -707,8 +707,8 @@ _EVENT_KINDS = frozenset({"switch", "update", "swap", "move", "remove", "addlive
 _HOUR_KEY = re.compile(r"\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3])")
 _NUMBER_TYPES = (int, float)
 _TEXT_OR_NONE = (str, type(None))
-# The last second a datetime spells, 9999-12-31 23:59:59 UTC.
-_MAX_TIME = 253402300799.0
+# The last second every platform's gmtime spells, 2999-12-31 23:59:59 UTC (Windows' stops after 3000).
+_MAX_TIME = 32503679999.0
 
 
 def _is_count_type(value: object) -> bool:
@@ -716,7 +716,7 @@ def _is_count_type(value: object) -> bool:
 
 
 def _is_time(value: object) -> bool:
-    """Whether a stored value is a Unix time a datetime can spell (no NaN)."""
+    """Whether a stored value is a Unix time every platform can spell (no NaN)."""
     return type(value) in _NUMBER_TYPES and 0 <= value <= _MAX_TIME
 
 

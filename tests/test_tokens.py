@@ -3757,3 +3757,21 @@ def test_the_shared_ledger_reads_the_resets_the_recorder_kept(env):
     ledger.refresh(ROSTER, force=True)
     [window] = ledger._windows[ROSTER.tags()["1"]]
     assert (window.start, window.source) == (int(at) - 1000, "observed")
+
+
+class _GmtimeTo3000(datetime):
+    """A datetime whose fromtimestamp fails past 3000-12-31 23:59:59 UTC, as
+    Windows' gmtime does (Microsoft's _gmtime64 documentation)."""
+
+    @classmethod
+    def fromtimestamp(cls, t, tz=None):
+        if t > 32535215999.0:
+            raise OSError(22, "Invalid argument")
+        return super().fromtimestamp(t, tz)
+
+
+def test_every_time_a_ledger_accepts_is_one_every_platform_can_spell(monkeypatch):
+    monkeypatch.setattr(tokens, "datetime", _GmtimeTo3000)
+    assert tokens._is_time(tokens._MAX_TIME)
+    assert tokens._hour_key(tokens._MAX_TIME).startswith("2999-12-31T23")
+    assert not tokens._is_time(32535216000.0)
