@@ -1,13 +1,17 @@
 """The page ``cswap tokens --graph`` draws: each account's tokens per usage window.
 
-Each account gets the header ``cswap list`` draws in its bar layout, without
-the ACTIVE badge (the page shows history, not the live slot), then one row
-per measure of its ``token_series.AccountSeries``: the billing period, the
-weekly window, each per-model window and the 5-hour window. A row without a
-window is not drawn. A row holds one cell per window, oldest first, then a
-``│`` that runs down the page at one column, the running window right of
-it, and the row's ``peak``, ``last`` and ``now`` (``token_series.Series``),
-followed by the stored reading's percentage while its window still runs.
+Each account gets the number, alias, email, organization tag and plan of
+the header ``cswap list`` draws in its bar layout, and the stored reading's
+age while a row shows its percentage and it is older than
+:data:`AGE_SHOWN_S`. The page shows history, not the live slot, so the
+list's markers of the present (ACTIVE, ``(disabled)``) are left out. One
+row per measure of its ``token_series.AccountSeries`` follows: the billing
+period, the weekly window, each per-model window and the 5-hour window. A
+row without a window is not drawn. A row holds one cell per window, oldest
+first, then a ``│`` that runs down the page at one column, the running
+window right of it, and the row's ``peak``, ``last`` and ``now``
+(``token_series.Series``), followed by the stored reading's percentage
+while its window still runs.
 
 Cells
 -----
