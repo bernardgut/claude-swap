@@ -673,13 +673,14 @@ def test_every_golden_belongs_to_a_case():
 
 
 @needs_tzset
-def test_the_graph_of_no_account_writes_nothing(temp_home, frozen, monkeypatch, capsys):
-    """The run ``graph--nobody.txt`` pins leaves the temporary home as it was."""
+@pytest.mark.parametrize("case", [case for case in CASES if case.scenario == "nobody"], ids=_case_id)
+def test_the_graph_of_no_account_writes_nothing(case, temp_home, frozen, monkeypatch, capsys):
+    """Each form of the graph run with no account managed leaves the temporary home as it was."""
     def tree():
         return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}
 
     before = tree()
-    render(_case("graph--nobody.txt"), temp_home, monkeypatch, capsys)
+    render(case, temp_home, monkeypatch, capsys)
     assert tree() == before
 
 
