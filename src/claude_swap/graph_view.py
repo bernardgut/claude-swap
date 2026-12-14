@@ -20,7 +20,8 @@ readings have not confirmed. ``≈`` after a row's label says the row draws
 rebuilt windows. The peak and the scale are the whole row's, so a cell reads
 the same at every width and beside every other account. A figure takes at
 most four characters (:func:`figure`), and ``≥`` marks a running window
-that is not counted in full yet.
+that is not counted in full yet; a running window whose bounds do not
+stand (``Series.confirmed``) has no figure and no percentage.
 
 Widths
 ------
@@ -166,7 +167,7 @@ def _rows(account: GraphAccount, now: float) -> list[_Row]:
             label += " ≈"
         peak, last, running = row.peak, row.last, row.now
         now_text = ""
-        if running is not None and (not running.approximate or row.rebuild_confirmed):
+        if running is not None and row.confirmed(running):
             now_text = ("" if running.complete else "≥") + figure(running.sent)
         rows.append(_Row(
             row, kind, label, tuple(window for window in row.windows if not window.current),

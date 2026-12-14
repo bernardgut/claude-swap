@@ -231,6 +231,13 @@ class TestSeries:
         assert [confirmed.shown(w) for w in windows] == [True, True]
         assert confirmed.peak == confirmed.last == windows[1]
 
+    def test_a_window_stands_unless_rebuilt_and_not_confirmed_whether_or_not_counted_in_full(self):
+        windows = (_window(0, 100), _window(WEEK, 800, approximate=True, current=True),
+                   _window(2 * WEEK, 50, complete=False, current=True))
+        assert [Series("5h", windows).confirmed(w) for w in windows] == [True, False, True]
+        assert [Series("5h", windows, rebuild_confirmed=True).confirmed(w) for w in windows] == [True, True, True]
+        assert not Series("5h", windows).shown(windows[2])
+
     def test_no_window_gives_no_figure(self):
         row = Series("7d", ())
         assert (row.peak, row.last, row.now) == (None, None, None)

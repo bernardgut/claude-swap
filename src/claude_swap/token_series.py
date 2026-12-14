@@ -115,9 +115,15 @@ class Series:
     fetched_at: float | None = None
     rebuild_confirmed: bool = False
 
+    def confirmed(self, window: Window) -> bool:
+        """Whether the bounds of ``window`` stand: it was not rebuilt from
+        requests, or the recorded readings confirm the rebuild
+        (``rebuild_confirmed``). The running window has a figure only then."""
+        return not window.approximate or self.rebuild_confirmed
+
     def shown(self, window: Window) -> bool:
         """Whether ``window`` draws with a height, rather than as not counted in full."""
-        return window.complete and (not window.approximate or self.rebuild_confirmed)
+        return window.complete and self.confirmed(window)
 
     @property
     def now(self) -> Window | None:
