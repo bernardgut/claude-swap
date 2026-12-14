@@ -226,13 +226,15 @@ def _take_unsplit(unsplit: object, data: dict, saved_at: float) -> None:
                 target[key] = {**models, _NO_MODEL: counts}
                 taken.setdefault(tag, {})[key] = cell
         data["hours"] = hours
+    # A time of another shape stays as it is, for the load to forget the
+    # scan state as A3 does.
     newest = tokens.Ledger._after_newest_hour(taken)
     models_from = data.get("modelsFrom")
-    if newest and (models_from is None or tokens._is_number(models_from)):
+    if newest and (models_from is None or tokens._is_time(models_from)):
         data["modelsFrom"] = max(models_from or 0.0, newest)
     history_from = data.get("historyFrom")
     moved = lost or (bool(taken) and history_from is None)
-    if moved and (history_from is None or tokens._is_number(history_from)):
+    if moved and (history_from is None or tokens._is_time(history_from)):
         data["historyFrom"] = max(history_from or 0.0, saved_at)
 
 

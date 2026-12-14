@@ -361,6 +361,28 @@ def test_a_damaged_unsplit_hour_is_left_out_and_moves_the_history_start_to_a3_s_
 
 
 @pytest.mark.parametrize("damage", [
+    lambda raw: raw.update(modelsFrom=-5),
+    lambda raw: raw.update(modelsFrom=float("-inf")),
+    lambda raw: raw.update(modelsFrom="x"),
+    lambda raw: (raw.update(historyFrom=-5), raw["unsplit"][ONE].update({"not-an-hour": [1, 2]})),
+    lambda raw: (raw.update(historyFrom="x"), raw["unsplit"][ONE].update({"not-an-hour": [1, 2]})),
+], ids=["model-start-negative", "model-start-minus-infinity", "model-start-text",
+        "history-start-negative-and-a-damaged-unsplit-hour", "history-start-text-and-a-damaged-unsplit-hour"])
+def test_a_damaged_model_or_history_start_makes_the_load_forget_the_scan_state_as_a3_does(env, damage):
+    # As A3 loads its own file: the fold line is the hour after the newest
+    # hourly sum, and every figure before A3's last save is a lower bound.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now)
+    damage(raw)
+    source = _put_a3(backup, raw)
+    os.utime(source, (now - 3 * H, now - 3 * H))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    saved = source.stat().st_mtime
+    assert ledger.coverage() == tokens.Coverage(None, None, 0, saved, tokens._floor_hour(now - 10 * DAY) + H, saved)
+
+
+@pytest.mark.parametrize("damage", [
     lambda raw, now: raw.update(unsplit=[1]),
     lambda raw, now: raw.update(unsplit=5),
     lambda raw, now: raw.update(hours=[1]),
