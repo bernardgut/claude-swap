@@ -17926,6 +17926,43 @@ class TestTokenGraph:
         assert [account.tag for account in switcher.token_graph().accounts] == shared
         assert [account.tag for account in switcher.token_graph(["2"]).accounts] == shared[1:]
 
+    def test_the_5h_row_draws_the_windows_the_ledger_places_with_their_verdict(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        from claude_swap import token_series, usage_readings
+
+        now = time.time()
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        # Slot 2's newer reading names a running 5-hour window; slot 1's has none.
+        reset = TestTokenFigures()._iso(now + 3 * 3600)
+        switcher._usage_store.adopt(
+            {"2": ({"five_hour": {"pct": 30.0, "resets_at": reset}, "seven_day": {"pct": 40.0}}, 0.0)},
+            {"2": ("account2@example.com", "")},
+        )
+        # The recorded readings begin eight days ago.
+        week = {"seven_day": {"pct": 1.0, "resets_at": TestTokenFigures()._iso(now)}}
+        reading = usage_readings.Reading("1", "test@example.com", "", week, now - 8 * 86400)
+        assert usage_readings.record(switcher.backup_dir, [reading], now) == 1
+        calls = []
+        placed = [(now - 30 * 3600, now - 25 * 3600, 7, 1, 0, 0, True)]
+
+        def five_hour_history(ledger, requests, ends, first_row_at, at):
+            calls.append((requests, ends, first_row_at, at))
+            return {tag: (placed, True) for tag in requests}
+
+        monkeypatch.setattr(tokens.Ledger, "five_hour_history", five_hour_history)
+        graph = switcher.token_graph()
+        tag = switcher.token_roster().tags()["2"]
+        [(requests, ends, first_row_at, at)] = calls
+        assert list(requests) == [tag] and [r.msg_id for r in requests[tag]] == ["m1", "m2"]
+        assert ends == {tag: [pytest.approx(now + 3 * 3600, abs=1e-3)]}
+        assert first_row_at == pytest.approx(now - 8 * 86400, abs=1) and at == graph.now
+        assert graph.accounts[0].series.five_hour is None
+        five_hour = graph.accounts[1].series.five_hour
+        assert five_hour.rebuild_confirmed
+        assert five_hour.windows[0] == token_series.Window(*placed[0][:6], True, True, False)
+        assert five_hour.now.start == pytest.approx(now - 2 * 3600, abs=1)
+
     def test_no_managed_account_reads_or_writes_anything(self, temp_home: Path):
         def tree():
             return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}

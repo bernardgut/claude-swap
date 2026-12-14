@@ -362,11 +362,13 @@ class TestLegend:
 
     def test_before_the_first_full_read_every_undrawn_window_is_not_fully_read(self):
         coverage = Coverage(NOW, NOW, 10, None, 0.0, None)
-        account = _team()
+        # A rebuilt 5-hour window the readings have not confirmed is one of them.
+        account = _team(five_hour=_series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H,
+                                          approximate=(0,)))
         incomplete = replace(account, series=replace(account.series, billing=Series("billing", tuple(
             replace(w, complete=False) for w in account.series.billing.windows))))
         legend = _legend(_page(_graph(incomplete, coverage=coverage)))
-        assert "░ not fully read yet." in legend and "began before" not in legend
+        assert "░ not fully read yet." in legend and "began before" not in legend and "rebuilt" not in legend
 
     def test_the_per_model_start_is_no_cause_for_a_7d_window(self):
         # A 7d window read in part, begun after the history start and before

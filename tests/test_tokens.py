@@ -4038,6 +4038,143 @@ def test_a_first_request_near_the_history_start_opens_no_window(env):
     assert _shape(ledger._windows[ROSTER.tags()["1"]], history) == [(9 * H, 14 * H, "rebuilt", None)]
 
 
+# -- The rebuild check (rebuild_confirmed, Ledger.five_hour_history) -----------
+
+# A day of requests from here, each window's first a few minutes past the
+# ten-minute grid: the floor rule opens their windows at X, 7h, 13h and 20h.
+_SENT = (180, 2 * H, 7 * H + 300, 13 * H + 60, 20 * H + 540)
+_FLOOR_ENDS = (X + 5 * H, X + 12 * H, X + 18 * H, X + 25 * H)
+
+
+def _alone(*sent):
+    """The 5-hour windows requests sent at ``sent`` (from X) open by themselves."""
+    return tokens._five_hour_windows([_row(X + at) for at in sent], [], None, True, float("inf"))
+
+
+def test_rebuilt_windows_are_confirmed_by_three_recorded_resets_each_a_minute_close():
+    rebuilt = _alone(*_SENT)
+    assert [w.start - X for w in rebuilt] == [0, 7 * H, 13 * H, 20 * H]
+    now = X + DAY
+    week = now - 7 * DAY
+    ends = [X + 5 * H + 0.3, X + 12 * H + 60, X + 18 * H - 60]
+    assert tokens.rebuild_confirmed(rebuilt, ends, week, now)
+    # Two checks are too few, readings younger than a week too young, and a
+    # reset 61 s from where its rebuilt window ends fails the account.
+    assert not tokens.rebuild_confirmed(rebuilt, ends[:2], week, now)
+    assert not tokens.rebuild_confirmed(rebuilt, ends, week + 1, now)
+    assert not tokens.rebuild_confirmed(rebuilt, ends, None, now)
+    assert not tokens.rebuild_confirmed(rebuilt, [*ends, X + 25 * H + 61], week, now)
+
+
+def test_a_reset_read_again_or_without_a_rebuilt_window_in_reach_is_no_new_check():
+    rebuilt, now = _alone(*_SENT), X + DAY
+    # The first window read twice a second apart, and a window none of the
+    # rebuilt ones overlaps.
+    ends = [X + 5 * H, X + 5 * H + 1, X + 12 * H, X + 31 * H]
+    assert not tokens.rebuild_confirmed(rebuilt, ends, now - 7 * DAY, now)
+    assert tokens.rebuild_confirmed(rebuilt, [*ends, X + 18 * H], now - 7 * DAY, now)
+
+
+@pytest.mark.parametrize("world", ["round-up", "elsewhere", "misattributed"])
+def test_a_rebuild_the_recorded_resets_disagree_with_is_not_confirmed(world):
+    now = X + DAY
+    if world == "round-up":
+        # The server opens a window at the next ten minutes, not the last.
+        rebuilt, ends = _alone(*_SENT), [end + 600 for end in _FLOOR_ENDS]
+    elif world == "elsewhere":
+        # Use this computer never saw opened the second window 20 minutes early.
+        rebuilt, ends = _alone(*_SENT), [_FLOOR_ENDS[0], _FLOOR_ENDS[1] - 1200, *_FLOOR_ENDS[2:]]
+    else:
+        # A request credited here two hours before a window, which another account paid for.
+        rebuilt, ends = _alone(-2 * H, *_SENT), _FLOOR_ENDS
+    assert tokens.rebuild_confirmed(_alone(*_SENT), _FLOOR_ENDS, now - 7 * DAY, now)
+    assert not tokens.rebuild_confirmed(rebuilt, ends, now - 7 * DAY, now)
+
+
+def test_the_5h_history_is_what_the_next_folds_store(env):
+    # 300 seeded requests (about 90 kB) over four weeks on two accounts, and
+    # recorded resets of windows that open on the grid, early, or with no
+    # request from here: the windows at X are those a fold nine days on stores.
+    backup, config, project = env
+    rng = random.Random(23)
+    _log_switches(backup, (X - 25 * DAY, "1", "2"), (X - 12 * DAY, "2", "1"), (X - 4 * DAY, "1", "2"))
+    records = []
+    for i, at in enumerate(sorted(X - 28 * DAY + rng.randrange(28 * DAY) for _ in range(300))):
+        model = rng.choice(["claude-opus-5-5", "claude-fable-5-1"])
+        records += [_user(at), _reply(at + 1, f"m{i}", inp=1 + i, cache_read=2 * i, cache_write=i % 7, model=model)]
+    assert sum(len(json.dumps(record)) for record in records) < 200_000
+    _write(project / "s.jsonl", records)
+    os.utime(project / "s.jsonl", (X - 60, X - 60))
+    tags = [ROSTER.tags()["1"], ROSTER.tags()["2"]]
+    recorded = {tag: [X - 28 * DAY + rng.randrange(28 * DAY) // 600 * 600 + 5 * H + rng.random() for _ in range(40)]
+                for tag in tags}
+
+    def resets(since, until):
+        return {tag: [end for end in ends if since <= round(end) - 5 * H < until] for tag, ends in recorded.items()}
+
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(float(X)), five_hour_resets=resets)
+    ledger.refresh(ROSTER, force=True)
+    requests = {tag: rows for tag, (rows, _cells) in ledger.history(ROSTER, tags).items()}
+    placed = ledger.five_hour_history(requests, {}, None, float(X))
+    later = tokens.Ledger(backup, config_dir=config, clock=_clock(float(X + 9 * DAY)), five_hour_resets=resets)
+    later.refresh(ROSTER, force=True)
+    assert later.coverage().ingest_from > X
+    for tag in tags:
+        windows = later._windows[tag]
+        assert placed[tag] == ([tokens._window_sums(window) for window in windows], False)
+        assert {window.source for window in windows} == {"observed", "rebuilt"}
+        assert 0 < len(ledger._windows[tag]) < len(windows)
+
+
+def test_the_5h_history_confirms_a_rebuild_the_recorded_resets_agree_with(env):
+    backup, config, project = env
+    now = float(X + DAY)
+    _write(project / "s.jsonl", [
+        record for at in _SENT for record in (
+            _user(X + at), _reply(X + at + 1, f"m{at}", cache_read=100, cache_write=1000))])
+    one = ROSTER.tags()["1"]
+    # The recorder read the first two windows; the reading names the running one.
+    recorded = {one: [X + 5 * H + 0.3, X + 12 * H]}
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
+                           five_hour_resets=lambda since, until: recorded)
+    ledger.refresh(ROSTER, force=True)
+    rows = ledger.history(ROSTER, [one])[one][0]
+    week = now - 7 * DAY
+    windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, week, now)[one]
+    assert [(w[0] - X, w[1] - X, w[6]) for w in windows] == [
+        (0, 5 * H, False), (7 * H, 12 * H, False), (13 * H, 18 * H, True), (20 * H, 25 * H, False)]
+    # One request in the rebuilt window: sent is input and both cache counts.
+    assert windows[2][2:6] == (1110, 5, 100, 1000)
+    assert confirmed
+    # Readings younger than a week, or two checks without the reading's reset.
+    assert not ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, week + 1, now)[one][1]
+    assert not ledger.five_hour_history({one: rows}, {}, week, now)[one][1]
+    # A recorded window 20 minutes before the rebuild's: placed as recorded, and the rebuild fails.
+    recorded[one] = [X + 5 * H, X + 12 * H - 1200]
+    windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, week, now)[one]
+    assert (windows[1][0] - X, windows[1][6], confirmed) == (7 * H - 1200, False, False)
+    assert ledger.five_hour_history({ROSTER.tags()["2"]: []}, {}, week, now) == {ROSTER.tags()["2"]: ([], False)}
+
+
+def test_the_5h_history_rebuilds_every_window_while_the_resets_are_unreadable(env, caplog):
+    backup, config, project = env
+    now = float(X + DAY)
+    _write(project / "s.jsonl", [record for at in _SENT for record in (_user(X + at), _reply(X + at + 1, f"m{at}"))])
+    one = ROSTER.tags()["1"]
+
+    def broken(since, until):
+        raise OSError("unreadable")
+
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now), five_hour_resets=broken)
+    ledger.refresh(ROSTER, force=True)
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    rows = ledger.history(ROSTER, [one])[one][0]
+    windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, now - 8 * DAY, now)[one]
+    assert [w[6] for w in windows] == [True, True, True, False] and not confirmed
+    assert "recorded 5-hour resets unreadable" in caplog.text
+
+
 
 def test_a_removed_account_s_requests_and_readings_keep_separate_tags(env):
     # The removal line names only the email, so the ledger cannot tell which

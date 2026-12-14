@@ -217,6 +217,15 @@ again is credited by its email alone (``removed:``), while its recorded
 readings keep its whole identity, so its observed windows hold none of its
 requests.
 
+A view reads the windows opened since the last fold as the next folds
+would store them (:meth:`Ledger.five_hour_history`). The floor rule rests on
+the one window above, so a view draws an account's rebuilt windows only
+once its recorded readings confirm the rule for it
+(:func:`rebuild_confirmed`): its requests kept one by one, rebuilt into
+windows without the readings, end within a minute of each recorded reset
+they reach, at least three times, and the readings go back a week. The
+check is made anew on each call and nothing of it is stored.
+
 Reading within a time budget
 ----------------------------
 A first read of a month of transcripts takes far longer than a command may
@@ -248,7 +257,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from operator import attrgetter, itemgetter
@@ -346,6 +355,11 @@ _HOUR_S = 3600
 # docstring, "Past 5-hour windows").
 FIVE_HOUR_S = 5 * 3600
 _WINDOW_GRID_S = 600
+# The rebuild check (rebuild_confirmed): how close a rebuilt window ends to a
+# recorded reset, how far back the readings reach, and the fewest resets checked.
+REBUILD_MATCH_S = 60.0
+REBUILD_RECORDED_S = 7 * 86400.0
+REBUILD_MIN_CHECKS = 3
 
 # A log line's prefix as logging_config stamps it: local time, no zone.
 _STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) - \w+ - "
@@ -1002,6 +1016,55 @@ def _five_hour_windows(
             _add_request(current.models, request)
         prev = ts
     return [window for window in out if window.start < until]
+
+
+def rebuild_confirmed(
+    rebuilt: Sequence[_Window], ends: Iterable[object], first_row_at: float | None, now: float
+) -> bool:
+    """Whether an account's recorded readings confirm the 5-hour windows its
+    requests open by themselves (module docstring, "Past 5-hour windows").
+
+    ``rebuilt`` are those windows, oldest first, ``ends`` the resets its
+    recorded readings give, and ``first_row_at`` when the recorded readings
+    begin. Each reset whose window one of ``rebuilt`` overlaps is a check,
+    passed when one of them ends within :data:`REBUILD_MATCH_S` of it; a
+    reset that close to the one checked before is that one read again. The
+    rebuild is confirmed when the readings reach back
+    :data:`REBUILD_RECORDED_S` before ``now``, at least
+    :data:`REBUILD_MIN_CHECKS` checks were made and each one passed. Use of
+    the account that this computer never saw, or a request credited to it
+    that another account paid for, opens a window the rebuild misplaces, so
+    such an account stays unconfirmed.
+    """
+    if first_row_at is None or first_row_at > now - REBUILD_RECORDED_S:
+        return False
+    starts = [window.start for window in rebuilt]
+    resets = sorted({float(round(end)) for end in ends if _is_number(end) and math.isfinite(end)})
+    checked: float | None = None
+    checks = 0
+    for end in resets:
+        if checked is not None and end - checked <= REBUILD_MATCH_S:
+            continue  # the reset checked before, read again
+        i = bisect.bisect_left(starts, end)
+        near = [window for window in rebuilt[max(0, i - 2):i] if window.end > end - FIVE_HOUR_S]
+        if not near:
+            continue  # no request from here in its window
+        checked = end
+        checks += 1
+        if min(abs(window.end - end) for window in near) > REBUILD_MATCH_S:
+            return False
+    return checks >= REBUILD_MIN_CHECKS
+
+
+def _window_sums(window: _Window) -> tuple[int, int, int, int, int, int, bool]:
+    """``(start, end, sent, received, cache read, cache write, rebuilt)`` of
+    a 5-hour window, as ``token_series.account_series`` takes it."""
+    counts = window.models.values()
+    read = sum(count[1] for count in counts)
+    write = sum(count[2] for count in counts)
+    sent = sum(count[0] for count in counts) + read + write
+    received = sum(count[3] for count in counts)
+    return window.start, window.end, sent, received, read, write, window.source == "rebuilt"
 
 
 def _file_key(path: Path) -> str:
@@ -2435,6 +2498,46 @@ class Ledger:
             ]
             cells.sort(key=itemgetter(0))
             out[tag] = (sorted(requests[tag], key=attrgetter("sent_ts")), cells)
+        return out
+
+    def five_hour_history(
+        self,
+        requests: Mapping[str, Sequence[_Request]],
+        ends: Mapping[str, Sequence[float]],
+        first_row_at: float | None,
+        now: float,
+    ) -> dict[str, tuple[list[tuple[int, int, int, int, int, int, bool]], bool]]:
+        """Each tag's 5-hour windows up to ``now``, and whether its rebuilt
+        ones are confirmed (module docstring, "Past 5-hour windows").
+
+        ``requests`` holds each tag's raw requests, as :meth:`history`
+        credits them; ``ends`` the resets to place besides those the
+        recorded readings give, such as a stored usage reading's; and
+        ``first_row_at`` when the recorded readings begin. Per tag: its
+        stored windows, then those the next folds would store, oldest
+        first, each ``(start, end, sent, received, cache read, cache write,
+        rebuilt)``; and :func:`rebuild_confirmed` over the windows its raw
+        requests open by themselves, checked against the same resets.
+        """
+        recorded: dict = {}
+        if self._five_hour_resets is not None:
+            try:
+                recorded = _dict_or_empty(self._five_hour_resets(self._ingest_from, now))
+            except Exception as e:  # noqa: BLE001 - recorded readings only refine the rebuild
+                _logger.debug("recorded 5-hour resets unreadable: %s", type(e).__name__)
+        # The rebuild needs a second pass only where it can be confirmed.
+        check = first_row_at is not None and first_row_at <= now - REBUILD_RECORDED_S
+        out = {}
+        for tag, rows in requests.items():
+            resets = recorded.get(tag)
+            resets = [*(resets if isinstance(resets, list) else []), *ends.get(tag, ())]
+            windows = (self._windows.get(tag) or []) + self._windows_after_stored(
+                tag, rows, resets, math.inf, math.inf
+            )
+            confirmed = check and rebuild_confirmed(
+                self._windows_after_stored(tag, rows, (), math.inf, math.inf), resets, first_row_at, now
+            )
+            out[tag] = ([_window_sums(window) for window in windows], confirmed)
         return out
 
     def prompts(self, since: float = 0.0, roster: Roster | None = None) -> list[Prompt]:
