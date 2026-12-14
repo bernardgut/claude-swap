@@ -4068,11 +4068,46 @@ def test_rebuilt_windows_are_confirmed_by_three_recorded_resets_each_a_minute_cl
 
 def test_a_reset_read_again_or_without_a_rebuilt_window_in_reach_is_no_new_check():
     rebuilt, now = _alone(*_SENT), X + DAY
-    # The first window read twice a second apart, and a window none of the
-    # rebuilt ones overlaps.
-    ends = [X + 5 * H, X + 5 * H + 1, X + 12 * H, X + 31 * H]
+    # The first window read twice a second apart, a window none of the
+    # rebuilt ones overlaps, and one that starts where the last rebuilt one ends.
+    ends = [X + 5 * H, X + 5 * H + 1, X + 12 * H, X + 30 * H, X + 31 * H]
     assert not tokens.rebuild_confirmed(rebuilt, ends, now - 7 * DAY, now)
     assert tokens.rebuild_confirmed(rebuilt, [*ends, X + 18 * H], now - 7 * DAY, now)
+    # Read again a minute later, the first window is still one check.
+    assert not tokens.rebuild_confirmed(rebuilt, [X + 5 * H, X + 5 * H + 60, X + 12 * H], now - 7 * DAY, now)
+
+
+def test_a_chain_of_rebuilt_windows_is_confirmed_by_resets_read_a_second_off_their_ends():
+    # Use without a pause: each window opens where the one before it reset,
+    # so each reset has two rebuilt windows within reach.
+    rebuilt, now = _alone(180, 5 * H + 30, 10 * H + 30, 15 * H + 30), X + DAY
+    assert [w.start - X for w in rebuilt] == [0, 5 * H, 10 * H, 15 * H]
+    late = [X + 5 * H + 0.6, X + 10 * H + 0.6, X + 15 * H + 0.6]
+    early = [X + 10 * H - 1, X + 15 * H - 1, X + 20 * H - 1]
+    for ends in (late, early):
+        assert tokens.rebuild_confirmed(rebuilt, ends, now - 7 * DAY, now), ends
+
+
+@pytest.mark.parametrize("offset", [0.6, -1.0], ids=["read-late", "read-early"])
+def test_a_window_of_use_elsewhere_that_meets_a_rebuilt_one_by_its_jitter_is_no_check(offset):
+    # Another computer used the account from 18h to 23h, between windows of
+    # this computer's own. Read a second off the grid, its window meets the
+    # rebuilt window after it, or the one before it, by that second.
+    rebuilt, now = _alone(180, 7 * H + 60, 13 * H + 60, 23 * H + 60), X + 2 * DAY
+    ends = [X + 5 * H, X + 12 * H, X + 18 * H, X + 23 * H + offset]
+    assert tokens.rebuild_confirmed(rebuilt, ends, now - 7 * DAY, now)
+
+
+def test_a_reset_is_in_reach_of_a_rebuilt_window_that_overlaps_its_window_by_more_than_a_minute():
+    rebuilt, now = _alone(180, 12 * H + 60, 24 * H + 60, 36 * H + 60), X + 3 * DAY
+    passing = [X + 5 * H, X + 17 * H, X + 29 * H]
+    assert tokens.rebuild_confirmed(rebuilt, passing, now - 7 * DAY, now)
+    # Resets whose windows overlap the start of the window at 36h, or the end
+    # of the one at 24h, by a minute or by a minute and a second. Each ends
+    # hours from the end of that window, so one in reach fails the account.
+    for end, in_reach in ((X + 36 * H + 60, False), (X + 36 * H + 61, True),
+                          (X + 34 * H - 60, False), (X + 34 * H - 61, True)):
+        assert tokens.rebuild_confirmed(rebuilt, [*passing, end], now - 7 * DAY, now) is not in_reach, end
 
 
 @pytest.mark.parametrize("world", ["round-up", "elsewhere", "misattributed"])

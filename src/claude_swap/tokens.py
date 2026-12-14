@@ -356,7 +356,8 @@ _HOUR_S = 3600
 FIVE_HOUR_S = 5 * 3600
 _WINDOW_GRID_S = 600
 # The rebuild check (rebuild_confirmed): how close a rebuilt window ends to a
-# recorded reset, how far back the readings reach, and the fewest resets checked.
+# recorded reset, which is also the overlap with the reset's window it must
+# exceed; how far back the readings reach; and the fewest resets checked.
 REBUILD_MATCH_S = 60.0
 REBUILD_RECORDED_S = 7 * 86400.0
 REBUILD_MIN_CHECKS = 3
@@ -1026,15 +1027,16 @@ def rebuild_confirmed(
 
     ``rebuilt`` are those windows, oldest first, ``ends`` the resets its
     recorded readings give, and ``first_row_at`` when the recorded readings
-    begin. Each reset whose window one of ``rebuilt`` overlaps is a check,
-    passed when one of them ends within :data:`REBUILD_MATCH_S` of it; a
-    reset that close to the one checked before is that one read again. The
-    rebuild is confirmed when the readings reach back
-    :data:`REBUILD_RECORDED_S` before ``now``, at least
-    :data:`REBUILD_MIN_CHECKS` checks were made and each one passed. Use of
-    the account that this computer never saw, or a request credited to it
-    that another account paid for, opens a window the rebuild misplaces, so
-    such an account stays unconfirmed.
+    begin. Each reset whose window one of ``rebuilt`` overlaps by more than
+    :data:`REBUILD_MATCH_S` is a check, passed when one of them ends within
+    :data:`REBUILD_MATCH_S` of it. Windows open on a ten-minute grid, so a
+    shorter overlap comes from a reset read a second off it. A reset that
+    close to the one checked before is that one read again. The rebuild is
+    confirmed when the readings reach back :data:`REBUILD_RECORDED_S` before
+    ``now``, at least :data:`REBUILD_MIN_CHECKS` checks were made and each
+    one passed. Use of the account that this computer never saw, or a
+    request credited to it that another account paid for, moves a rebuilt
+    window, which fails its check when a recorded reset covers it.
     """
     if first_row_at is None or first_row_at > now - REBUILD_RECORDED_S:
         return False
@@ -1046,7 +1048,10 @@ def rebuild_confirmed(
         if checked is not None and end - checked <= REBUILD_MATCH_S:
             continue  # the reset checked before, read again
         i = bisect.bisect_left(starts, end)
-        near = [window for window in rebuilt[max(0, i - 2):i] if window.end > end - FIVE_HOUR_S]
+        near = [
+            window for window in rebuilt[max(0, i - 2):i]
+            if window.start < end - REBUILD_MATCH_S and window.end > end - FIVE_HOUR_S + REBUILD_MATCH_S
+        ]
         if not near:
             continue  # no request from here in its window
         checked = end
