@@ -101,6 +101,9 @@ class TestComplete:
         (_coverage(models_from=NOW - 20 * DAY), NOW - 20 * DAY, NOW - 13 * DAY, "fable", True),
         (_coverage(models_from=NOW - 20 * DAY), NOW - 21 * DAY, NOW - 14 * DAY, None, True),
         (_coverage(models_from=NOW - 2 * DAY), NOW - 7 * DAY, NOW, "fable", True),
+        # From the fold line on every request is kept with its model.
+        (_coverage(models_from=NOW - 2 * DAY), FOLD, NOW, "fable", True),
+        (_coverage(models_from=NOW - 2 * DAY), FOLD - 1, NOW, "fable", False),
         # An unread file written at pending_until.
         (_coverage(pending_until=NOW - 3 * DAY), NOW - 2 * DAY, NOW, None, True),
         (_coverage(pending_until=NOW - 3 * DAY), NOW - 4 * DAY, NOW, None, False),
@@ -112,7 +115,8 @@ class TestComplete:
         (_coverage(pending_until=NOW, models_from=NOW - 20 * DAY), NOW - 21 * DAY, NOW - 14 * DAY, "fable", False),
     ], ids=["never-scanned", "no-history-start", "before-the-history", "at-the-history-start",
             "model-before-its-start", "model-at-its-start", "all-models-before-the-model-start",
-            "model-after-the-fold-line", "after-an-unread-file", "before-an-unread-file",
+            "model-after-the-fold-line", "model-at-the-fold-line", "model-just-before-the-fold-line",
+            "after-an-unread-file", "before-an-unread-file",
             "unread-file-window-across-the-line", "unread-file-window-before-the-line",
             "cut-walk-window-past-the-line", "cut-walk-window-before-the-line", "cut-walk-model-before-its-start"])
     def test_a_window_is_complete_once_nothing_unread_can_add_to_it(self, coverage, start, end, fragment, done):
@@ -125,12 +129,15 @@ class TestComplete:
         (_coverage(models_from=NOW - 20 * DAY), NOW - 21 * DAY, False, False),
         (_coverage(models_from=NOW - 20 * DAY), NOW - 21 * DAY, True, True),
         (_coverage(models_from=NOW - 20 * DAY), NOW - 20 * DAY, True, False),
-        # After the fold line every request is kept with its model.
+        # From the fold line on every request is kept with its model.
         (_coverage(models_from=NOW - 2 * DAY), NOW - 7 * DAY, True, False),
+        (_coverage(models_from=NOW - 2 * DAY), FOLD, True, False),
+        (_coverage(models_from=NOW - 2 * DAY), FOLD - 1, True, True),
         # Unread files make a window incomplete, not early.
         (_coverage(pending_until=NOW), NOW - 2 * DAY, False, False),
     ], ids=["no-history-start", "before-the-history", "at-the-history-start", "all-models-before-the-model-start",
-            "model-before-its-start", "model-at-its-start", "model-after-the-fold-line", "unread-files"])
+            "model-before-its-start", "model-at-its-start", "model-after-the-fold-line", "model-at-the-fold-line",
+            "model-just-before-the-fold-line", "unread-files"])
     def test_a_window_began_before_its_history_where_complete_says_so(self, coverage, start, per_model, before):
         assert token_series.before_history(start, coverage, per_model) is before
         if coverage.scanned_at is not None and before:
