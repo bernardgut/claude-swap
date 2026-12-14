@@ -13,10 +13,10 @@ from 40 to 200 columns, with colour in each palette and turned off by
 none, 20 and 400 days, while the read is complete, still reading, failed or
 without transcripts, with no account at all, and with past 5-hour windows
 rebuilt from requests that the recorded readings confirm for one account
-and not for another; and the graph's ``--json`` in most of those states.
-The clocks and the time zone are those of
-``tests/test_display_goldens.py``, whose builder writes the scenarios; the
-goldens and their update variable are this module's own.
+and not for another; and the graph's ``--json``, and ``--tall`` for one
+account, in most of those states. The clocks and the time zone are those
+of ``tests/test_display_goldens.py``, whose builder writes the scenarios;
+the goldens and their update variable are this module's own.
 
 A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible,
 and writes each ESC byte as the four characters ``\\x1b``. A ``.json``
@@ -480,14 +480,16 @@ CASES = [
     Case("graph--empty.txt", "graph", ("--graph",), state="empty"),
     Case("graph--nobody.txt", "nobody", ("--graph",)),
     # The graph's every window as JSON: over the whole history, from what the
-    # ledger kept once projects/ is gone, with colour asked for on a terminal;
-    # for one account over the last two weeks and during a cut read; with past
-    # 5-hour windows rebuilt from requests, after a failed read, and with
-    # nothing to draw: no transcripts and no ledger, or no account.
+    # ledger kept once projects/ is gone, with colour asked for on a terminal,
+    # and on one 40 columns wide; for one account over the last two weeks and
+    # during a cut read; with past 5-hour windows rebuilt from requests, after
+    # a failed read, and with nothing to draw: no transcripts and no ledger, or
+    # no account.
     *_forms("graph.json", ("--graph", "--json"), ("--json", "--graph"), ("--g", "--j"),
             ("--graph", "--weeks", "1000", "--json"), scenario="graph"),
     Case("graph.json", "graph", ("--graph", "--json"), state="kept"),
     Case("graph.json", "graph", ("--graph", "--json"), colour=True, terminal=True),
+    Case("graph.json", "graph", ("--graph", "--json"), columns=40, terminal=True),
     *_forms("graph--one--weeks2.json", ("--graph", "1", "--weeks", "2", "--json"),
             ("--json", "--we=2", "--graph", "max@example.com"), scenario="graph"),
     Case("graph--one--reading.json", "graph", ("--graph", "1", "--json"), state="reading"),
@@ -518,6 +520,15 @@ CASES = [
     Case("tall--gate.txt", "graph-gate", ("--graph", "1", "--tall")),
     Case("tall--gate--2.txt", "graph-gate", ("--graph", "2", "--tall")),
     Case("tall--alone.txt", "busy", ("--graph", "--tall")),
+    # --tall over the last two weeks, and as --graph where there is nothing
+    # to draw: after a failed read, without transcripts or a ledger, and
+    # with no account.
+    *_forms("tall--weeks2.txt", ("--graph", "1", "--tall", "--weeks", "2"),
+            ("--weeks", "2", "--t", "--graph", "max@example.com"), scenario="graph"),
+    Case("tall.txt", "graph", ("--graph", "1", "--tall", "--weeks", "1000")),
+    Case("graph--failed.txt", "graph", ("--graph", "1", "--tall"), state="failed"),
+    Case("graph--empty.txt", "graph", ("--graph", "1", "--tall"), state="empty"),
+    Case("graph--nobody.txt", "nobody", ("--graph", "--tall")),
 ]
 
 
