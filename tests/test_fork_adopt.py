@@ -258,6 +258,21 @@ def test_a3_s_ledger_taken_over_gives_the_same_sums_totals_coverage_and_windows(
     assert reloaded.coverage() == ledger.coverage()
 
 
+def test_a3_s_ledger_saved_mid_read_is_taken_over_with_what_it_had_not_read(env):
+    # Until the transcripts are read again, a figure that starts before the
+    # newest transcript A3 had not read stays a lower bound, as in A3.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now) | {"pendingUntil": now - 2 * H, "pendingBytes": 1234}
+    _put_a3(backup, raw)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert (ledger.coverage().pending_until, ledger.coverage().pending_bytes) == (now - 2 * H, 1234)
+    spans = _spans(raw, now)
+    assert ledger.span_totals(spans, ROSTER) == _a3_counts(raw, spans, ROSTER)
+    [before, after] = ledger.span_totals([tokens.Span(ONE, now - 3 * H), tokens.Span(ONE, now - H)], ROSTER)
+    assert not before.complete and after.complete == (sys.platform != "win32")
+
+
 def test_a3_s_unsplit_hours_become_cells_of_no_model_and_the_ledger_keeps_no_unsplit_hours(env):
     # Sent as input and received as output: every total over all models
     # stays A3's, while the cache split of those hours is unknown.
@@ -606,7 +621,9 @@ def test_a_ledger_taken_over_reads_every_transcript_again_within_budget_and_coun
     json.dumps({"version": 3, "events": [], "hours": {}}).encode(),
     json.dumps({"version": "4", "requests": []}).encode(),
     json.dumps({"requests": []}).encode(),
-], ids=["not-json", "cut-short", "a-list", "version-3", "version-as-text", "no-version"])
+    b"[" * 100_000 + b"]" * 100_000,
+], ids=["not-json", "cut-short", "a-list", "version-3", "version-as-text", "no-version",
+        "nested-past-the-recursion-limit"])
 def test_an_a3_ledger_that_cannot_be_read_is_set_aside_and_the_ledger_built_from_the_transcripts(
     env, content, caplog
 ):
@@ -781,12 +798,41 @@ def test_a_load_that_found_the_ledger_lock_held_saves_nothing_when_the_holder_bu
         2416, 3377 + 42]
 
 
+def test_a_ledger_another_process_built_while_this_load_took_the_lock_is_kept(env, monkeypatch):
+    # Built between this load's first look and its lock, the ledger is that
+    # process's own, and taking A3's over would write over it.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
+    reference = tokens.Ledger(backup.parent / "reference", config_dir=config, clock=_clock(now))
+    assert reference.refresh(ROSTER, force=True)
+    built = reference.cache_path.read_bytes()
+    source = _put_a3(backup, _a3_ledger(now))
+    cache_path = backup / "history" / tokens.CACHE_FILENAME
+    acquire = FileLock.acquire
+
+    def built_meanwhile(lock, *args, **kwargs):
+        if lock.lock_path.name == tokens.LOCK_FILENAME and not cache_path.exists():
+            cache_path.parent.mkdir(exist_ok=True)
+            cache_path.write_bytes(built)
+        return acquire(lock, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FileLock, "acquire", built_meanwhile)
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert cache_path.read_bytes() == built
+    assert [r.sent for r in ledger._requests] == [42]
+    assert source.exists() and not list((backup / "cache").glob("*.unusable-*"))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
-def test_the_ledger_and_readings_taken_over_are_readable_by_this_user_only(env):
+@pytest.mark.parametrize("readings", [True, False], ids=["with-readings", "ledger-alone"])
+def test_the_ledger_and_readings_taken_over_are_readable_by_this_user_only(env, readings):
     backup, config, _project = env
     now = time.time()
     _put_a3(backup, _a3_ledger(now))
-    _a3_readings(backup)
+    if readings:
+        _a3_readings(backup)
     umask = os.umask(0o022)
     try:
         ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
@@ -794,8 +840,35 @@ def test_the_ledger_and_readings_taken_over_are_readable_by_this_user_only(env):
         os.umask(umask)
     history = backup / "history"
     assert stat.S_IMODE(history.stat().st_mode) == 0o700
-    taken = [ledger.cache_path, history / NOVEMBER, history / DECEMBER, history / usage_readings.STATE_FILENAME]
-    assert [stat.S_IMODE(path.stat().st_mode) for path in taken] == [0o600] * 4
+    taken = [ledger.cache_path]
+    if readings:
+        taken += [history / NOVEMBER, history / DECEMBER, history / usage_readings.STATE_FILENAME]
+    assert [stat.S_IMODE(path.stat().st_mode) for path in taken] == [0o600] * len(taken)
+
+
+def _tree(folder):
+    """``folder`` and every entry under it: a file's bytes, and each one's
+    modification time."""
+    return {
+        str(path.relative_to(folder)): (path.read_bytes() if path.is_file() else None, path.stat().st_mtime_ns)
+        for path in [folder, *folder.rglob("*")]
+    }
+
+
+def test_the_takeover_and_the_writes_after_it_leave_cache_as_it_was(env):
+    # Reinstalled, A3 finds its ledger and readings as it left them.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
+    _put_a3(backup, _a3_ledger(now))
+    _a3_readings(backup)
+    before = _tree(backup / "cache")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert _tree(backup / "cache") == before
+    assert ledger.refresh(ROSTER, force=True)
+    changed = _reset_reading(T0 + 2 * H, T0 + 60, pct=55.0)
+    assert usage_readings.record(backup, [changed], changed.ts) == 1
+    assert _tree(backup / "cache") == before
 
 
 # -- usage readings -------------------------------------------------------------
@@ -869,6 +942,62 @@ def test_a_recorder_pass_copies_a3_s_readings_before_it_writes(env):
     rows = (backup / "history" / DECEMBER).read_bytes().splitlines()
     assert rows[:-1] == a3_rows.splitlines() and json.loads(rows[-1])["h5"] == 55
     assert (folder / DECEMBER).read_bytes() == a3_rows
+
+
+def test_the_readings_state_is_copied_once_and_the_recorder_s_own_is_never_replaced(env):
+    backup, config, _project = env
+    _a3_readings(backup)
+    tokens.Ledger(backup, config_dir=config)
+    state = backup / "history" / usage_readings.STATE_FILENAME
+    changed = _reset_reading(T0 + 2 * H, T0 + 60, pct=55.0)
+    assert usage_readings.record(backup, [changed], changed.ts) == 1
+    recorded = state.read_bytes()
+    tokens.Ledger(backup, config_dir=config)
+    assert state.read_bytes() == recorded
+    # The same reading a minute on is no change from the recorder's own last row.
+    again = dataclasses.replace(changed, ts=T0 + 120)
+    assert usage_readings.record(backup, [again], again.ts) == 0
+    assert state.read_bytes() == recorded
+
+
+def test_a_held_readings_lock_leaves_the_copy_to_its_holder_or_a_later_load(env):
+    # The holder is a recorder pass, which copies them itself before it writes.
+    backup, config, _project = env
+    folder = _a3_readings(backup)
+    history = backup / "history"
+    history.mkdir()
+    held = FileLock(history / usage_readings.LOCK_FILENAME, timeout=0)
+    assert held.acquire()
+    try:
+        tokens.Ledger(backup, config_dir=config)
+        assert not list(history.glob("usage-*"))
+    finally:
+        held.release()
+    tokens.Ledger(backup, config_dir=config)
+    assert (history / NOVEMBER).read_bytes() == (folder / NOVEMBER).read_bytes()
+    assert (history / usage_readings.STATE_FILENAME).read_bytes() == (folder / "state.json").read_bytes()
+
+
+def test_a3_s_readings_are_copied_also_by_a_load_whose_ledger_takeover_failed(env, monkeypatch):
+    backup, config, _project = env
+    now = time.time()
+    _put_a3(backup, _a3_ledger(now))
+    folder = _a3_readings(backup)
+    history = backup / "history"
+    write = fork_adopt.atomic_write_bytes
+
+    def disk_full(path, data, *args, **kwargs):
+        if pathlib.Path(path).name == tokens.CACHE_FILENAME:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, data, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fork_adopt, "atomic_write_bytes", disk_full)
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert not ledger.cache_path.exists() and not ledger.refresh(ROSTER, force=True)
+    for name in (NOVEMBER, DECEMBER):
+        assert (history / name).read_bytes() == (folder / name).read_bytes()
+    assert (history / usage_readings.STATE_FILENAME).read_bytes() == (folder / "state.json").read_bytes()
 
 
 def test_a_pass_that_stopped_partway_is_completed_and_keeps_its_copies(env):
