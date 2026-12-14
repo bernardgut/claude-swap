@@ -195,12 +195,15 @@ class TokenGraph:
     """Every account's rows as of ``now``. ``coverage`` is how far the
     ledger has read, None when nothing was: ``failed`` when an error
     stopped the read, else Claude Code has no transcripts here; there are
-    no rows then."""
+    no rows then. ``recording`` says whether usage readings are recorded
+    (``tokens.show``): they confirm the 5-hour windows rebuilt from
+    requests."""
 
     accounts: tuple[GraphAccount, ...]
     coverage: Coverage | None
     now: float
     failed: bool = False
+    recording: bool = True
 
 
 class TokenIndex:

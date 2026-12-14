@@ -360,6 +360,16 @@ class TestLegend:
         assert ("░ not fully read yet, or rebuilt from requests, not confirmed by the recorded readings. "
                 "Still reading this computer's logs: ░ windows may fill in; run again.") in legend
 
+    def test_while_no_reading_is_recorded_a_rebuilt_window_names_the_setting(self):
+        rebuilt = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0,))
+        graph = replace(_graph(_account(billing=(1 * M,), billing_incomplete=(), five_hour=rebuilt)), recording=False)
+        legend = _legend(_page(graph))
+        assert ("░ rebuilt from requests, not confirmed: usage readings are recorded only while tokens.show "
+                "is on.") in legend
+        assert "by the recorded readings" not in legend
+        # Without such a window the setting goes unnamed.
+        assert "tokens.show" not in _legend(_page(replace(_graph(_team()), recording=False)))
+
     def test_before_the_first_full_read_every_undrawn_window_is_not_fully_read(self):
         coverage = Coverage(NOW, NOW, 10, None, 0.0, None)
         # A rebuilt 5-hour window the readings have not confirmed is one of them.

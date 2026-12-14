@@ -44,8 +44,10 @@ Legend
 ------
 Under the rows, wrapped to at most :data:`PROSE_COLUMNS`: what the columns
 are, how a row is scaled, and only the marks a drawn cell shows (``_``,
-``‹`` and each cause of a ``░``); the still-reading line while transcripts
-are unread; and last the sentence ``cswap tokens`` states the estimate in.
+``‹`` and each cause of a ``░``; with ``tokens.show`` off, that of a
+rebuilt window names the setting, since no usage reading is then recorded
+to confirm it); the still-reading line while transcripts are unread; and
+last the sentence ``cswap tokens`` states the estimate in.
 """
 
 from __future__ import annotations
@@ -406,8 +408,12 @@ def _legend(
         causes.append(f"began before the history ({since})")
     if _UNREAD in marks.causes:
         causes.append("not fully read yet")
-    if _REBUILT in marks.causes:
+    if _REBUILT in marks.causes and graph.recording:
         causes.append("rebuilt from requests, not confirmed by the recorded readings")
+    elif _REBUILT in marks.causes:
+        causes.append(
+            "rebuilt from requests, not confirmed: usage readings are recorded only while tokens.show is on"
+        )
     if causes:
         out.append("░ " + ", or ".join(causes) + ".")
     if coverage is not None and not coverage.complete:

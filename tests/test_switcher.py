@@ -17985,6 +17985,15 @@ class TestTokenGraph:
         switcher.token_graph()
         assert calls == [{switcher.token_roster().tags()["2"]: [pytest.approx(reset, abs=1e-3)]}]
 
+    @pytest.mark.parametrize("show", [True, False])
+    def test_the_graph_says_whether_usage_readings_are_recorded(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, show: bool
+    ):
+        now = time.time()
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        assert figures._switcher(sample_sequence_data, now, show=show).token_graph().recording is show
+
     def test_no_managed_account_reads_or_writes_anything(self, temp_home: Path):
         def tree():
             return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}

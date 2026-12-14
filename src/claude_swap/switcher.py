@@ -429,9 +429,10 @@ class _GraphInputs:
     stopped the read, else Claude Code has no transcripts here) and when;
     then per named slot its identity tag, stored usage reading and plan
     record, the billing day setting, each tag's history
-    (``tokens.Ledger.history``), and the 5-hour windows and rebuild verdict
-    of each tag whose reading has a 5-hour window
-    (``tokens.Ledger.five_hour_history``)."""
+    (``tokens.Ledger.history``), the 5-hour windows and rebuild verdict of
+    each tag whose reading has a 5-hour window
+    (``tokens.Ledger.five_hour_history``), and whether usage readings are
+    recorded (``tokens.show``)."""
 
     slots: list[str]
     records: dict[str, dict]
@@ -445,6 +446,7 @@ class _GraphInputs:
     billing_day: int | None = None
     history: dict[str, tuple[list, list]] = dataclasses.field(default_factory=dict)
     five_hour: dict[str, tuple[list, bool]] = dataclasses.field(default_factory=dict)
+    recording: bool = True
 
 
 def _stored_logins(data: dict) -> dict[tuple[str, str], str]:
@@ -8184,14 +8186,16 @@ class ClaudeAccountSwitcher:
         five_hour = ledger.five_hour_history(
             {tag: history[tag][0] for tag in ends}, ends, usage_readings.first_row_at(self.backup_dir), now
         )
+        settings = load_token_settings(self.backup_dir)
         return _GraphInputs(
             slots, records, emails, coverage, now,
             tags=tags,
             entries=entries,
             plans=plans,
-            billing_day=load_token_settings(self.backup_dir).billing_day,
+            billing_day=settings.billing_day,
             history=history,
             five_hour=five_hour,
+            recording=settings.show,
         )
 
     def token_graph(self, identifiers: list[str] | None = None, weeks: int | None = None) -> TokenGraph | None:
@@ -8245,7 +8249,7 @@ class ClaudeAccountSwitcher:
             accounts.append(token_series.GraphAccount(
                 int(num), email, record.get("alias") or None, tag, inputs.plans.get(num), series,
             ))
-        return token_series.TokenGraph(tuple(accounts), inputs.coverage, inputs.now)
+        return token_series.TokenGraph(tuple(accounts), inputs.coverage, inputs.now, recording=inputs.recording)
 
     def _build_list_payload(
         self,
