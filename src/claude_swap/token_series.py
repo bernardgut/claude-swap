@@ -372,6 +372,7 @@ def account_series(
     billing_day: int | None,
     coverage: Coverage,
     now: float,
+    *,
     since: float | None = None,
     weekly_resets: Mapping[str, Sequence[float]] | None = None,
     five_hour_past: Sequence[tuple] = (),

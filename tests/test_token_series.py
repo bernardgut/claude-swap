@@ -348,6 +348,12 @@ class TestAccountSeries:
         assert [row.label for row in rows.rows()] == ["billing"]
         assert rows.anchor == "setting"
 
+    def test_the_inputs_after_now_are_given_by_name(self):
+        # Given by place, the 5-hour windows would take the recorded resets' place.
+        with pytest.raises(TypeError):
+            token_series.account_series(_history(), _max_reading(), NOW - 2 * H, SUBSCRIBED, None, _coverage(), NOW,
+                                        NOW - WEEK)
+
     def test_a_5h_reading_with_no_window_open_gives_a_row_without_windows(self):
         # The list counts such a fresh reading from its fetch; the graph
         # draws no window it cannot place.
