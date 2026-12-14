@@ -20,6 +20,15 @@ reading A3's file included, or that finds the ledger's lock held before
 tries again: a ledger built from the transcripts meanwhile would keep A3's
 from ever being taken over.
 
+In ``cswap list`` and ``cswap status`` the ledger is loaded in the daemon
+thread of ``tokens.start_scan``, beside the usage fetch. A command that
+ends during the takeover, on Ctrl-C or an error, stops that thread where
+it is rather than wait for it: a write it had begun leaves its temp file
+in ``history/``, unread, and a later load or recorder pass redoes what did
+not finish. While the load copies A3's readings it holds the recorder's
+lock, so that command's recorder pass can find the lock held and leave its
+rows to a later pass.
+
 What the ledger carries over
 ----------------------------
 The scan state (``scannedAt``, ``ingestFrom``, ``historyFrom``,
