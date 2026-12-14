@@ -8171,7 +8171,7 @@ class ClaudeAccountSwitcher:
         tags = {num: tag for num, tag in roster.tags().items() if num in identities}
         entries = self._usage_store.entries(identities)
         history = ledger.history(roster, set(tags.values()))
-        # The reset each reading with a 5-hour window gives, to place with the recorded ones.
+        # The reset each reading with a 5-hour window gives, a check of the rebuild besides the recorded ones.
         ends: dict[str, list[float]] = {}
         for num, tag in tags.items():
             entry = entries.get(num)

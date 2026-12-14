@@ -218,12 +218,13 @@ readings keep its whole identity, so its observed windows hold none of its
 requests.
 
 A view reads the windows opened since the last fold as the next folds
-would store them (:meth:`Ledger.five_hour_history`). The floor rule rests on
-the one window above, so a view draws an account's rebuilt windows only
-once its recorded readings confirm the rule for it
-(:func:`rebuild_confirmed`): its requests kept one by one, rebuilt into
-windows without the readings, end within a minute of each recorded reset
-they reach, at least three times, and the readings go back a week. The
+would store them, placed by the recorded readings alone
+(:meth:`Ledger.five_hour_history`). The floor rule rests on the one window
+above, so a view draws an account's rebuilt windows only once its readings
+confirm the rule for it (:func:`rebuild_confirmed`): its requests kept one
+by one, rebuilt into windows without the readings, end within a minute of
+each reset they reach that a recorded reading or the stored usage reading
+gives, at least three times, and the recorded readings go back a week. The
 check is made anew on each call and nothing of it is stored.
 
 Reading within a time budget
@@ -2516,13 +2517,14 @@ class Ledger:
         ones are confirmed (module docstring, "Past 5-hour windows").
 
         ``requests`` holds each tag's raw requests, as :meth:`history`
-        credits them; ``ends`` the resets to place besides those the
-        recorded readings give, such as a stored usage reading's; and
+        credits them; ``ends`` resets that check the rebuild besides those
+        the recorded readings give, such as a stored usage reading's, and
+        place no window, since a fold reads only the recorded ones; and
         ``first_row_at`` when the recorded readings begin. Per tag: its
         stored windows, then those the next folds would store, oldest
         first, each ``(start, end, sent, received, cache read, cache write,
         rebuilt)``; and :func:`rebuild_confirmed` over the windows its raw
-        requests open by themselves, checked against the same resets.
+        requests open by themselves, checked against both kinds of reset.
         """
         recorded: dict = {}
         if self._five_hour_resets is not None:
@@ -2535,12 +2537,13 @@ class Ledger:
         out = {}
         for tag, rows in requests.items():
             resets = recorded.get(tag)
-            resets = [*(resets if isinstance(resets, list) else []), *ends.get(tag, ())]
+            resets = resets if isinstance(resets, list) else []
             windows = (self._windows.get(tag) or []) + self._windows_after_stored(
                 tag, rows, resets, math.inf, math.inf
             )
             confirmed = check and rebuild_confirmed(
-                self._windows_after_stored(tag, rows, (), math.inf, math.inf), resets, first_row_at, now
+                self._windows_after_stored(tag, rows, (), math.inf, math.inf),
+                [*resets, *ends.get(tag, ())], first_row_at, now,
             )
             out[tag] = ([_window_sums(window) for window in windows], confirmed)
         return out

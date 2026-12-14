@@ -17963,6 +17963,28 @@ class TestTokenGraph:
         assert five_hour.windows[0] == token_series.Window(*placed[0][:6], True, True, False)
         assert five_hour.now.start == pytest.approx(now - 2 * 3600, abs=1)
 
+    def test_the_reset_of_a_5h_reading_that_has_passed_still_checks_the_rebuild(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        # With tokens.show off nothing is recorded, and an account's last
+        # reading may be the only one of its window.
+        now = time.time()
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        switcher = figures._switcher(sample_sequence_data, now, show=False)
+        reset = now - 3600
+        usage = {"five_hour": {"pct": 30.0, "resets_at": figures._iso(reset)}}
+        switcher._usage_store.adopt({"2": (usage, 4 * 3600.0)}, {"2": ("account2@example.com", "")})
+        calls = []
+
+        def five_hour_history(ledger, requests, ends, first_row_at, at):
+            calls.append(ends)
+            return {}
+
+        monkeypatch.setattr(tokens.Ledger, "five_hour_history", five_hour_history)
+        switcher.token_graph()
+        assert calls == [{switcher.token_roster().tags()["2"]: [pytest.approx(reset, abs=1e-3)]}]
+
     def test_no_managed_account_reads_or_writes_anything(self, temp_home: Path):
         def tree():
             return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}

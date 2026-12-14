@@ -4168,7 +4168,8 @@ def test_the_5h_history_confirms_a_rebuild_the_recorded_resets_agree_with(env):
         record for at in _SENT for record in (
             _user(X + at), _reply(X + at + 1, f"m{at}", cache_read=100, cache_write=1000))])
     one = ROSTER.tags()["1"]
-    # The recorder read the first two windows; the reading names the running one.
+    # The recorder read the first two windows; the stored reading names the
+    # running one, which checks the rebuild but is placed only once recorded.
     recorded = {one: [X + 5 * H + 0.3, X + 12 * H]}
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
                            five_hour_resets=lambda since, until: recorded)
@@ -4177,7 +4178,7 @@ def test_the_5h_history_confirms_a_rebuild_the_recorded_resets_agree_with(env):
     week = now - 7 * DAY
     windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, week, now)[one]
     assert [(w[0] - X, w[1] - X, w[6]) for w in windows] == [
-        (0, 5 * H, False), (7 * H, 12 * H, False), (13 * H, 18 * H, True), (20 * H, 25 * H, False)]
+        (0, 5 * H, False), (7 * H, 12 * H, False), (13 * H, 18 * H, True), (20 * H, 25 * H, True)]
     # One request in the rebuilt window: sent is input and both cache counts.
     assert windows[2][2:6] == (1110, 5, 100, 1000)
     assert confirmed
@@ -4189,6 +4190,33 @@ def test_the_5h_history_confirms_a_rebuild_the_recorded_resets_agree_with(env):
     windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, week, now)[one]
     assert (windows[1][0] - X, windows[1][6], confirmed) == (7 * H - 1200, False, False)
     assert ledger.five_hour_history({ROSTER.tags()["2"]: []}, {}, week, now) == {ROSTER.tags()["2"]: ([], False)}
+
+
+def test_a_stored_reading_s_reset_checks_the_rebuild_but_places_no_window(env):
+    # Nothing is recorded, as while tokens.show is off, and the stored reading
+    # names a window that opened 20 minutes before the rebuilt one. A fold
+    # never sees that reading, so the view places what the fold stores.
+    backup, config, project = env
+    now = float(X + DAY)
+    _write(project / "s.jsonl", [record for at in _SENT for record in (_user(X + at), _reply(X + at + 1, f"m{at}"))])
+    os.utime(project / "s.jsonl", (now - 60, now - 60))
+    one = ROSTER.tags()["1"]
+    recorded = {}
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
+                           five_hour_resets=lambda since, until: recorded)
+    ledger.refresh(ROSTER, force=True)
+    rows = ledger.history(ROSTER, [one])[one][0]
+    stored = {one: [X + 12 * H - 1200]}
+    windows, confirmed = ledger.five_hour_history({one: rows}, stored, now - 7 * DAY, now)[one]
+    later = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 9 * DAY),
+                          five_hour_resets=lambda since, until: recorded)
+    later.refresh(ROSTER, force=True)
+    assert windows == [tokens._window_sums(window) for window in later._windows[one]]
+    assert [(w[0] - X, w[6]) for w in windows] == [(0, True), (7 * H, True), (13 * H, True), (20 * H, True)]
+    # Beside three recorded resets the rebuild agrees with, the reading's refutes it.
+    recorded[one] = [X + 5 * H, X + 18 * H, X + 25 * H]
+    assert ledger.five_hour_history({one: rows}, {}, now - 7 * DAY, now)[one][1]
+    assert not ledger.five_hour_history({one: rows}, stored, now - 7 * DAY, now)[one][1]
 
 
 def test_the_5h_history_rebuilds_every_window_while_the_resets_are_unreadable(env, caplog):
@@ -4206,7 +4234,7 @@ def test_the_5h_history_rebuilds_every_window_while_the_resets_are_unreadable(en
     caplog.set_level(logging.DEBUG, logger="claude-swap")
     rows = ledger.history(ROSTER, [one])[one][0]
     windows, confirmed = ledger.five_hour_history({one: rows}, {one: [X + 25 * H]}, now - 8 * DAY, now)[one]
-    assert [w[6] for w in windows] == [True, True, True, False] and not confirmed
+    assert [w[6] for w in windows] == [True, True, True, True] and not confirmed
     assert "recorded 5-hour resets unreadable" in caplog.text
 
 
