@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import random
 import re
 from dataclasses import replace
@@ -143,11 +144,13 @@ class TestFigure:
         assert graph_view.figure(n) == text
 
     def test_never_more_than_four_characters(self):
-        draws = 20_000
-        assert draws * 8 < 1_000_000  # bytes held at once, sized before drawing
+        draws, sweep = 20_000, range(0, 2_000_000, 7)
+        # Sized before drawing: about 40 bytes per drawn value held; the
+        # sweep is a range, read without a list.
+        assert draws * 40 < 1_000_000 and len(sweep) < 300_000
         rng = random.Random(20261214)
-        values = [int(10 ** rng.uniform(0, 17.9)) for _ in range(draws)] + list(range(0, 2_000_000, 7))
-        assert max(len(graph_view.figure(n)) for n in values) <= 4
+        values = [int(10 ** rng.uniform(0, 17.9)) for _ in range(draws)]
+        assert max(len(graph_view.figure(n)) for n in itertools.chain(values, sweep)) <= 4
 
 
 class TestHeight:
@@ -223,6 +226,12 @@ class TestCells:
         rule = graph_view.page_layout(graph, 100).rule
         assert [cell_len(line[:line.index("│")]) for line in _rows(_page(graph))] == [rule, rule]
 
+    def test_a_row_without_a_running_window_ends_at_the_rule(self):
+        # A 5-hour row whose reading names no window open.
+        five = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW - H, running=False)
+        line = _row(_page(_graph(_account(five_hour=five))), "5h")
+        assert line.split()[2:] == ["▆█│", "9.0M", "9.0M"]
+
     def test_a_row_without_a_window_is_not_drawn(self):
         lines = _page(_graph(_account(seven_day=Series("7d", (), 12.0), five_hour=Series("5h", (), 0.0),
                                       scoped=[_series("Fable", [1 * M], 3.0)])))
@@ -279,12 +288,23 @@ class TestLayout:
         assert drawn[drawn.index("│") - len(cells):drawn.index("│")] == cells
         assert "‹ older windows left out." in _legend(lines)
 
+    def test_a_reading_whose_window_has_reset_leaves_its_room_to_windows(self):
+        sents = [(k % 8 + 1) * M for k in range(40)]
+        running = _series("7d", sents, 20.0)
+        passed = graph_view.page_layout(_graph(_account(seven_day=replace(running, resets_at=_iso(NOW - H)))), 60)
+        shown = graph_view.page_layout(_graph(_account(seven_day=running)), 60)
+        assert (passed.percent, shown.percent) == (False, True)
+        assert passed.figures == shown.figures and passed.area == shown.area + 5
+
 
 class TestHeader:
     def test_an_old_reading_shows_its_age_when_a_row_shows_its_percentage(self):
         assert "last read 3h ago" in _header(_page(_graph(_team(age=3 * H))))
         assert "last read" not in _header(_page(_graph(_team(age=H))))
         assert "last read 2d ago" in _header(_page(_graph(_team(age=2 * DAY))))
+        # In hours under a day and in days from one, as printer.format_age.
+        assert "last read 23h ago" in _header(_page(_graph(_team(age=DAY - 60))))
+        assert "last read 1d ago" in _header(_page(_graph(_team(age=DAY))))
         # Its window has reset, so no row shows its percentage.
         passed = replace(_series("7d", [1 * M], 5.0, age=3 * H), resets_at=_iso(NOW - 60))
         assert "last read" not in _header(_page(_graph(_account(seven_day=passed))))
@@ -348,6 +368,21 @@ class TestLegend:
         legend = _legend(_page(_graph(incomplete, coverage=coverage)))
         assert "░ not fully read yet." in legend and "began before" not in legend
 
+    def test_the_per_model_start_is_no_cause_for_a_7d_window(self):
+        # A 7d window read in part, begun after the history start and before
+        # the later start of the per-model sums, which a 7d row does not use.
+        coverage = _coverage(models_from=_utc(2026, 12, 10, 12), pending_until=NOW - 2 * DAY)
+        row = _series("7d", [1 * M, 2 * M, 3 * M], 9.0, incomplete=(1, 2))
+        account = _account(seven_day=row, billing=(5 * M,), billing_incomplete=())
+        legend = _legend(_page(_graph(account, coverage=coverage)))
+        assert "░ not fully read yet." in legend and "began before" not in legend
+
+    @pytest.mark.parametrize("offset, shared", [(1, True), (-60, True), (60, True), (61, False), (-61, False)])
+    def test_weekly_rows_share_their_weeks_while_their_resets_lie_within_a_minute(self, offset, shared):
+        team = _team(scoped=[_series("Fable", [1 * M, 2 * M], 9.0, end=RESET + offset)])
+        words = "weeks (7d and scoped windows share them)" if shared else "weeks (each row by its own reset)"
+        assert words in _legend(_page(_graph(team)))
+
     def test_weekly_rows_on_their_own_resets(self):
         team = _team(scoped=[_series("Fable", [1 * M, 2 * M], 9.0, end=RESET - 3 * H)])
         assert "weeks (each row by its own reset)" in _legend(_page(_graph(team)))
@@ -401,6 +436,13 @@ class TestColour:
         assert seven_day.endswith("\x1b[38;2;215;175;95m  73%\x1b[0m")
         assert lines[2].endswith("   3.6G   2.9G   3.6G")  # billing, no percentage
 
+    def test_the_mark_of_a_cut_row_is_dim(self, truecolor):
+        sents = [(k % 8 + 1) * M for k in range(40)]
+        graph = _graph(_account(seven_day=_series("7d", sents, 20.0)))
+        lines = [list_view.to_ansi(line) for line in graph_view.compact(graph, 60, Palette.DARK)]
+        seven_day = next(line for line in lines if "7d" in _strip(line))
+        assert "\x1b[2m‹\x1b[0m\x1b[38;2;232;228;222m" in seven_day
+
     @pytest.mark.parametrize("palette", [Palette.DARK, Palette.LIGHT, Palette.BASIC], ids=["dark", "light", "basic"])
     def test_without_its_colour_codes_the_page_is_the_plain_one(self, truecolor, palette):
         graph = _graph(_team(), _ultra(), coverage=_coverage(pending_until=NOW - 2 * DAY))
@@ -421,9 +463,18 @@ class TestColour:
 # The histories and widths every page is drawn at.
 HISTORY_DAYS = (0, 1, 7, 8, 31, 63, 90, 200, 365, 400)
 WIDTHS = range(40, 201)
-# Windows per account at most: 14 billing periods, 58 weeks on each of four
-# weekly rows, and a 5-hour window every five hours with the running one.
-_MAX_ACCOUNT_WINDOWS = 14 + 4 * 58 + 400 * 24 // 5 + 1
+# The most windows a page of the property holds: twelve accounts of 400 days.
+_MAX_PAGE_WINDOWS = 12 * 2_166
+
+
+def _account_windows(days: int) -> int:
+    """The most windows one made-up account holds over ``days``, as
+    :func:`_windows_for` counts them: a billing row, four weekly rows and a
+    5-hour row."""
+    def count(length: float) -> int:
+        return max(1, int(days * DAY // length) + 1)
+
+    return count(31 * DAY) + 4 * count(WEEK) + count(5 * H)
 
 
 def _windows_for(days: int, length: float, end: float, rng: random.Random, *, rebuilt: bool = False,
@@ -476,14 +527,14 @@ def _made_up_account(number: int, days: int, rng: random.Random, history: float,
 
 def _made_up_graph(days: int, accounts: int) -> TokenGraph:
     # Sized before anything is built (rule 1 of the resource ruling).
-    assert accounts * _MAX_ACCOUNT_WINDOWS <= 12 * 2_167
+    assert accounts * _account_windows(days) <= _MAX_PAGE_WINDOWS
     rng = random.Random(days * 100 + accounts)
     history = NOW - days * DAY
     reading = days % 2 == 1
     coverage = _coverage(history_from=history, models_from=history + DAY, pending_until=NOW - DAY if reading else None)
     graph = TokenGraph(tuple(_made_up_account(n, days, rng, history, reading) for n in range(1, accounts + 1)),
                        coverage, NOW)
-    assert sum(len(row.windows) for a in graph.accounts for row in a.series.rows()) <= accounts * _MAX_ACCOUNT_WINDOWS
+    assert sum(len(row.windows) for a in graph.accounts for row in a.series.rows()) <= accounts * _account_windows(days)
     return graph
 
 
@@ -520,17 +571,29 @@ def test_every_page_fits_its_width(days, accounts):
 
 @pytest.mark.parametrize("columns", [40, 60, 100])
 def test_a_cut_row_shows_its_newest_windows_after_the_mark(columns):
-    graph = _made_up_graph(400, 1)
-    page = graph_view.page_layout(graph, columns)
+    # An account with every row, its 5-hour row without a running window,
+    # as when its reading names none.
+    made_up = _made_up_graph(400, 4)
+    account = made_up.accounts[3]
+    five_hour = account.series.five_hour
+    idle = replace(five_hour, windows=tuple(w for w in five_hour.windows if not w.current))
+    graph = replace(made_up, accounts=(replace(account, series=replace(account.series, five_hour=idle)),))
+    page, wide = graph_view.page_layout(graph, columns), graph_view.page_layout(graph, 10_000)
     lines = [line.plain for line in graph_view.compact(graph, columns, Palette.DARK)]
-    wide = [line.plain for line in graph_view.compact(graph, 10_000, Palette.DARK)]
+    full_lines = [line.plain for line in graph_view.compact(graph, 10_000, Palette.DARK)]
     drawn = [row for row in graph.accounts[0].series.rows() if row.windows]
-    for row, short, full in zip(drawn, _rows(lines), _rows(wide)):
+    assert [row.label for row in drawn][:2] == ["billing", "7d"] and drawn[-1].label == "5h"
+    for row, short, full in zip(drawn, _rows(lines), _rows(full_lines), strict=True):
         past = len([w for w in row.windows if not w.current])
         cells = short[page.rule - page.area:page.rule]
         assert (cells[0] == "‹") is (past > page.area)
-        newest = full[:full.index("│")]
+        # Uncut, every closed window left of the rule.
+        newest = full[wide.rule - wide.area:wide.rule]
+        assert len(newest.lstrip(" ")) == past
         if past > page.area:
             assert newest.endswith(cells[1:])
         else:
             assert cells.endswith(newest[len(newest) - past:] if past else "")
+        # Right of the rule the running window, or a blank without one.
+        for line, rule in ((short, page.rule), (full, wide.rule)):
+            assert line[rule] == "│" and (line[rule + 1:rule + 2].strip() == "") is (row.now is None)
