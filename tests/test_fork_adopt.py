@@ -438,10 +438,9 @@ def test_a_damaged_model_or_history_start_makes_the_load_forget_the_scan_state_a
         "models-at-an-unsplit-hour-a-list", "no-model-cell-at-an-unsplit-hour-of-two-counts",
         "no-model-cell-at-an-unsplit-hour-negative-beside-opus", "events-a-number"])
 def test_an_a3_ledger_with_entries_of_another_shape_is_taken_over_as_a3_reads_it(env, damage, moved):
-    # An entry of another shape is left out, as A3's load drops it, and a
-    # dropped sum moves the history start to A3's last save; an unsplit hour
-    # still counts where the hourly sums it joins are damaged. Were the
-    # takeover to fail, every later load would fail the same way.
+    # As A3's load: an entry of another shape is left out, a dropped sum moves
+    # the history start to A3's last save, and an unsplit hour still counts.
+    # A takeover that failed here would fail at every later load.
     backup, config, _project = env
     now = time.time()
     raw = _a3_ledger(now)
