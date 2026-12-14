@@ -165,4 +165,4 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 
 Tests cannot write the real account store: `tests/conftest.py` installs a process-wide guard that refuses any write under the real data paths, on top of the per-test temporary home.
 
-`tests/test_display_goldens.py` pins the token figures of list and status byte for byte; its docstring says how to rewrite a golden after a change to the views.
+`tests/test_display_goldens.py` pins the token figures of list and status byte for byte; its docstring says how to rewrite a golden after a change to the views. `tests/test_graph_goldens.py` pins `cswap tokens` the same way, with goldens and an update variable of its own.
