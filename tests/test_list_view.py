@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.text import Span, Text
 
 from claude_swap import list_view, printer
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
@@ -346,6 +347,55 @@ class TestTerminal:
         )
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
         assert out.stdout.split() == ["False", "False"]
+
+
+class TestPalette:
+    def test_the_terminal_and_theme_choose_the_palette(self, monkeypatch):
+        assert list_view.palette() == Palette.DARK
+        printer.set_theme("light")
+        try:
+            assert list_view.palette() == Palette.LIGHT
+        finally:
+            printer.set_theme("dark")
+        monkeypatch.setattr(list_view, "_console", None)
+        monkeypatch.setattr(list_view, "_COLOR_SYSTEM", "standard")
+        printer.set_theme("light")
+        try:
+            assert list_view.palette() == Palette.BASIC
+        finally:
+            printer.set_theme("dark")
+
+    def test_the_bar_layout_takes_its_palette_from_it(self, monkeypatch):
+        monkeypatch.setattr(list_view, "palette", lambda: Palette.LIGHT)
+        assert list_view.make_layout(5, 90.0, None, ["5h", "7d"], [38]).palette == Palette.LIGHT
+
+
+class TestWrap:
+    TITLE = "Tokens this computer sent per window (input + cache): the use, not the limit"
+
+    @pytest.mark.parametrize("columns, lines", [
+        (40, ["Tokens this computer sent per window", "(input + cache): the use, not the limit"]),
+        (60, ["Tokens this computer sent per window (input + cache): the", "use, not the limit"]),
+        (80, [TITLE]),
+    ])
+    def test_prose_wraps_at_words_within_the_width_and_keeps_no_trailing_blank(self, columns, lines):
+        wrapped = list_view.wrap(self.TITLE, columns)
+        assert [line.plain for line in wrapped] == lines
+        assert all(line.cell_len <= columns for line in wrapped)
+
+    def test_a_word_longer_than_the_width_is_folded(self):
+        assert [line.plain for line in list_view.wrap("a" * 25 + " b", 10)] == ["a" * 10, "a" * 10, "aaaaa b"]
+
+    def test_styles_carry_to_the_lines_they_fall_on_and_the_text_is_left_as_it_was(self):
+        text = Text.assemble(("│ now:", "dim"), " right of it the window still running.", style="bold")
+        wrapped = list_view.wrap(text, 12)
+        assert [line.plain for line in wrapped] == ["│ now: right", "of it the", "window still", "running."]
+        assert wrapped[0].spans == [Span(0, 6, "dim")] and not any(line.spans for line in wrapped[1:])
+        assert {line.style for line in wrapped} == {"bold"}
+        assert text.plain == "│ now: right of it the window still running."
+
+    def test_a_line_break_starts_a_new_line(self):
+        assert [line.plain for line in list_view.wrap("two\nlines here", 40)] == ["two", "lines here"]
 
 
 # ---------------------------------------------------------------------------

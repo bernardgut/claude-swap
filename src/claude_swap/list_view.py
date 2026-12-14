@@ -104,6 +104,16 @@ class BarLayout:
         return self.columns - self.indent - 2 - (self.label_width + 1) - 1 - 1 - self.tail_width
 
 
+def palette() -> Palette:
+    """The palette of the current terminal and CLI theme: ``Palette.BASIC``
+    on a terminal of 16 colours, else the light or the dark one."""
+    if _get_console().color_system == "standard":
+        return Palette.BASIC
+    if printer.current_theme() == "light":
+        return Palette.LIGHT
+    return Palette.DARK
+
+
 def make_layout(
     indent: int,
     threshold: float | None,
@@ -111,17 +121,11 @@ def make_layout(
     labels: Iterable[str],
     tails: Iterable[int],
 ) -> BarLayout:
-    """A ``BarLayout`` for the current terminal and CLI theme, fitted to the
-    labels and tail widths (``tail_width``) of the rows the view shows.
-    A terminal of 16 colours gets ``Palette.BASIC``."""
-    if _get_console().color_system == "standard":
-        palette = Palette.BASIC
-    elif printer.current_theme() == "light":
-        palette = Palette.LIGHT
-    else:
-        palette = Palette.DARK
+    """A ``BarLayout`` in the current :func:`palette`, fitted to the
+    terminal and to the labels and tail widths (``tail_width``) of the rows
+    the view shows."""
     return BarLayout(
-        palette=palette,
+        palette=palette(),
         columns=shutil.get_terminal_size((100, 24)).columns,
         indent=indent,
         threshold=threshold,
@@ -160,6 +164,15 @@ def to_ansi(text: Text) -> str:
     with console.capture() as capture:
         console.print(text, end="")
     return capture.get()
+
+
+def wrap(text: Text | str, columns: int) -> list[Text]:
+    """``text`` word-wrapped into lines of at most ``columns`` cells, each
+    without trailing blanks; a word longer than a line is folded."""
+    lines = list((Text(text) if isinstance(text, str) else text).wrap(_get_console(), columns))
+    for line in lines:
+        line.rstrip()
+    return lines
 
 
 def countdown_style(row: UsageRow, palette: Palette) -> str:
