@@ -19,13 +19,14 @@ Cells
 rounded half up, and at least ``▁`` for anything sent (:func:`height`);
 ``_`` is a window that sent nothing; ``░`` is one ``Series.shown`` does not
 draw with a height: it began before the history, unread transcripts could
-add to it, or it is a 5-hour window rebuilt from requests that the recorded
-readings have not confirmed. ``≈`` after a row's label says the row draws
-rebuilt windows. The peak and the scale are the whole row's, so a cell reads
-the same at every width and beside every other account. A figure takes at
-most four characters (:func:`figure`), and ``≥`` marks a running window
-that is not counted in full yet; a running window whose bounds do not
-stand (``Series.confirmed``) has no figure and no percentage.
+add to it or move it (``token_series.complete``), or it is a 5-hour window
+rebuilt from requests that the recorded readings have not confirmed. ``≈``
+after a row's label says the row draws rebuilt windows. The peak and the
+scale are the whole row's, so a cell reads the same at every width and
+beside every other account. A figure takes at most four characters
+(:func:`figure`), and ``≥`` marks a running window that is not counted in
+full yet; a running window whose bounds do not stand (``Series.confirmed``)
+has no figure and no percentage.
 
 Widths
 ------

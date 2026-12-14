@@ -49,9 +49,12 @@ a per-model window that starts before the fold line also starts at or
 after ``modelsFrom``. A window that ended by the fold line is complete
 whatever is still unread, because the ledger drops a request sent before
 that line as a copy of one it counted already (``Ledger._record_request``);
-the list's figures do not use that rule. A rebuilt 5-hour window draws
-with a height only once the recorded readings confirm the rebuild for its
-account (:meth:`Series.shown`).
+the list's figures do not use that rule. A 5-hour window rebuilt from
+requests that starts at or after the fold line is complete only once every
+file is read, because an unread request before it would open it earlier;
+one that starts before the line was stored by a fold, which runs only then.
+A rebuilt 5-hour window draws with a height only once the recorded readings
+confirm the rebuild for its account (:meth:`Series.shown`).
 """
 
 from __future__ import annotations
@@ -302,10 +305,15 @@ def before_history(start: float, coverage: Coverage, per_model: bool = False) ->
     )
 
 
-def complete(start: float, end: float, coverage: Coverage, fragment: str | None = None) -> bool:
+def complete(
+    start: float, end: float, coverage: Coverage, fragment: str | None = None, rebuilt: bool = False
+) -> bool:
     """Whether the sum of a window, of the models ``fragment`` selects when
-    given, is final (module docstring, "Complete")."""
+    given, is final, and for a 5-hour window ``rebuilt`` from requests also
+    its bounds (module docstring, "Complete")."""
     if coverage.scanned_at is None or before_history(start, coverage, fragment is not None):
+        return False
+    if rebuilt and start >= coverage.ingest_from and not coverage.complete:
         return False
     return coverage.covers(start) or end <= coverage.ingest_from
 
@@ -445,7 +453,7 @@ def account_series(
     if isinstance(window, dict):
         windows = [
             Window(
-                start, end, sent, received, read, write, complete(start, end, coverage),
+                start, end, sent, received, read, write, complete(start, end, coverage, rebuilt=rebuilt),
                 approximate=rebuilt, current=start <= now < end,
             )
             for start, end, sent, received, read, write, rebuilt in five_hour_past

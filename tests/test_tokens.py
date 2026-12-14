@@ -4219,6 +4219,42 @@ def test_a_stored_reading_s_reset_checks_the_rebuild_but_places_no_window(env):
     assert not ledger.five_hour_history({one: rows}, stored, now - 7 * DAY, now)[one][1]
 
 
+def test_a_window_rebuilt_since_the_fold_line_is_not_final_until_every_transcript_is_read(env, monkeypatch):
+    # An older transcript that cannot be read yet holds a request that opens
+    # the window before the request read. The recorded readings confirm the
+    # rebuild of what was read, but the window rebuilt from it is not final.
+    backup, config, project = env
+    now, day = float(X + 5 * DAY + 12 * H), X + 4 * DAY
+    one = ROSTER.tags()["1"]
+    records = [record for k in range(4) for record in (_user(X + k * DAY + 180), _reply(X + k * DAY + 181, f"g{k}"))]
+    _write(project / "read.jsonl", [*records, _user(day + 20 * H), _reply(day + 20 * H + 1, "read", inp=1000)])
+    os.utime(project / "read.jsonl", (day + 20 * H + 60, day + 20 * H + 60))
+    _write(project / "older.jsonl", [_user(day + 18 * H + 1800), _reply(day + 18 * H + 1801, "older", inp=1000)])
+    os.utime(project / "older.jsonl", (day + 18 * H + 1860, day + 18 * H + 1860))
+    recorded = {one: [X + k * DAY + 5 * H for k in range(4)]}
+    usage = {"five_hour": {"pct": 10.0, "resets_at": _iso(now + 2 * H)}}
+
+    def last(ledger):
+        """The last past 5-hour window as the graph draws it, and the row's verdict."""
+        rows, coverage = ledger.history(ROSTER, [one])[one][0], ledger.coverage()
+        placed, confirmed = ledger.five_hour_history({one: rows}, {}, now - 8 * DAY, now)[one]
+        row = token_series.account_series(
+            token_series.TokenIndex(rows, [], coverage.ingest_from), usage, now, None, None, coverage, now,
+            five_hour_past=placed, rebuild_confirmed=confirmed).five_hour
+        window = row.windows[-2]
+        return window.start - day, window.end - day, window.sent, row.shown(window), row.rebuild_confirmed
+
+    with monkeypatch.context() as denied:
+        _deny(denied, "older.jsonl")
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
+                               five_hour_resets=lambda since, until: recorded)
+        ledger.refresh(ROSTER, force=True)
+        assert not ledger.coverage().complete
+        assert last(ledger) == (20 * H, 25 * H, 1000, False, True)
+    ledger.refresh(ROSTER, force=True)
+    assert last(ledger) == (18 * H + 1800, 23 * H + 1800, 2000, True, True)
+
+
 def test_the_5h_history_rebuilds_every_window_while_the_resets_are_unreadable(env, caplog):
     backup, config, project = env
     now = float(X + DAY)

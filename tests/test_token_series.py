@@ -122,6 +122,20 @@ class TestComplete:
     def test_a_window_is_complete_once_nothing_unread_can_add_to_it(self, coverage, start, end, fragment, done):
         assert token_series.complete(start, end, coverage, fragment) is done
 
+    @pytest.mark.parametrize("coverage, start, done", [
+        # From the fold line on, any unread file can hold a request that opens it earlier.
+        (_coverage(pending_until=NOW - 3 * DAY), NOW - 2 * DAY, False),
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD, False),
+        (_coverage(), FOLD, True),
+        # Before the line a fold stored it, after a read of every file.
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 5 * H, True),
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 2 * H, False),
+    ], ids=["since-the-line", "at-the-line", "at-the-line-all-read", "stored", "stored-across-the-line"])
+    def test_a_rebuilt_5h_window_since_the_fold_line_waits_for_every_file(self, coverage, start, done):
+        assert token_series.complete(start, start + 5 * H, coverage, rebuilt=True) is done
+        if start < self.FOLD:
+            assert token_series.complete(start, start + 5 * H, coverage) is done
+
     @pytest.mark.parametrize("coverage, start, per_model, before", [
         (_coverage(history_from=None, scanned_at=None), NOW - DAY, False, True),
         (_coverage(), NOW - 40 * DAY - 1, False, True),
@@ -468,6 +482,17 @@ class TestAccountSeries:
         assert [w.complete for w in five.windows] == [False, True, False, True, True]
         assert [w.complete for w in five.windows] == [
             token_series.complete(w.start, w.end, coverage) for w in five.windows]
+
+    def test_a_5h_window_rebuilt_since_the_fold_line_is_not_final_while_a_file_is_unread(self):
+        placed = [
+            (FOLD - 2 * DAY, FOLD - 2 * DAY + 5 * H, 5, 5, 0, 0, True),  # stored by a fold
+            (NOW - 2 * DAY, NOW - 2 * DAY + 5 * H, 7, 7, 0, 0, True),  # rebuilt since the fold line
+            (NOW - DAY, NOW - DAY + 5 * H, 8, 8, 0, 0, False),  # placed by a recorded reset
+        ]
+        for pending_until, complete in ((NOW - 3 * DAY, [True, False, True]), (None, [True, True, True])):
+            coverage = _coverage(history_from=NOW - 30 * DAY, ingest_from=FOLD, pending_until=pending_until)
+            five = _series(_max_reading(), coverage, five_hour_past=placed, rebuild_confirmed=True).five_hour
+            assert [w.complete for w in five.windows[:-1]] == complete, pending_until
 
     def test_a_rebuilt_window_still_running_is_current_when_the_reading_names_none(self):
         usage = _max_reading()
