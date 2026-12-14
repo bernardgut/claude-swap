@@ -2241,6 +2241,17 @@ def test_a_scan_takes_its_deadline_once_the_ledger_is_loaded(env, monkeypatch, s
     assert refresh.deadline <= max(budget_end, after + tokens.MIN_SCAN_S)
 
 
+@pytest.mark.parametrize("budget", [None, 1.25, -0.5], ids=["whole-budget", "part-kept", "all-kept"])
+def test_a_deadline_ends_the_budget_after_the_start_or_reads_a_little_once_it_is_spent(monkeypatch, budget):
+    # A command that keeps part of the budget for work after the read passes
+    # the rest; what it keeps never stops a read before MIN_SCAN_S.
+    monkeypatch.setattr(tokens.time, "monotonic", lambda: 1000.0)
+    kept = {} if budget is None else {"budget": budget}
+    reads = tokens.SCAN_BUDGET_S if budget is None else budget
+    assert tokens.deadline_for(999.0, **kept) == max(999.0 + reads, 1000.0 + tokens.MIN_SCAN_S)
+    assert tokens.deadline_for(990.0, **kept) == 1000.0 + tokens.MIN_SCAN_S
+
+
 def test_a_scan_loads_the_config_home_of_when_it_started(env, monkeypatch, tmp_path):
     # The load thread takes no path from the environment, so one that
     # outlives its command, or its test, still reads the ledger it was

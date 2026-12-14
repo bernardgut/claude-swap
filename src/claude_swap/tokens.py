@@ -2532,11 +2532,13 @@ def transcripts_present(config_dir: Path | None = None) -> bool:
     return (home / "projects").is_dir()
 
 
-def deadline_for(started: float) -> float:
+def deadline_for(started: float, budget: float = SCAN_BUDGET_S) -> float:
     """The ``time.monotonic`` instant a refresh begun for a command that
-    started at ``started`` must stop reading by: :data:`SCAN_BUDGET_S` after
-    the start, or :data:`MIN_SCAN_S` from now when that has passed."""
-    return max(started + SCAN_BUDGET_S, time.monotonic() + MIN_SCAN_S)
+    started at ``started`` must stop reading by: ``budget`` seconds after
+    the start, :data:`SCAN_BUDGET_S` unless the command keeps some of it for
+    work of its own after the read, or :data:`MIN_SCAN_S` from now when that
+    has passed."""
+    return max(started + budget, time.monotonic() + MIN_SCAN_S)
 
 
 class Refresh:
