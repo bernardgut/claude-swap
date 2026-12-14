@@ -73,6 +73,14 @@ class TestTokenIndex:
         assert index.window(fold - H, fold + H, "opus-5-5") == (10010, 2, 0, 0)
         assert index.window(fold - H, fold + H) == (111111, 6, 0, 0)
 
+    def test_an_empty_model_filter_selects_what_span_totals_selects(self):
+        # Every model id contains "", and a request without one has the empty id.
+        fold = _utc(2026, 12, 12, 9)
+        rows = [_request(fold + 1, inp=1, model=None), _request(fold + 2, inp=10, model="claude-fable-5-1")]
+        index = TokenIndex(rows, [(fold - H, "?", 100, 0, 0, 1)], ingest_from=fold)
+        assert index.window(fold - H, fold + H, "") == index.window(fold - H, fold + H) == (111, 3, 0, 0)
+        assert index.window(fold - H, fold + H, "fable") == (10, 1, 0, 0)
+
     def test_an_empty_or_reversed_window_sums_nothing(self):
         index = TokenIndex([_request(NOW)], [(_utc(2026, 12, 10, 8), "m", 1, 1, 1, 1)], ingest_from=NOW - DAY)
         assert index.window(NOW, NOW) == (0, 0, 0, 0)

@@ -251,6 +251,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from operator import attrgetter, itemgetter
 from pathlib import Path
 from stat import S_ISREG
 from typing import NamedTuple
@@ -2418,8 +2419,8 @@ class Ledger:
                 if (hour := _hour_start(key)) is not None
                 for model, counts in models.items()
             ]
-            cells.sort(key=lambda cell: cell[0])
-            out[tag] = (sorted(requests[tag], key=lambda request: request.sent_ts), cells)
+            cells.sort(key=itemgetter(0))
+            out[tag] = (sorted(requests[tag], key=attrgetter("sent_ts")), cells)
         return out
 
     def prompts(self, since: float = 0.0, roster: Roster | None = None) -> list[Prompt]:

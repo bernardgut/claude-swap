@@ -58,9 +58,10 @@ from __future__ import annotations
 
 import bisect
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, compress
+from operator import add, attrgetter, itemgetter
 
 from claude_swap import oauth, pace, token_windows
 from claude_swap.poll_policy import parse_reset_ts
@@ -202,55 +203,63 @@ class TokenIndex:
     hourly sums in hour order, each ``(hour start, model, input, cache read,
     cache write, output)``; ``ingest_from`` the ledger's fold line. Both
     lists are what ``tokens.Ledger.history`` returns. The totals of a model
-    filter are made when it is first asked for.
+    filter, and those of the hourly sums, are made when first asked for.
     """
 
     def __init__(self, requests: Sequence, cells: Sequence[tuple], ingest_from: float):
         self._requests = requests
         self._cells = cells
         self._ingest_from = ingest_from
-        self._totals: dict[str | None, tuple[tuple[list, ...], tuple[list, ...]]] = {}
+        self._totals: dict[tuple[bool, str | None], tuple[list, ...]] = {}
 
-    def _running(self, fragment: str | None) -> tuple[tuple[list, ...], tuple[list, ...]]:
-        """The running totals of the requests and of the hourly sums of the
-        models whose id contains ``fragment``, every model for None."""
-        totals = self._totals.get(fragment)
+    def _running(self, hourly: bool, fragment: str | None) -> tuple[list, ...]:
+        """The times and running totals of the hourly sums when ``hourly``,
+        else of the requests, of the models whose id contains ``fragment``,
+        every model for None."""
+        key = (hourly, fragment)
+        totals = self._totals.get(key)
         if totals is None:
-            requests, cells = self._requests, self._cells
+            rows, fields = (self._cells, _CELL_FIELDS) if hourly else (self._requests, _REQUEST_FIELDS)
             if fragment is not None:
-                requests = [request for request in requests if fragment in (request.model or "")]
-                cells = [cell for cell in cells if fragment in cell[1]]
-            totals = self._totals[fragment] = (
-                _running_totals(
-                    [request.sent_ts for request in requests],
-                    [(r.input_tokens, r.cache_read, r.cache_write, r.output_tokens) for r in requests],
-                ),
-                _running_totals([cell[0] for cell in cells], [cell[2:] for cell in cells]),
-            )
+                rows = _of_models(rows, fields[0], fragment)
+            totals = self._totals[key] = _running_totals(rows, fields[1:])
         return totals
 
     def window(self, start: float, end: float, fragment: str | None = None) -> tuple[int, int, int, int]:
         """``(sent, received, cache read, cache write)`` from ``start`` to
         ``end``, of the models whose id contains ``fragment`` when one is given."""
-        requests, cells = self._running(fragment)
-        sums = _between(requests, start, end)
+        sums = _between(self._running(False, fragment), start, end)
         if start < self._ingest_from:
-            hours = _between(cells, _floor_hour(start), _floor_hour(end))
+            hours = _between(self._running(True, fragment), _floor_hour(start), _floor_hour(end))
             sums = tuple(a + b for a, b in zip(sums, hours))
         return sums
 
 
-def _running_totals(times: list[float], counts: list[tuple[int, int, int, int]]) -> tuple[list, ...]:
-    """``times``, then the running totals of sent, received, cache read and
-    cache write over ``counts`` (input, cache read, cache write, output),
-    each from 0."""
-    return (
-        times,
-        list(accumulate((inp + read + write for inp, read, write, _out in counts), initial=0)),
-        list(accumulate((out for _inp, _read, _write, out in counts), initial=0)),
-        list(accumulate((read for _inp, read, _write, _out in counts), initial=0)),
-        list(accumulate((write for _inp, _read, write, _out in counts), initial=0)),
-    )
+# How a request and an hourly sum give their model, then their time, input,
+# cache read, cache write and output.
+_REQUEST_FIELDS = tuple(
+    attrgetter(name)
+    for name in ("model", "sent_ts", "input_tokens", "cache_read", "cache_write", "output_tokens")
+)
+_CELL_FIELDS = tuple(itemgetter(i) for i in (1, 0, 2, 3, 4, 5))
+
+
+def _of_models(rows: Sequence, model: Callable, fragment: str) -> list:
+    """The ``rows`` whose model id, as ``model`` gives it, contains
+    ``fragment``; a row without one has the empty id, as for span_totals."""
+    matching = {name for name in set(map(model, rows)) if fragment in (name or "")}
+    return list(compress(rows, map(matching.__contains__, map(model, rows))))
+
+
+def _running_totals(rows: Sequence, fields: Sequence[Callable]) -> tuple[list, ...]:
+    """The times of ``rows``, then the running totals of sent, received,
+    cache read and cache write over them, each from 0. ``fields`` give a
+    row's time, input, cache read, cache write and output."""
+    time, inp, read, write, out = fields
+    reads = list(accumulate(map(read, rows), initial=0))
+    writes = list(accumulate(map(write, rows), initial=0))
+    sent = list(map(add, map(add, accumulate(map(inp, rows), initial=0), reads), writes))
+    return list(map(time, rows)), sent, list(accumulate(map(out, rows), initial=0)), reads, writes
 
 
 def _between(totals: tuple[list, ...], start: float, end: float) -> tuple[int, int, int, int]:
