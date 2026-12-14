@@ -1,12 +1,14 @@
 """Byte-for-byte goldens of ``cswap tokens``.
 
 Each case runs ``cswap tokens`` end to end (``cli._tokens_command``) in the
-temporary home, over made-up transcripts and switch log lines, and compares
-what it prints with its file under ``tests/goldens/graph``: the report and
-its ``--json`` in each argument form the command takes, while the read is
-complete, still reading, failed or without transcripts, and ``--help`` 100
-columns wide. The scenarios, the clocks and the time zone are those of
-``tests/test_display_goldens.py``; the goldens and their update variable
+temporary home, over made-up transcripts and switch log lines, checks that
+it writes nothing to stderr and compares what it prints with its file under
+``tests/goldens/graph``: the report and its ``--json`` in each argument form
+the command takes, past the default ``--limit`` and at the edges of the
+window, while the read is complete, still reading, failed or without
+transcripts, in colour and on a terminal, and ``--help`` 100 columns wide.
+The clocks and the time zone are those of ``tests/test_display_goldens.py``,
+whose builder writes the scenarios; the goldens and their update variable
 are this module's own.
 
 A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible,
@@ -123,10 +125,28 @@ def _build_switches(home: Path, monkeypatch):
     return sw
 
 
+def _busy() -> Scenario:
+    """Thirty prompts of one request each over the last 23 hours, more than
+    the report lists by default, each of a size of its own."""
+    requests = tuple(Req(-23 * H + k * 45 * M, inp=1_000 * (k + 1), cache_read=10_000 * (k + 1),
+                         out=100 * (k + 1)) for k in range(30))
+    return Scenario((Acct("1", "one@example.com", "org-one"),), "1", ((-24 * H, "1", requests),))
+
+
+def _edges() -> Scenario:
+    """A request at the start of the 24-hour and of the 192-hour window, and
+    one a minute before and after each, each of a size of its own."""
+    sent_at = (-192 * H - M, -192 * H, -192 * H + M, -24 * H - M, -24 * H, -24 * H + M)
+    requests = tuple(Req(at, inp=(6 - n) * 100_000, out=(6 - n) * 1_000) for n, at in enumerate(sent_at))
+    return Scenario((Acct("1", "one@example.com", "org-one"),), "1", ((-193 * H, "1", requests),))
+
+
 SCENARIOS = {
     # The display goldens' thirteen accounts over a 20-day history.
     "fleet": lambda home, monkeypatch: display.build(home, display.fleet(), monkeypatch),
     "switches": _build_switches,
+    "busy": lambda home, monkeypatch: display.build(home, _busy(), monkeypatch),
+    "edges": lambda home, monkeypatch: display.build(home, _edges(), monkeypatch),
     # Nothing written: the command stops in its parser.
     "none": lambda home, monkeypatch: None,
 }
@@ -189,8 +209,9 @@ class Case:
     """One run of ``cswap tokens`` and the golden it must print.
 
     ``argv`` follows ``cswap tokens``. ``state`` sets up the read before
-    the run, ``colour`` turns the styling on, and ``columns`` is the
-    terminal width argparse wraps the help to.
+    the run, ``colour`` turns the styling on, ``terminal`` makes stdout a
+    terminal, and ``columns`` is ``COLUMNS``: the width argparse wraps the
+    help to and, with ``terminal``, the terminal's.
     """
 
     golden: str
@@ -199,6 +220,7 @@ class Case:
     state: str = "complete"
     colour: bool = False
     columns: int = 100
+    terminal: bool = False
 
 
 def _forms(golden: str, *forms: tuple[str, ...], scenario: str = "fleet", **kw) -> list[Case]:
@@ -208,7 +230,8 @@ def _forms(golden: str, *forms: tuple[str, ...], scenario: str = "fleet", **kw) 
 
 # Cases that share a golden print the same bytes and must keep doing so:
 # abbreviations, explicit defaults, the clamped hours and every order of the
-# arguments print what their plain form prints.
+# arguments print what their plain form prints, and a terminal of any width
+# what a pipe gets.
 CASES = [
     *_forms("report.txt", (), ("--hours", "24"), ("--limit", "25"), ("--hours=24", "--limit=25")),
     *_forms("report--192h.txt", ("--hours", "192"), ("--hours=192",), ("--ho", "192"),
@@ -220,23 +243,42 @@ CASES = [
     *_forms("report--min.txt", ("--hours", "0"), ("--hours", "-5")),
     *_forms("report.json", ("--json",), ("--js",), ("--j",)),
     *_forms("report--192h.json", ("--json", "--hours", "192"), ("--hours", "192", "--json"),
-            ("--j", "--ho", "192")),
+            ("--j", "--ho", "192"), ("--json", "--hours", "1000")),
+    *_forms("report--min.json", ("--json", "--hours", "0"), ("--json", "--hours", "-5")),
     *_forms("report--limit0.json", ("--json", "--limit", "0")),
+    # More prompts than the default --limit lists.
+    *_forms("busy.txt", (), ("--limit", "25"), ("--limit=25",), scenario="busy"),
+    *_forms("busy--limit26.txt", ("--limit", "26"), scenario="busy"),
+    *_forms("busy.json", ("--json",), ("--json", "--limit", "25"), scenario="busy"),
+    # A window holds what was sent at or after its start, which can fall
+    # between two whole minutes.
+    *_forms("edges.txt", (), scenario="edges"),
+    *_forms("edges.json", ("--json",), scenario="edges"),
+    *_forms("edges--192h.txt", ("--hours", "192"), scenario="edges"),
+    *_forms("edges--192h.json", ("--json", "--hours", "192"), scenario="edges"),
+    *_forms("edges--23.99h.txt", ("--hours", "23.99"), scenario="edges"),
     Case("report--colour.txt", "fleet", colour=True),
     # Without projects/, the report holds what the ledger kept.
     Case("report.txt", "fleet", state="kept"),
     Case("report.json", "fleet", ("--json",), state="kept"),
     Case("report--reading.txt", "fleet", state="reading"),
+    Case("report--reading--colour.txt", "fleet", state="reading", colour=True),
     Case("report--reading.json", "fleet", ("--json",), state="reading"),
     Case("report--failed.txt", "fleet", state="failed"),
+    Case("report--failed--colour.txt", "fleet", state="failed", colour=True),
     Case("report--failed.json", "fleet", ("--json",), state="failed"),
     Case("empty.txt", "fleet", state="empty"),
     Case("empty.json", "fleet", ("--json",), state="empty"),
     # A removed account, a prompt split by a switch, calls just after one,
     # a subagent and a long project name.
     Case("switches.txt", "switches"),
+    Case("switches--colour.txt", "switches", colour=True),
     Case("switches--192h.txt", "switches", ("--hours", "192")),
     Case("switches--192h.json", "switches", ("--json", "--hours", "192")),
+    *[Case(golden, scenario, argv, columns=columns, terminal=True)
+      for golden, scenario, argv in (("report.txt", "fleet", ()), ("switches.txt", "switches", ()),
+                                     ("report.json", "fleet", ("--json",)))
+      for columns in (60, 80)],
     *_forms("help--100.txt", ("--help",), ("-h",), scenario="none"),
 ]
 
@@ -257,11 +299,16 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     monkeypatch.setattr(sys, "argv", ["cswap", "tokens", *case.argv])
     monkeypatch.setenv("COLUMNS", str(case.columns))
     capsys.readouterr()
+    if case.terminal:
+        # Captured stdout that says it is a terminal, which printer asks.
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+        assert printer.terminal_columns() == case.columns
     try:
         cli._tokens_command(list(case.argv))
     except SystemExit as exc:  # --help
         assert exc.code == 0
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
+    assert err == ""
     return out if case.golden.endswith(".json") else _encode(out)
 
 
@@ -308,7 +355,8 @@ def _check_golden(case: Case, actual: str, update: bool) -> None:
 
 
 def _case_id(case: Case) -> str:
-    return f"{case.golden}@{case.state}:{' '.join(case.argv) or 'no-args'}"
+    terminal = f"@terminal-{case.columns}" if case.terminal else ""
+    return f"{case.golden}@{case.state}{terminal}:{' '.join(case.argv) or 'no-args'}"
 
 
 def _update() -> bool:
