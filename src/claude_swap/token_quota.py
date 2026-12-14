@@ -73,8 +73,8 @@ from claude_swap.usage_readings import RESET_TOLERANCE_S, Point
 MIN_PCT, MAX_PCT = 20, 99
 # A row's change shows once this many counted weeks precede its last one.
 CHANGE_MIN_WEEKS = 3
-# How far from its plan's median an account's median is marked, once the
-# plan has this many medians.
+# An account whose median lies more than this factor from its plan's median
+# is marked, once that many of the plan's accounts have a median.
 OUTLIER_FACTOR = 1.5
 OUTLIER_MIN_ACCOUNTS = 3
 _HOUR_S = 3600
