@@ -60,12 +60,12 @@ window's of each day, the newest first wherever a date fits before the
 next one, and right of the rule the running window's (its time of day for
 a 5-hour window whose bounds stand). A window takes two cells and a
 billing period :data:`BILLING_CELLS`, so its date fits under it, while
-that leaves room for three periods, or for each where there are fewer.
-``now`` and the percentage follow the running window on the first line
-and ``last`` on the second while that leaves the windows
-:data:`MIN_TALL_CELLS` cells, or all the longest row takes; else the
-percentage alone stays. A row cut to its newest windows shows ``‹`` on its
-lowest line.
+that leaves room for three periods beside the ``‹`` of a cut row, or for
+each where there are fewer. ``now`` and the percentage follow the running
+window on the first line and ``last`` on the second while that leaves the
+windows :data:`MIN_TALL_CELLS` cells, or all the longest row takes; else
+the percentage alone stays. A row cut to its newest windows shows ``‹`` on
+its lowest line.
 """
 
 from __future__ import annotations
@@ -591,7 +591,8 @@ def _tall_layout(rows: Sequence[_Row], columns: int) -> TallLayout:
 
     The figures stay while the area keeps the longest row's windows, or
     :data:`MIN_TALL_CELLS` cells of them; a billing period takes
-    :data:`BILLING_CELLS` while three periods fit so, or as many as it has.
+    :data:`BILLING_CELLS` while three periods fit so beside the ``‹`` of a
+    cut row, or every period where there are fewer.
     """
     label_width = max((cell_len(row.label) for row in rows), default=0)
     room = columns - (_TALL_INDENT + label_width + 1 + _AXIS_W + 2) - 1
@@ -600,7 +601,10 @@ def _tall_layout(rows: Sequence[_Row], columns: int) -> TallLayout:
     for figures in (True, False):
         tail = max((text.cell_len for row in rows for text in _tails(row, figures, Palette.DARK)), default=0)
         space = room - max(1 + tail, starts)
-        billing = BILLING_CELLS if space // BILLING_CELLS >= min(periods, 3) else _WINDOW_CELLS
+        slots = space // BILLING_CELLS
+        # A cut row gives one slot to its ‹.
+        shown = slots if periods <= slots else slots - 1
+        billing = BILLING_CELLS if shown >= min(periods, 3) else _WINDOW_CELLS
         need = max(
             (len(row.past) * (billing if row.kind == "billing" else _WINDOW_CELLS) for row in rows), default=0
         )

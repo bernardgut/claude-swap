@@ -1,10 +1,10 @@
 Tokens this computer sent per window (input + cache): the|
 use, not the limit|
   1  max1@example.com  · Max 5x|
-     billing   1.2G ┤               █      │   now 48M|
-                    ┤        ▅      █      │   last 1.2G|
-                  0 ┤ ‹      █      █      │▁|
-                             Oct 3  Nov 3  │Dec 3|
+     billing   1.2G ┤    ▂   ▂       ▂   █ │   now 48M|
+                    ┤  ▂ █ ▇ █ ▆ ▂ ▄ █ ▅ █ │   last 1.2G|
+                  0 ┤‹ █ █ █ █ █ █ █ █ █ █ │▁|
+                         Mar 3 Jun 3 Sep 3 │Dec 3|
      7d        324M ┤  ▁ ▅       ▅ ▁ ▄   █ │   now 48M  62%|
                     ┤  █ █ ▃   ▃ █ █ █   █ │   last 324M|
                   0 ┤‹ █ █ █ ▇ █ █ █ █ ▇ █ │▄|

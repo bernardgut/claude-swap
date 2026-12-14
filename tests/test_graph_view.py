@@ -709,6 +709,21 @@ class TestTall:
         # Too close for its date, each period's goes.
         assert _dates(billing) == " " * 12
 
+    def test_a_cut_billing_row_keeps_seven_cells_while_three_periods_show(self):
+        # Five closed periods: the windows get the width less 33 columns, and
+        # the ‹ of a cut row takes one period's cells.
+        graph = _graph(_account(billing=(5 * M,) * 6, billing_incomplete=()))
+        layouts = {columns: graph_view.tall_layout(graph, columns) for columns in (53, 54, 60, 61)}
+        assert {columns: (page.billing_cells, page.area) for columns, page in layouts.items()} == {
+            53: (2, 10), 54: (2, 10), 60: (2, 10), 61: (7, 28)}
+        billing = _measure(_tall(graph, 61), "billing")
+        assert _area(billing[2]) == "‹      █      █      █      "
+        starts = [window.start for window in graph.accounts[0].series.billing.windows]
+        assert _dates(billing) == " " * 7 + "".join(f"{_day(start):<7}" for start in starts[2:5])
+        # Three closed periods keep seven cells where all three fit.
+        three = _graph(_account(billing=(5 * M,) * 4, billing_incomplete=()))
+        assert [graph_view.tall_layout(three, columns).billing_cells for columns in (53, 54)] == [2, 7]
+
     def test_dates_go_newest_first_a_blank_apart_and_before_the_rule(self):
         # Weeks from Oct 7 at noon UTC: the first week of a month carries its
         # date where it fits, Dec 2's runs into the rule.
