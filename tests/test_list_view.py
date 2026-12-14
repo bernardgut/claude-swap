@@ -350,18 +350,17 @@ class TestTerminal:
 
 
 class TestPalette:
-    def test_the_terminal_and_theme_choose_the_palette(self, monkeypatch):
-        assert list_view.palette() == Palette.DARK
+    @pytest.mark.parametrize("color_system, dark, light", [
+        ("truecolor", Palette.DARK, Palette.LIGHT),
+        ("256", Palette.DARK, Palette.LIGHT),
+        ("standard", Palette.BASIC, Palette.BASIC),
+    ])
+    def test_the_terminal_and_theme_choose_the_palette(self, monkeypatch, color_system, dark, light):
+        monkeypatch.setattr(list_view, "_COLOR_SYSTEM", color_system)
+        assert list_view.palette() == dark
         printer.set_theme("light")
         try:
-            assert list_view.palette() == Palette.LIGHT
-        finally:
-            printer.set_theme("dark")
-        monkeypatch.setattr(list_view, "_console", None)
-        monkeypatch.setattr(list_view, "_COLOR_SYSTEM", "standard")
-        printer.set_theme("light")
-        try:
-            assert list_view.palette() == Palette.BASIC
+            assert list_view.palette() == light
         finally:
             printer.set_theme("dark")
 
