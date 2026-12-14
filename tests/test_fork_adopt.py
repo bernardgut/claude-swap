@@ -9,6 +9,7 @@ layout A3 writes. The tests go through ``tokens.Ledger`` and
 import dataclasses
 import errno
 import json
+import logging
 import os
 import pathlib
 import stat
@@ -774,10 +775,10 @@ def test_a_held_ledger_lock_leaves_the_takeover_to_a_later_load(env):
     assert len(ledger._requests) == 4
 
 
-def test_a_load_that_found_the_ledger_lock_held_saves_nothing_when_the_holder_built_no_ledger(env):
+def test_a_load_that_found_the_ledger_lock_held_saves_nothing_when_the_holder_built_no_ledger(env, caplog):
     # A holder whose takeover failed or was stopped leaves no ledger file; a
     # ledger this load built from the transcripts would keep A3's from ever
-    # being taken over.
+    # being taken over. The log says why this load's figures failed.
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m9", inp=42)])
@@ -786,9 +787,11 @@ def test_a_load_that_found_the_ledger_lock_held_saves_nothing_when_the_holder_bu
     held = FileLock(backup / "history" / tokens.LOCK_FILENAME, timeout=0)
     assert held.acquire()
     try:
-        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     finally:
         held.release()
+    assert "A3 token ledger not taken over yet: its lock is held" in caplog.text
     assert not ledger.refresh(ROSTER, force=True)
     assert not ledger.cache_path.exists()
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))

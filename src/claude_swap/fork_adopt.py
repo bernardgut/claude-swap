@@ -131,7 +131,10 @@ def _adopt_ledger(backup_root: Path, cache_path: Path, lock_path: Path) -> bool:
     make_private_dir(cache_path.parent)
     lock = FileLock(lock_path, timeout=0)
     if not lock.acquire(timeout=0):
-        return os.path.lexists(cache_path)
+        if os.path.lexists(cache_path):
+            return True
+        _logger.info("A3 token ledger not taken over yet: its lock is held")
+        return False
     try:
         if os.path.lexists(cache_path):
             return True  # built by another process meanwhile
