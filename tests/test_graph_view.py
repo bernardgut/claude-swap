@@ -858,10 +858,36 @@ class TestTall:
         assert any("\x1b[" in line for line in coloured)
         assert [_strip(line) for line in coloured] == _tall(graph, 80)
 
+    def test_a_tall_page_is_drawn_at_least_forty_columns_wide(self):
+        assert _tall(_graph(_team()), 20) == _tall(_graph(_team()), 40)
 
+
+def _reset_since(account: GraphAccount) -> GraphAccount:
+    """``account`` with each window of its reading reset an hour ago, so no row shows a percentage."""
+    series = account.series
+
+    def passed(row: Series | None) -> Series | None:
+        return replace(row, resets_at=_iso(NOW - H)) if row is not None else None
+
+    return replace(account, series=replace(series, seven_day=passed(series.seven_day),
+                                           scoped=tuple(map(passed, series.scoped)),
+                                           five_hour=passed(series.five_hour)))
+
+
+# Each kind of made-up account (_made_up_account), drawn alone: its number,
+# and whether each window of its reading has reset since.
+TALL_KINDS = {
+    "no-5h": (1, False), "no-7d": (2, False), "billing-only": (3, False), "every-row": (4, False),
+    "every-row-reset": (4, True),
+}
+
+
+@pytest.mark.parametrize(("number", "reset"), list(TALL_KINDS.values()), ids=list(TALL_KINDS))
 @pytest.mark.parametrize("days", HISTORY_DAYS)
-def test_every_tall_page_fits_its_width(days):
-    graph = _made_up_graph(days, 1)
+def test_every_tall_page_fits_its_width(days, number, reset):
+    made_up = _made_up_graph(days, 4)
+    account = made_up.accounts[number - 1]
+    graph = replace(made_up, accounts=(_reset_since(account) if reset else account,))
     for columns in WIDTHS:
         lines = _tall(graph, columns)
         assert all(cell_len(line) <= columns for line in lines), columns
