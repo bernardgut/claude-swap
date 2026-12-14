@@ -189,9 +189,7 @@ migration of the backup root may wipe. Each ``projects/`` folder read has a
 ledger of its own (:func:`_ledger_names`), so the transcripts of another
 ``CLAUDE_CONFIG_DIR`` keep a history apart. Without a ledger file, the
 first refreshes build it from the transcripts, back to Claude Code's
-cleanup line; where the fork build A3 left its ledger, the default
-profile's ledger is first built from that one (``fork_adopt``). The ledger
-``cswap tokens`` of the 1.6.0 release keeps in
+cleanup line. The ledger ``cswap tokens`` of the 1.6.0 release keeps in
 ``cache/tokens_ledger.json`` is neither read nor written. ``modelsFrom`` is
 the time from which the sums per model are complete, the history start in
 a ledger built from the transcripts; a sum restricted to a model that
@@ -1267,8 +1265,8 @@ class Ledger:
         self._copies: dict[str, list[str]] = {}
 
         if cache_name == CACHE_FILENAME:
-            # This machine's ledger and readings of the fork build A3, taken
-            # over on the first load (fork_adopt); a load that leaves the
+            # Where the fork build A3 left its ledger and readings, the first
+            # load takes them over (fork_adopt); a load that leaves the
             # takeover to a later one neither scans nor saves.
             from claude_swap import fork_adopt
 

@@ -22,10 +22,6 @@ the backup root may wipe:
 * ``.usage-readings.lock`` is the writers' lock, named apart from the
   usage store's ``cache/.usage.lock``.
 
-The readings the fork build A3 kept in ``cache/usage_readings/`` are
-copied in before the first pass writes or the token ledger first loads
-(``fork_adopt``).
-
 A row is one JSON object per line, keys in this order::
 
     {"ts":T,"tag":"<identity tag>","acct":8,"h5":61,"h5_reset":T,"d7":73,
@@ -295,8 +291,9 @@ def _record(backup_root: Path, readings: Iterable[Reading], now: float) -> int:
         _logger.debug("Usage readings: lock busy, the change waits for a later pass")
         return 0
     try:
-        # This machine's readings of the fork build A3 come first (fork_adopt);
-        # while a copy cannot be written, the pass writes nothing.
+        # The readings the fork build A3 kept in cache/usage_readings/ are
+        # copied in first (fork_adopt); while a copy cannot be written, the
+        # pass writes nothing.
         from claude_swap import fork_adopt
 
         if not fork_adopt.copy_readings(backup_root):
