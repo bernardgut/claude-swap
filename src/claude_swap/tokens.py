@@ -2327,6 +2327,11 @@ class Ledger:
 
         return timeline, credit
 
+    def request_count(self) -> int:
+        """How many requests the ledger holds one by one (:data:`RETENTION_S`):
+        what the time of a save, or of sums over many windows, grows with."""
+        return len(self._requests)
+
     def coverage(self) -> Coverage:
         """How far the ledger has read (see :class:`Coverage`)."""
         return Coverage(

@@ -17836,6 +17836,130 @@ class TestTokenBudgetOrigin:
         assert "tokens" not in payloads[1]["active"]
 
 
+class TestTokenGraph:
+    """The rows of ``cswap tokens --graph`` (graph_slots, token_graph)."""
+
+    DATA = {"sequence": [3, 1, 5], "accounts": {
+        "1": {"email": "one@example.com", "organizationUuid": "org-1"},
+        "3": {"email": "dev@example.com", "organizationUuid": "org-a", "alias": "acme"},
+        "5": {"email": "dev@example.com", "organizationUuid": "org-b"},
+    }}
+
+    def test_the_named_accounts_in_list_order_each_once(self, temp_home: Path):
+        switcher = ClaudeAccountSwitcher()
+        assert switcher.graph_slots([], self.DATA) == ["3", "1", "5"]
+        assert switcher.graph_slots(["5", "ACME", "5", "one@example.com"], self.DATA) == ["3", "1", "5"]
+        assert switcher.graph_slots(["1"], self.DATA) == ["1"]
+
+    @pytest.mark.parametrize("identifier, error, message", [
+        ("9", AccountNotFoundError, "^Account-9 does not exist$"),
+        ("nobody", AccountNotFoundError, "^No account found with identifier: nobody$"),
+        ("dev@example.com", ConfigError, "ambiguous"),
+    ])
+    def test_a_name_for_no_single_account_is_refused(self, temp_home: Path, identifier, error, message):
+        with pytest.raises(error, match=message):
+            ClaudeAccountSwitcher().graph_slots(["1", identifier], self.DATA)
+
+    def _graph_switcher(self, temp_home: Path, sample_sequence_data: dict, now: float) -> ClaudeAccountSwitcher:
+        """``TestTokenFigures``' two slots, slot 2 credited with the transcript's
+        2,100 tokens sent, and a stored reading for each with a weekly
+        window resetting in two days, slot 1's read a day ago."""
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        switcher = figures._switcher(sample_sequence_data, now)
+        usage = {"seven_day": {"pct": 40.0, "resets_at": figures._iso(now + 2 * 86400)}}
+        switcher._usage_store.adopt(
+            {"1": (usage, 86400.0), "2": (usage, 60.0)},
+            {"1": ("test@example.com", ""), "2": ("account2@example.com", "")},
+        )
+        return switcher
+
+    def test_each_account_has_rows_from_its_stored_reading_and_the_ledger(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        graph = switcher.token_graph()
+        assert [account.number for account in graph.accounts] == [1, 2]
+        first, second = graph.accounts
+        assert first.email == "test@example.com" and first.alias is None and first.tag is None
+        # Slot 1's login is not readable here; its stored reading still gives it rows.
+        assert [row.label for row in first.series.rows()] == ["billing", "7d"]
+        assert [row.label for row in second.series.rows()] == ["billing", "7d"]
+        for row in (second.series.billing, second.series.seven_day):
+            assert (row.now.sent, row.now.received, row.now.complete) == (2100, 30, True)
+        assert first.series.seven_day.now.sent == 0
+        assert second.series.seven_day.pct_now(graph.now) == 40.0
+        assert graph.coverage is not None and not graph.failed
+
+    def test_the_named_accounts_only_and_the_weeks_asked_for(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        whole = switcher.token_graph(["2"])
+        assert [account.number for account in whole.accounts] == [2]
+        weeks = whole.accounts[0].series.seven_day.windows
+        # The history reaches back to Claude Code's cleanup line, 30 days.
+        assert len(weeks) >= 5 and weeks[0].start <= now - 30 * 86400 < weeks[0].end
+        one = switcher.token_graph(["2"], weeks=1).accounts[0].series.seven_day.windows
+        assert one == weeks[-2:]
+
+    def test_an_email_two_accounts_share_keeps_its_tag_when_one_is_named(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        now = time.time()
+        sample_sequence_data["accounts"]["2"].update(organizationUuid="org-b", organizationName="Beta")
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        data = switcher._get_sequence_data()
+        data["accounts"]["2"]["email"] = "test@example.com"
+        switcher._write_json(switcher.sequence_file, data)
+        assert [account.tag for account in switcher.token_graph().accounts] == ["personal", "Beta"]
+        assert [account.tag for account in switcher.token_graph(["2"]).accounts] == ["Beta"]
+
+    def test_no_managed_account_reads_nothing(self, temp_home: Path):
+        switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        with patch("claude_swap.tokens.ledger_for", side_effect=AssertionError("ledger opened")):
+            assert switcher.token_graph() is None
+
+    def test_a_failed_read_gives_no_rows(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, time.time())
+
+        def fail(*_args, **_kwargs):
+            raise OSError("failed read")
+
+        monkeypatch.setattr(tokens.Ledger, "_scan_all", fail)
+        graph = switcher.token_graph()
+        assert (graph.accounts, graph.coverage, graph.failed) == ((), None, True)
+
+    def test_without_transcripts_or_a_ledger_there_is_nothing_to_draw(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        switcher = TestTokenFigures()._switcher(sample_sequence_data, time.time())
+        graph = switcher.token_graph()
+        assert (graph.accounts, graph.coverage, graph.failed) == ((), None, False)
+
+    def test_the_read_leaves_time_for_the_sums_by_the_requests_held(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, time.time())
+        # The budget counts from a start far enough ahead that no floor applies.
+        switcher._token_budget_from = time.monotonic() + 100.0
+        monkeypatch.setattr(tokens.Ledger, "request_count", lambda self: 100_000)
+        deadlines = []
+        refresh = tokens.Ledger.refresh
+
+        def recorded(self, roster, *, deadline=None, cancel=None, force=False):
+            deadlines.append(deadline)
+            return refresh(self, roster, deadline=deadline, cancel=cancel, force=force)
+
+        monkeypatch.setattr(tokens.Ledger, "refresh", recorded)
+        switcher.token_graph()
+        assert deadlines == [pytest.approx(switcher._token_budget_from + tokens.SCAN_BUDGET_S - 0.3 - 0.3)]
+
+
 # The modules a run with the token figures off never loads (tokens.show).
 _TOKEN_MODULES = (
     "claude_swap.tokens", "claude_swap.token_windows", "claude_swap.token_series", "claude_swap.usage_readings",
