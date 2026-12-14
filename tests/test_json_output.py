@@ -1179,6 +1179,38 @@ class TestTokenGraphJson:
             self._graph(self._account(seven_day=null), coverage=self._coverage()))["graph"]["accounts"]
         assert list(row["sevenDay"]) == ["pct", "windows"] and row["sevenDay"]["pct"] is None
 
+    def test_a_row_whose_reading_places_no_window_keeps_an_empty_list(self):
+        from claude_swap.token_series import Series
+
+        # Weekly readings that name no reset, with none recorded: no window to place.
+        fetched = self.at(2026, 12, 20, 8, 30)
+        account = self._account(seven_day=Series("7d", (), 0.0, None, fetched),
+                                scoped=(Series("Fable", (), 0.0, None, fetched),))
+        [row] = json_output.token_graph_to_json(self._graph(account, coverage=self._coverage()))["graph"]["accounts"]
+        reading = {"pct": 0.0, "usageFetchedAt": "2026-12-20T08:30:00Z", "windows": []}
+        assert row["sevenDay"] == reading
+        assert row["scoped"] == [{"name": "Fable", **reading}]
+
+    def test_each_window_keeps_its_flags_and_the_account_its_confirmation(self):
+        from dataclasses import replace
+
+        five_hour = self._account().series.five_hour
+
+        def five_hour_row(approximate: bool) -> dict:
+            windows = tuple(replace(window, approximate=approximate) for window in five_hour.windows)
+            account = self._account(five_hour=replace(five_hour, windows=windows))
+            return json_output.token_graph_to_json(
+                self._graph(account, coverage=self._coverage()))["graph"]["accounts"][0]["fiveHour"]
+
+        # Every window shown was placed by a reading: the account's rebuilds stay confirmed.
+        placed = five_hour_row(False)
+        assert placed["rebuildConfirmed"] is True
+        assert [window["approximate"] for window in placed["windows"]] == [False, False]
+        # Every window rebuilt, the running one too.
+        rebuilt = five_hour_row(True)
+        assert [(window["approximate"], window["current"]) for window in rebuilt["windows"]] == [
+            (True, False), (True, True)]
+
     @pytest.mark.parametrize("offset, known", [(-3600, False), (-1, False), (0, True), (3600, True)])
     def test_cache_counts_are_null_for_a_window_that_starts_before_models_from(self, offset, known):
         models_from = self.at(2026, 11, 11, 13)
