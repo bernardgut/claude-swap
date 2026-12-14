@@ -1083,6 +1083,32 @@ def test_a_readings_copy_that_cannot_be_written_stops_before_the_state_and_a_lat
     assert rows[:-1] == (folder / DECEMBER).read_bytes().splitlines() and json.loads(rows[-1])["h5"] == 55
 
 
+def test_a_recorder_pass_whose_copy_of_a3_s_readings_state_cannot_be_written_writes_nothing_and_a_later_one_copies_it(
+    env, monkeypatch
+):
+    # A row of its own would come with a state of its own, which marks the
+    # copy done, so A3's state would never be copied.
+    backup, _config, _project = env
+    folder = _a3_readings(backup)
+    history = backup / "history"
+    write = fork_adopt.atomic_write_bytes
+
+    def disk_full(path, data, *args, **kwargs):
+        if pathlib.Path(path).name == usage_readings.STATE_FILENAME:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, data, *args, **kwargs)
+
+    # A3's last reading a minute on: no change once A3's state is copied.
+    same = _reset_reading(T0 + 2 * H, T0 + 60)
+    with monkeypatch.context() as patch:
+        patch.setattr(fork_adopt, "atomic_write_bytes", disk_full)
+        assert usage_readings.record(backup, [same], same.ts) == 0
+    assert not (history / usage_readings.STATE_FILENAME).exists()
+    assert (history / DECEMBER).read_bytes() == (folder / DECEMBER).read_bytes()
+    assert usage_readings.record(backup, [same], same.ts) == 0
+    assert (history / usage_readings.STATE_FILENAME).read_bytes() == (folder / "state.json").read_bytes()
+
+
 def test_a_readings_file_that_cannot_be_read_is_left_out_and_the_copy_goes_on(env, monkeypatch):
     # It may never be readable, and the recorder writes nothing until the copy is done.
     backup, config, _project = env
