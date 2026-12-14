@@ -2214,8 +2214,9 @@ def test_a_scan_takes_its_deadline_once_the_ledger_is_loaded(env, monkeypatch, s
 
 
 def test_a_scan_loads_the_config_home_of_when_it_started(env, monkeypatch, tmp_path):
-    # The load thread resolves no path, so one that outlives its command,
-    # or its test, still reads the ledger it was started for.
+    # The load thread takes no path from the environment, so one that
+    # outlives its command, or its test, still reads the ledger it was
+    # started for.
     backup, config, _project = env
     release, _loads = _held_load(monkeypatch)
     scan = tokens.start_scan(backup, ROSTER, time.monotonic())

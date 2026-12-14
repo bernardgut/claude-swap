@@ -392,11 +392,12 @@ def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
     return oauth.format_countdown(avail.resets_ts - now)
 
 
-# How long after the token refresh's deadline a view still waits for its
-# figures, and how long after a command started a late refresh may still
-# save its progress before it is cancelled. Both keep every command inside
-# the five seconds the token work is allowed to add.
+# How long past the token refresh's deadline a view waits for its figures or,
+# when later, until as long after it asks as the ledger's load took: never
+# longer than with the ledger loaded before the usage fetch (_token_counts).
 _TOKEN_WAIT_SLACK_S = 1.0
+# How long after a command started a late refresh may still save its progress
+# before it is cancelled.
 _TOKEN_SAVE_WAIT_S = 4.5
 
 
@@ -7967,10 +7968,11 @@ class ClaudeAccountSwitcher:
         """The token figures of this pass: wait for the ledger to load and
         for its refresh, until ``_TOKEN_WAIT_SLACK_S`` past its deadline or,
         when later, as long after this call as the load took, so the refresh
-        has at least as long after the load as the usage fetch took; then
-        join each slot's usage reading and plan into spans, and sum them in
-        one pass over the ledger. Never raises: a failure, the load's
-        included, shows one note and no figures."""
+        has at least as long after the load as the usage fetch took and the
+        wait ends where it would with the ledger loaded before the fetch;
+        then join each slot's usage reading and plan into spans, and sum
+        them in one pass over the ledger. Never raises: a failure, the
+        load's included, shows one note and no figures."""
         if scan is None or isinstance(scan, TokenView):
             return scan
         from claude_swap import token_windows

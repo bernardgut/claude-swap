@@ -2521,7 +2521,7 @@ def start_refresh(
 ) -> Refresh:
     """Run ``ledger.refresh`` in a daemon thread, so a command can collect
     usage over the network meanwhile. The ledger holds its paths, so the
-    thread resolves none."""
+    thread takes none from the environment."""
     return Refresh(ledger, roster, deadline, force)
 
 
@@ -2569,7 +2569,7 @@ def start_scan(backup_root: Path, roster: Roster, started: float) -> Scan:
     command's start, taken once the ledger is loaded: the load counts
     against the budget, and a refresh that starts after the budget is spent
     still reads for :data:`MIN_SCAN_S`. The config home is resolved here, on
-    the calling thread, so the thread resolves no path.
+    the calling thread, so the thread takes no path from the environment.
     """
     return Scan(backup_root, get_claude_config_home(), roster, started)
 
