@@ -401,6 +401,26 @@ def test_an_a3_ledger_with_no_history_start_and_no_unsplit_hours_gets_its_histor
     assert every == tokens.Count(1110 + 222, 5 + 7, True)
 
 
+@pytest.mark.parametrize("unsplit", [[1], 5], ids=["a-list", "a-number"])
+def test_an_a3_ledger_with_no_history_start_and_unsplit_hours_of_another_shape_starts_its_history_at_a3_s_last_save(
+    env, unsplit
+):
+    # A loss, as A3 marks one loading its own file: a figure that starts
+    # before that save stays a lower bound after a complete read too.
+    backup, config, _project = env
+    now = time.time()
+    raw = _a3_ledger(now) | {"historyFrom": None, "modelsFrom": None, "hours": {}, "windows": {}, "unsplit": unsplit}
+    source = _put_a3(backup, raw)
+    os.utime(source, (now - 3 * H, now - 3 * H))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    saved = source.stat().st_mtime
+    assert ledger.coverage().history_from == saved
+    assert ledger.refresh(ROSTER, force=True) and ledger.coverage().complete
+    assert ledger.coverage().history_from == saved
+    [every, recent] = ledger.span_totals([tokens.Span(ONE, now - 20 * DAY), tokens.Span(TWO, now - 2 * H)], ROSTER)
+    assert (every, recent) == (tokens.Count(1110 + 222, 5 + 7, False), tokens.Count(444, 11, True))
+
+
 @pytest.mark.parametrize("damage, slot_one", [
     (lambda unsplit, now: unsplit[ONE].update({"not-an-hour": [1, 2]}), 2416),
     (lambda unsplit, now: unsplit[ONE].update({tokens._hour_key(now - 36 * DAY): [1]}), 2416),
