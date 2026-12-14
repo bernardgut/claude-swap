@@ -609,3 +609,200 @@ def test_a_cut_row_shows_its_newest_windows_after_the_mark(columns):
         # Right of the rule the running window, or a blank without one.
         for line, rule in ((short, page.rule), (full, wide.rule)):
             assert line[rule] == "│" and (line[rule + 1:rule + 2].strip() == "") is (row.now is None)
+
+
+# -- The tall form ----------------------------------------------------------------
+
+
+def _tall(graph=None, columns=100, palette=Palette.DARK) -> list[str]:
+    return [line.plain for line in graph_view.tall(graph or _graph(_team()), columns, palette)]
+
+
+def _clock(ts: float) -> str:
+    return f"{datetime.fromtimestamp(ts):%H:%M}"
+
+
+def _measure(lines: list[str], label: str) -> list[str]:
+    """The four lines of the measure labelled ``label``: three of bars, then its dates."""
+    at = next(i for i, line in enumerate(lines) if line[5:].startswith(label + " "))
+    return lines[at:at + 4]
+
+
+def _area(line: str) -> str:
+    """The cells between a measure's axis and its rule."""
+    return line[line.index("┤") + 1:line.index("│")]
+
+
+def _dates(measure: list[str]) -> str:
+    """The dates under a measure's windows, the cells left of its rule."""
+    return measure[3][measure[0].index("┤") + 1:measure[3].index("│")]
+
+
+def _after(line: str) -> str:
+    """What follows a measure's rule: the running window's cell and the figures."""
+    return line[line.index("│") + 1:]
+
+
+def _tall_legend(lines: list[str]) -> str:
+    """The prose after the last measure, unwrapped."""
+    last = max(i for i, line in enumerate(lines) if "│" in line and line.startswith("     "))
+    return " ".join(lines[last + 1:])
+
+
+class TestTall:
+    def test_the_mockup(self):
+        billing = [_utc(2026, 10, 9, 6), _utc(2026, 11, 9, 6), _utc(2026, 12, 10, 6)]
+        assert _tall() == [
+            "Tokens this computer sent per window (input + cache): the use, not the limit",
+            "  8  team@example.com  · Team",
+            "     billing  3.6G ┤       ▃      │█  now 3.6G",
+            "                   ┤       █      │█  last 2.9G",
+            "                 0 ┤░      █      │█",
+            f"{'':20}{_day(billing[0]):<7}{_day(billing[1]):<7}│{_day(billing[2])}",
+            "     7d       1.1G ┤      ▅ █   ▄ │▅  now 940M  73%",
+            "                   ┤    ▄ █ █ ▇ █ │█  last 910M",
+            "                 0 ┤  ░ █ █ █ █ █ │█",
+            f"{'':22}{_day(RESET - 7 * WEEK):<12}│{_day(RESET - WEEK)}",
+            "     Fable    310M ┤      ▂ ▆ █ ▇ │▅  now 270M  99%",
+            "                   ┤      █ █ █ █ │█  last 300M",
+            "                 0 ┤    ░ █ █ █ █ │█",
+            f"{'':24}{_day(RESET - 6 * WEEK):<10}│{_day(RESET - WEEK)}",
+            "     5h       290M ┤              │█  now 290M  61%",
+            "                   ┤              │█",
+            "                 0 ┤              │█",
+            f"{'':34}│{_clock(_utc(2026, 12, 20, 6, 20))}",
+            "│ now: right of it the window still running. Columns: billing periods; weeks (7d",
+            "and scoped windows share them); the 5h row shows only the window still running.",
+            "Each measure is scaled to the peak on its axis.",
+            f"░ began before the history ({_day(HISTORY)}; per model {_day(MODELS)}).",
+            "Per-account figures are an estimate: each request is credited from cswap's",
+            "switch log, and the server's usage reading wins where they disagree.",
+        ]
+
+    def test_a_window_fills_twenty_four_steps_of_the_peak_eight_a_line(self):
+        # Each window sends k / 24 of the peak for k in 1, 8, 9, 16, 17 and 24;
+        # the running one 12 / 24.
+        sents = [k * 100 * M for k in (1, 8, 9, 16, 17, 24, 12)]
+        top, middle, bottom, _under = _measure(_tall(_graph(_account(seven_day=_series("7d", sents, 50.0)))), "7d")
+        assert [_area(line)[2:] for line in (top, middle, bottom)] == [
+            "        ▁ █ ",
+            "    ▁ █ █ █ ",
+            "▁ █ █ █ █ █ ",
+        ]
+        assert [_after(line)[0] for line in (top, middle, bottom)] == [" ", "▄", "█"]
+        assert top.split("┤")[0].split()[-1] == "2.4G" and bottom.split("┤")[0].split()[-1] == "0"
+
+    def test_an_undrawn_window_and_one_that_sent_nothing_sit_on_the_lowest_line(self):
+        # The window not drawn sets no scale: the running one is the peak.
+        row = _series("7d", [5 * M, 9 * M, 0, 6 * M], 9.0, incomplete=(1,))
+        top, middle, bottom, _under = _measure(_tall(_graph(_account(seven_day=row))), "7d")
+        assert [_area(line)[-6:] for line in (top, middle, bottom)] == ["▄     ", "█     ", "█ ░ _ "]
+        assert _after(top) == "█  now 6.0M   9%"
+
+    def test_a_billing_period_takes_seven_cells_while_that_leaves_room_for_its_periods(self):
+        # Two closed periods: seven cells each while two fit, else two.
+        layouts = {columns: graph_view.tall_layout(_graph(_team()), columns) for columns in (51, 50, 48)}
+        assert [(page.billing_cells, page.figures) for page in layouts.values()] == [(7, True), (2, True), (7, False)]
+        assert [page.area for page in layouts.values()] == [14, 12, 14]
+        billing = _measure(_tall(_graph(_team()), 50), "billing")
+        assert [_area(line) for line in billing[:3]] == ["          ▃ ", "          █ ", "        ░ █ "]
+        # Too close for its date, each period's goes.
+        assert _dates(billing) == " " * 12
+
+    def test_dates_go_newest_first_a_blank_apart_and_before_the_rule(self):
+        # Weeks from Oct 7 at noon UTC: the first week of a month carries its
+        # date where it fits, Dec 2's runs into the rule.
+        end = _utc(2026, 12, 23, 12)
+        row = _series("7d", [k * M for k in range(1, 12)], 9.0, end=end)
+        measure = _measure(_tall(_graph(_account(seven_day=row, billing=(5 * M,), billing_incomplete=()))), "7d")
+        starts = [end - (11 - i) * WEEK for i in range(10)]
+        assert _dates(measure) == f"{_day(starts[0]):<8}{_day(starts[4]):<12}"
+        assert _after(measure[3]) == _day(end - WEEK)
+
+    def test_the_first_5h_window_of_each_day_carries_its_date(self):
+        windows = tuple(
+            Window(start, start + 5 * H, 1 * M, 0, 0, 0, True, False, False)
+            for start in (_utc(2026, 12, 15, 11, 30), _utc(2026, 12, 15, 12, 30), _utc(2026, 12, 16, 11, 30),
+                          _utc(2026, 12, 16, 12, 30), _utc(2026, 12, 17, 11, 30), _utc(2026, 12, 17, 12, 30),
+                          _utc(2026, 12, 18, 11, 30), _utc(2026, 12, 18, 12, 30))
+        ) + (Window(NOW - H, NOW + 4 * H, 1 * M, 0, 0, 0, True, False, True),)
+        five = Series("5h", windows, 30.0, _iso(NOW + 4 * H), NOW - 60)
+        measure = _measure(_tall(_graph(_account(five_hour=five, billing=(5 * M,), billing_incomplete=()))), "5h")
+        # Dec 18's date would run into the rule, and Dec 16's into Dec 17's.
+        assert _dates(measure) == f"{_day(_utc(2026, 12, 15, 12)):<8}{_day(_utc(2026, 12, 17, 12)):<8}"
+        assert _after(measure[3]) == _clock(NOW - H)
+
+    def test_the_rule_carries_the_running_window_s_start_only_while_its_bounds_stand(self):
+        rebuilt = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(1,))
+        lines = _tall(_graph(_account(five_hour=rebuilt)))
+        assert _after(_measure(lines, "5h")[3]) == ""
+        assert _after(_measure(lines, "5h")[2]) == "░"
+        confirmed = replace(rebuilt, rebuild_confirmed=True)
+        lines = _tall(_graph(_account(five_hour=confirmed)))
+        assert _after(_measure(lines, "5h ≈")[3]) == _clock(NOW - 3 * H)
+        idle = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW - H, running=False)
+        assert _after(_measure(_tall(_graph(_account(five_hour=idle))), "5h")[3]) == ""
+
+    def test_the_figures_give_way_to_the_percentage_while_fewer_than_eight_windows_fit(self):
+        sents = [(k % 8 + 1) * M for k in range(40)]
+        graph = _graph(_account(seven_day=_series("7d", sents, 20.0), billing=(5 * M,), billing_incomplete=()))
+        wide, narrow = graph_view.tall_layout(graph, 53), graph_view.tall_layout(graph, 52)
+        assert (wide.figures, wide.area, narrow.figures) == (True, 16, False)
+        top, middle, _bottom, _under = _measure(_tall(graph, 52), "7d")
+        assert _after(top)[1:] == "  20%" and _after(middle)[1:] == ""
+        top, middle, _bottom, _under = _measure(_tall(graph, 53), "7d")
+        assert _after(top)[1:] == "  now 8.0M  20%" and _after(middle)[1:] == "  last 7.0M"
+
+    def test_a_row_with_more_windows_than_fit_shows_the_newest_behind_a_mark_on_its_lowest_line(self):
+        sents = [(k % 8 + 1) * M for k in range(40)]
+        graph = _graph(_account(seven_day=_series("7d", sents, 20.0), billing=(5 * M,), billing_incomplete=()))
+        lines = _tall(graph, 60)
+        page = graph_view.tall_layout(graph, 60)
+        top, middle, bottom, _under = _measure(lines, "7d")
+        slots = page.area // 2
+        lead = page.area - slots * 2
+        assert _area(bottom)[lead] == "‹" and _area(top)[lead] == _area(middle)[lead] == " "
+        # The newest closed windows, as on a page wide enough for all of them.
+        whole = _measure(_tall(graph, 200), "7d")[2]
+        assert _area(bottom)[lead + 2:] == _area(whole)[-(slots - 1) * 2:]
+        assert "‹ older windows left out." in _tall_legend(lines)
+        assert "‹" not in _tall_legend(_tall(graph, 200))
+
+    def test_the_legend_says_each_measure_is_scaled_to_its_axis(self):
+        legend = _tall_legend(_tall(_graph(_account(seven_day=_series("7d", [5 * M, 0, 6 * M], 9.0)))))
+        assert "Each measure is scaled to the peak on its axis. _ nothing sent." in legend
+        assert legend.endswith(ESTIMATE_NOTE)
+
+    def test_every_account_and_the_still_reading_line(self):
+        lines = _tall(_graph(_team(), _ultra(), coverage=_coverage(pending_until=NOW - 2 * DAY)))
+        assert [line for line in lines if line[3:5] == "  " and "@" in line] == [
+            "  8  team@example.com  · Team", " 14  ultra@example.com  · Ultra"]
+        assert graph_view.STILL_READING in _tall_legend(lines)
+
+    def test_bars_take_one_span_per_run(self, truecolor):
+        lines = [list_view.to_ansi(line) for line in graph_view.tall(_graph(_team()), 100, Palette.DARK)]
+        bottom = _measure([_strip(line) for line in lines], "7d")[2]
+        coloured = lines[[_strip(line) for line in lines].index(bottom)]
+        assert "\x1b[2m░\x1b[0m \x1b[38;2;232;228;222m█\x1b[0m" in coloured
+        assert coloured.endswith("\x1b[2m│\x1b[0m\x1b[38;2;232;228;222m█\x1b[0m")
+
+    @pytest.mark.parametrize("palette", [Palette.DARK, Palette.LIGHT, Palette.BASIC], ids=["dark", "light", "basic"])
+    def test_without_its_colour_codes_the_tall_page_is_the_plain_one(self, truecolor, palette):
+        graph = _graph(_team(), coverage=_coverage(pending_until=NOW - 2 * DAY))
+        coloured = [list_view.to_ansi(line) for line in graph_view.tall(graph, 80, palette)]
+        assert any("\x1b[" in line for line in coloured)
+        assert [_strip(line) for line in coloured] == _tall(graph, 80)
+
+
+@pytest.mark.parametrize("days", HISTORY_DAYS)
+def test_every_tall_page_fits_its_width(days):
+    graph = _made_up_graph(days, 1)
+    for columns in WIDTHS:
+        lines = _tall(graph, columns)
+        assert all(cell_len(line) <= columns for line in lines), columns
+        assert all(line == line.rstrip() for line in lines), columns
+        page = graph_view.tall_layout(graph, columns)
+        measures = [line for line in lines if line.startswith("     ") and "│" in line]
+        assert measures and {line.index("│") for line in measures} == {page.rule}, columns
+        assert {line.index("┤") for line in measures if "┤" in line} == {page.lead - 1}, columns
+        assert lines == _tall(graph, columns), columns

@@ -70,7 +70,7 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 ## `cswap tokens --graph --json`
 
-`{"schemaVersion": 1, "accountsEstimated": true, "graph": {"accounts": […]}, "tokenScan": {…}}`: every window `cswap tokens --graph` can draw, oldest first, each row from the window that holds the history start or, with `--weeks N`, the time N weeks ago. What the windows are, and when one counts in full, is in [tokens.md](tokens.md#token-use-over-time).
+`{"schemaVersion": 1, "accountsEstimated": true, "graph": {"accounts": […]}, "tokenScan": {…}}`: every window `cswap tokens --graph` can draw, oldest first, each row from the window that holds the history start or, with `--weeks N`, the time N weeks ago. What the windows are, and when one counts in full, is in [tokens.md](tokens.md#token-use-over-time). `--tall` takes no `--json`.
 
 Each account, in list order, has `number`, `email` and `alias` (when one is set), then:
 
