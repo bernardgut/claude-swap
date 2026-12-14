@@ -110,6 +110,24 @@ class TestComplete:
     def test_a_window_is_complete_once_nothing_unread_can_add_to_it(self, coverage, start, end, fragment, done):
         assert token_series.complete(start, end, coverage, fragment) is done
 
+    @pytest.mark.parametrize("coverage, start, per_model, before", [
+        (_coverage(history_from=None, scanned_at=None), NOW - DAY, False, True),
+        (_coverage(), NOW - 40 * DAY - 1, False, True),
+        (_coverage(), NOW - 40 * DAY, False, False),
+        (_coverage(models_from=NOW - 20 * DAY), NOW - 21 * DAY, False, False),
+        (_coverage(models_from=NOW - 20 * DAY), NOW - 21 * DAY, True, True),
+        (_coverage(models_from=NOW - 20 * DAY), NOW - 20 * DAY, True, False),
+        # After the fold line every request is kept with its model.
+        (_coverage(models_from=NOW - 2 * DAY), NOW - 7 * DAY, True, False),
+        # Unread files make a window incomplete, not early.
+        (_coverage(pending_until=NOW), NOW - 2 * DAY, False, False),
+    ], ids=["no-history-start", "before-the-history", "at-the-history-start", "all-models-before-the-model-start",
+            "model-before-its-start", "model-at-its-start", "model-after-the-fold-line", "unread-files"])
+    def test_a_window_began_before_its_history_where_complete_says_so(self, coverage, start, per_model, before):
+        assert token_series.before_history(start, coverage, per_model) is before
+        if coverage.scanned_at is not None and before:
+            assert not token_series.complete(start, start + DAY, coverage, "fable" if per_model else None)
+
     def test_on_windows_only_the_fold_line_completes_a_window_while_files_are_unread(self, monkeypatch):
         monkeypatch.setattr(sys, "platform", "win32")
         coverage = _coverage(pending_until=NOW - 3 * DAY)

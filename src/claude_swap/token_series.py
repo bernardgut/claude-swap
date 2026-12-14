@@ -269,17 +269,26 @@ def _reset(resets_at: object) -> float | None:
     return float(round(reset)) if reset is not None else None
 
 
+def before_history(start: float, coverage: Coverage, per_model: bool = False) -> bool:
+    """Whether a window that starts at ``start`` begins before the history
+    that holds all of its sum: before the history start, or for a per-model
+    window (``per_model``) that starts before the fold line, before
+    ``modelsFrom`` (module docstring, "Complete"). True for every window
+    while there is no history start."""
+    history_from = coverage.history_from
+    if history_from is None or start < history_from:
+        return True
+    return (
+        per_model
+        and start < coverage.ingest_from
+        and (coverage.models_from is None or start < coverage.models_from)
+    )
+
+
 def complete(start: float, end: float, coverage: Coverage, fragment: str | None = None) -> bool:
     """Whether the sum of a window, of the models ``fragment`` selects when
     given, is final (module docstring, "Complete")."""
-    history_from = coverage.history_from
-    if coverage.scanned_at is None or history_from is None or start < history_from:
-        return False
-    if (
-        fragment is not None
-        and start < coverage.ingest_from
-        and (coverage.models_from is None or start < coverage.models_from)
-    ):
+    if coverage.scanned_at is None or before_history(start, coverage, fragment is not None):
         return False
     return coverage.covers(start) or end <= coverage.ingest_from
 
