@@ -167,9 +167,14 @@ def to_ansi(text: Text) -> str:
 
 
 def wrap(text: Text | str, columns: int) -> list[Text]:
-    """``text`` word-wrapped into lines of at most ``columns`` cells, each
-    without trailing blanks; a word longer than a line is folded."""
-    lines = list((Text(text) if isinstance(text, str) else text).wrap(_get_console(), columns))
+    """``text`` word-wrapped into lines of at most ``columns`` cells (a
+    width under one is taken as one), each without trailing blanks; a word
+    longer than a line is folded. The layout settings ``text`` carries
+    (``justify``, ``overflow``, ``no_wrap``) change no line."""
+    source = Text(text) if isinstance(text, str) else text
+    lines = list(source.wrap(
+        _get_console(), max(1, columns), justify="left", overflow="fold", no_wrap=False
+    ))
     for line in lines:
         line.rstrip()
     return lines

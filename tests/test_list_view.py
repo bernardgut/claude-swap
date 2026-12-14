@@ -397,6 +397,20 @@ class TestWrap:
     def test_a_line_break_starts_a_new_line(self):
         assert [line.plain for line in list_view.wrap("two\nlines here", 40)] == ["two", "lines here"]
 
+    @pytest.mark.parametrize("settings", [
+        {"overflow": "ellipsis"}, {"overflow": "crop"}, {"no_wrap": True},
+        {"justify": "right"}, {"justify": "center"}, {"justify": "full"},
+    ], ids=["ellipsis", "crop", "no-wrap", "right", "center", "full"])
+    def test_the_text_s_own_alignment_and_overflow_change_no_line(self, settings):
+        prose = "Tokens this computer sent per window " + "x" * 45 + " end"
+        lines = ["Tokens this computer sent per window", "x" * 40, "xxxxx end"]
+        assert [line.plain for line in list_view.wrap(prose, 40)] == lines
+        assert [line.plain for line in list_view.wrap(Text(prose, **settings), 40)] == lines
+
+    @pytest.mark.parametrize("columns", [0, -1])
+    def test_a_width_under_one_cell_is_taken_as_one(self, columns):
+        assert [line.plain for line in list_view.wrap("ab", columns)] == ["a", "b"]
+
 
 # ---------------------------------------------------------------------------
 # list_accounts / status end to end
