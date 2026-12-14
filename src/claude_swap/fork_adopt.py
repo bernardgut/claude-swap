@@ -46,19 +46,20 @@ is dropped, so the add is replayed once (:func:`_without_replaced_adds`).
 
 A3 also keeps ``unsplit`` hours, sent and received tokens per hour with no
 model, before its ``modelsFrom``; this build's layout has no such sums.
-Each becomes a cell of the model ``?`` in the hourly sums, its sent tokens
-as input and its received tokens as output, so every total over all models
-stays A3's while the cache split of those hours is unknown
-(:func:`_take_unsplit`). ``modelsFrom`` is carried no earlier than the
-hour after the newest of them, as A3 loads it, so a sum restricted to a
-model that reaches back before it stays a lower bound. This build drops
-``modelsFrom`` where there is no history start, so when A3 saved its
-ledger before its first complete read, with no ``historyFrom``, taking
-unsplit hours over moves the history start to A3's last save. A damaged
-unsplit hour is left out and moves ``historyFrom`` there too, as A3 marks
-a loss; so does damage in the hourly sums an unsplit hour joins, which are
-replaced while the unsplit hour still counts, as A3 drops them and keeps
-it.
+Each becomes a cell of the model ``?`` in the hourly sums, its sent tokens,
+cache tokens included, as input and its received tokens as output, so
+every total over all models stays A3's while the cache split of those
+hours is unknown (:func:`_take_unsplit`). ``modelsFrom`` is carried no
+earlier than the hour after the newest of them, as A3 loads it, so a sum
+restricted to a model, and the cache counts of any sum
+(``token_series.Window``), that reach back before it stay lower bounds.
+This build drops ``modelsFrom`` where there is no history start, so when
+A3 saved its ledger before its first complete read, with no
+``historyFrom``, taking unsplit hours over moves the history start to A3's
+last save. A damaged unsplit hour is left out and moves ``historyFrom``
+there too, as A3 marks a loss; so does damage in the hourly sums an
+unsplit hour joins, which are replaced while the unsplit hour still
+counts, as A3 drops them and keeps it.
 
 A3's read offsets are not carried. This build's entry for a transcript also
 names its session, when it begins and its ``session-owner`` record, which A3
