@@ -16921,28 +16921,32 @@ class TestTokenFigures:
 
     @contextmanager
     def _load_awaiting_a_usage_request(self, now: float):
-        """Stand in for the usage endpoint, over any stand-in entered before,
-        and hold each load of the ledger until a usage request has gone out,
-        ten seconds at most. Gives a list of, per load, whether one went out
-        meanwhile."""
+        """Stand in for the usage endpoint, over any stand-in entered before;
+        hold each load of the ledger until a usage request has gone out, and
+        each usage request until a load has begun, ten seconds at most. Gives
+        two lists: per load, whether a request went out meanwhile, and per
+        request, whether a load had begun."""
         import threading
 
-        requested = threading.Event()
+        requested, loading = threading.Event(), threading.Event()
         response = self._usage_response(now)
         loads: list[bool] = []
+        requests: list[bool] = []
         load = tokens.ledger_for
 
         def urlopen(*_args, **_kwargs):
             requested.set()
+            requests.append(loading.wait(timeout=10.0))
             return response
 
         def ledger_for(*args, **kwargs):
+            loading.set()
             loads.append(requested.wait(timeout=10.0))
             return load(*args, **kwargs)
 
         with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=urlopen), \
              patch("claude_swap.tokens.ledger_for", side_effect=ledger_for):
-            yield loads
+            yield loads, requests
 
     @pytest.mark.parametrize("view", ["list", "status"])
     @pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
@@ -16952,8 +16956,8 @@ class TestTokenFigures:
     ):
         # A large ledger takes a second or more to load, as long as a fetch
         # of several accounts' usage: the two overlap rather than add up.
-        # The load here waits for a usage request, which only a fetch that
-        # runs meanwhile sends.
+        # The load here waits for a usage request and each request for the
+        # load to begin, which a load before or after the fetch never sees.
         now = time.time()
         self._transcript(temp_home, now)
         switcher = self._switcher(sample_sequence_data, now, switched=False)
@@ -16961,10 +16965,11 @@ class TestTokenFigures:
         live = ActiveCredentials(json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}}), False)
         with self._patched(switcher, now), \
              patch.object(switcher, "_read_active_credentials", return_value=live), \
-             self._load_awaiting_a_usage_request(now) as loads:
+             self._load_awaiting_a_usage_request(now) as (loads, requests):
             shown = getattr(switcher, "list_accounts" if view == "list" else "status")(json_output=json_output)
         out = capsys.readouterr().out
         assert loads == [True]
+        assert requests and all(requests)
         # No switch is logged, so the live slot 1 sent every request.
         if json_output:
             row = shown["accounts"][0] if view == "list" else shown["active"]
@@ -16981,16 +16986,22 @@ class TestTokenFigures:
         # A refresh whose deadline has passed still gets as long after the
         # load as the fetch took, the time a load before the fetch would
         # have left it, so one that ends 0.2 s into the wait shows its figures.
+        # The wait is no longer than the load took, however long before the
+        # scan the command began.
         now = time.time()
         self._transcript(temp_home, now)
         switcher = self._switcher(sample_sequence_data, now, switched=False)
         tokens.ledger_for(switcher.backup_dir).refresh(switcher.token_roster(), force=True)
         load = tokens.ledger_for
         offered: list[float] = []
+        loaded_in: list[float] = []
 
         def slow_load(*args, **kwargs):
+            began = time.monotonic()
             time.sleep(0.4)
-            return load(*args, **kwargs)
+            ledger = load(*args, **kwargs)
+            loaded_in.append(time.monotonic() - began)
+            return ledger
 
         class Late:
             """A refresh that has read everything, past its deadline, and ends
@@ -17018,10 +17029,76 @@ class TestTokenFigures:
              patch("claude_swap.oauth.urllib.request.urlopen", side_effect=slow_urlopen), \
              patch("claude_swap.tokens.ledger_for", side_effect=slow_load), \
              patch("claude_swap.tokens.start_refresh", side_effect=Late):
+            switcher._token_budget_from = time.monotonic() - 2.0
             switcher.status()
         out = capsys.readouterr().out
-        assert offered[0] >= 0.2
+        [load_s] = loaded_in
+        assert 0.2 <= offered[0] <= load_s + 0.25
         assert "· ↑2.1k ↓30 since" in out.splitlines()[0] and "skipped" not in out
+
+    @pytest.mark.parametrize(
+        ("deadline", "load_s", "load_left", "offered"),
+        [
+            # The load took 0.3 s and was done before the call.
+            pytest.param(50.0, 0.3, 0.0, 0.3, id="fetch-longer"),
+            # The load took 0.6 s and ends 0.4 s after the call.
+            pytest.param(50.0, 0.6, 0.4, 0.2, id="load-longer"),
+            # The deadline is still 0.5 s ahead at the call.
+            pytest.param(100.5, 0.6, 0.4, 1.1, id="deadline-ahead"),
+        ],
+    )
+    def test_the_wait_for_the_figures_ends_where_a_load_before_the_fetch_would_end_it(
+        self, temp_home: Path, monkeypatch, deadline: float, load_s: float, load_left: float,
+        offered: float,
+    ):
+        # The view asks for its figures at 100.0, the fetch done. Had the
+        # ledger loaded before the fetch, the view would have asked load_s
+        # later and waited until then or _TOKEN_WAIT_SLACK_S past the
+        # refresh's deadline, whichever is later: the wait ends there.
+        from claude_swap import switcher as switcher_module
+
+        class Clock:
+            """``time`` as the switcher reads it, ``monotonic`` at ``now``."""
+
+            now = 100.0
+
+            def monotonic(self):
+                return self.now
+
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+        clock = Clock()
+        offers: list[float] = []
+
+        class Refresh:
+            """A refresh still reading, whatever the wait."""
+
+            def __init__(self):
+                self.deadline = deadline
+
+            def wait(self, timeout):
+                offers.append(timeout)
+                return False
+
+            def cancel(self):
+                pass
+
+        class Scan:
+            """A load that ends ``load_left`` after the view asks."""
+
+            def __init__(self):
+                self.load_s = load_s
+
+            def loaded(self):
+                clock.now += load_left
+                return Refresh()
+
+        switcher = ClaudeAccountSwitcher()
+        monkeypatch.setattr(switcher_module, "time", clock)
+        view = switcher._token_counts(Scan(), [], {}, None)
+        assert view.skipped
+        assert offers == pytest.approx([offered])
 
     def test_a_cswap_run_session_counts_on_the_account_it_runs_as(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys

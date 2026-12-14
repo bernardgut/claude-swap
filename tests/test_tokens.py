@@ -2182,12 +2182,13 @@ def test_a_scan_loads_the_ledger_on_a_thread_of_its_own_then_refreshes_it(env, m
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
     release, loads = _held_load(monkeypatch)
     before = time.monotonic()
-    scan = tokens.start_scan(backup, ROSTER, time.monotonic())
+    # The command began two seconds before the scan.
+    scan = tokens.start_scan(backup, ROSTER, before - 2.0)
     returned = time.monotonic()
     assert loads == [] and scan.load_s is None
     release.set()
     refresh = scan.loaded()
-    # How long the load took, held until the release.
+    # How long the load took, held until the release, from the scan's start.
     [loaded_at] = loads
     assert loaded_at - returned <= scan.load_s <= time.monotonic() - before
     assert refresh.wait(10.0) and not refresh.failed
