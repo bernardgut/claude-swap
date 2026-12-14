@@ -70,6 +70,18 @@ def _data_dir() -> Path:
     return Path(os.path.expanduser(DATA_DIR))
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _default_profile():
+    """Make ``CSWAP_LIVE_CLAUDE_DIR`` the default profile's config home for
+    the whole module. A ledger's file is named by it
+    (``tokens._ledger_names``): the module's ledger and L3's warm loads then
+    share one file whatever ``$HOME`` each test runs under, and L9's first
+    load takes A3's over, as only the default profile's ledger does."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tokens, "get_default_claude_config_home", _claude_dir)
+        yield
+
+
 @pytest.fixture(scope="module")
 def t0() -> float:
     return time.time()
@@ -270,6 +282,7 @@ def test_l3_a_warm_refresh_and_all_figures_fit_the_budget(ledger, roster, usage_
     for _ in range(5):
         started = time.monotonic()
         warm = tokens.Ledger(ledger.cache_path.parent.parent, config_dir=_claude_dir(), log_path=log_path)
+        assert warm.cache_path == ledger.cache_path, "a ledger file of its own would be read cold"
         warm.refresh(roster, deadline=time.monotonic() + tokens.SCAN_BUDGET_S, force=True)
         warm.span_totals(spans, roster)
         timings.append(time.monotonic() - started)
@@ -591,7 +604,7 @@ def _utc_day(ts: float) -> str:
 
 @pytest.mark.skipif(not SNAPSHOT, reason="opt-in: CSWAP_LIVE_SNAPSHOT")
 def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_coverage_and_windows(
-    tmp_path, roster, usage_rows, monkeypatch
+    tmp_path, roster, usage_rows
 ):
     # (1) The snapshot and A3's readings, copied into a backup root of their own.
     root = tmp_path / "root"
@@ -641,9 +654,6 @@ def test_l9_a_snapshot_of_the_a3_ledger_taken_over_gives_the_same_totals_spans_c
     # (3) The first load of the default profile's ledger takes it over and
     # reads no transcript: every figure, total, the coverage and the windows
     # are A3's.
-    # As for cswap, the config home read is the default profile's, the one
-    # whose ledger takes A3's over.
-    monkeypatch.setattr(tokens, "get_default_claude_config_home", _claude_dir)
     started = time.monotonic()
     led = tokens.Ledger(root, config_dir=_claude_dir(), log_path=root / "no.log", clock=lambda: now)
     load_s = time.monotonic() - started
