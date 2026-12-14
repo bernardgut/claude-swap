@@ -3840,6 +3840,74 @@ def test_windows_are_stored_once_at_the_fold_and_completed_across_the_line(env):
     assert windows(now + 6 * H) == [first, second]  # a later fold stores nothing twice
 
 
+def test_two_folds_of_a_fixed_history_save_these_windows_byte_for_byte(env):
+    # Read at X and two days later: rebuilt windows that wait for five quiet
+    # hours, chain and cross a fold line; observed ones with a request, without
+    # one, and one that leaves a request in no window; a reading only; no account.
+    backup, config, project = env
+    first, second = float(X), float(X + 2 * DAY)
+    history = int(tokens._floor_hour(first - 30 * DAY))
+    line, next_line = int(tokens._floor_hour(first - 8 * DAY)), int(tokens._floor_hour(second - 8 * DAY))
+    _log_switches(backup, (X - 16 * DAY, "1", "2"), (X - 12 * DAY + 6 * H, "2", "8"),
+                  (X - 10 * DAY, "8", "1"), (X - 7 * DAY - H, "1", "2"))
+    opus, fable = "claude-opus-5-5", "claude-fable-5-1"
+    records = []
+    for at, msg_id, inp, model in [
+        (history + 2 * H, "a1", 10, opus), (history + 3 * H, "a2", 20, opus),
+        (history + 9 * H, "a3", 30, opus), (history + 12 * H, "a4", 40, fable),
+        (history + 14 * H + 60, "a5", 50, opus),
+        (X - 15 * DAY + 1200, "b1", 60, opus), (X - 14 * DAY, "b2", 70, opus),
+        (X - 13 * DAY + 300, "b3", 80, opus), (X - 13 * DAY + 3 * H, "b4", 90, fable),
+        (X - 11 * DAY + H, "q1", 100, opus),
+        (line - 2 * H + 180, "a6", 110, opus), (line + H, "a7", 120, fable), (line + 3 * H + 120, "a8", 130, opus),
+        (X - 7 * DAY + 600, "b5", 140, opus), (next_line - H, "b6", 150, fable), (next_line + 2 * H, "b7", 160, opus),
+    ]:
+        records += [_user(at), _reply(at + 1, msg_id, inp=inp, cache_read=2 * inp, out=inp // 10, model=model)]
+    _write(project / "s.jsonl", records)
+    os.utime(project / "s.jsonl", (first - 60, first - 60))
+    tags = ROSTER.tags()
+    recorded = {
+        tags["2"]: [X - 15 * DAY + 5 * H + 0.4, X - 13 * DAY + 7 * H, X - 12 * DAY + 5 * H, X - 7 * DAY + 5 * H],
+        tags["3"]: [X - 10 * DAY + 5 * H],
+        "?": [X - 11 * DAY + 5 * H],
+    }
+
+    def resets(since, until):
+        """The recorded resets of the windows that start in the range, as usage_readings reads them."""
+        return {tag: [end for end in ends if since <= round(end) - 5 * H < until] for tag, ends in recorded.items()}
+
+    one = [
+        [history + 9 * H, history + 14 * H, "rebuilt", None, {opus: [30, 60, 0, 3], fable: [40, 80, 0, 4]}],
+        [history + 14 * H, history + 19 * H, "rebuilt", None, {opus: [50, 100, 0, 5]}],
+        [line - 2 * H, line + 3 * H, "rebuilt", None, {opus: [110, 220, 0, 11], fable: [120, 240, 0, 12]}],
+        [line + 3 * H, line + 8 * H, "rebuilt", None, {opus: [130, 260, 0, 13]}],
+    ]
+    two = [
+        [X - 15 * DAY, X - 15 * DAY + 5 * H, "observed", X - 15 * DAY + 1200, {opus: [60, 120, 0, 6]}],
+        [X - 14 * DAY, X - 14 * DAY + 5 * H, "rebuilt", None, {opus: [70, 140, 0, 7]}],
+        [X - 13 * DAY + 2 * H, X - 13 * DAY + 7 * H, "observed", X - 13 * DAY + 3 * H, {fable: [90, 180, 0, 9]}],
+        [X - 12 * DAY, X - 12 * DAY + 5 * H, "observed", None, {}],
+        [X - 7 * DAY, X - 7 * DAY + 5 * H, "observed", X - 7 * DAY + 600, {opus: [140, 280, 0, 14]}],
+        [next_line - H, next_line + 4 * H, "rebuilt", None, {fable: [150, 300, 0, 15], opus: [160, 320, 0, 16]}],
+    ]
+    three = [[X - 10 * DAY, X - 10 * DAY + 5 * H, "observed", None, {}]]
+
+    def saved(expected):
+        """Check that the ledger file holds each account's windows as ``expected`` spells them."""
+        text = (backup / "history" / tokens.CACHE_FILENAME).read_bytes()
+        assert set(json.loads(text)["windows"]) == set(expected)
+        # The order of the accounts follows a set's; each one's windows are found as saved.
+        for tag, rows in expected.items():
+            assert f'"{tag}":{json.dumps(rows, separators=(",", ":"))}'.encode() in text, tag
+
+    tokens.Ledger(backup, config_dir=config, clock=_clock(first), five_hour_resets=resets).refresh(ROSTER, force=True)
+    saved({tags["1"]: one[:3], tags["2"]: two[:4], tags["3"]: three})
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(second), five_hour_resets=resets)
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().ingest_from == next_line
+    saved({tags["1"]: one, tags["2"]: two, tags["3"]: three})
+
+
 def test_recorded_resets_reach_the_fold(env):
     backup, config, project = env
     now = time.time()

@@ -248,7 +248,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from operator import attrgetter, itemgetter
@@ -2178,30 +2178,44 @@ class Ledger:
         for tag in set(by_tag) | set(resets):
             if tag == "?":
                 continue  # no account known: its requests open no window
-            stored = self._windows.get(tag) or []
-            chain: float | None = stored[-1].end if stored else None
-            if chain is not None and (self._history_from is None or chain < self._history_from):
-                chain = None  # requests since may have been deleted unread
-            # Rows and readings before this are in a stored window, folded, or
-            # before the history start.
-            since = max(self._ingest_from, chain if chain is not None else self._history_from or 0.0)
-            rows = sorted((r for r in by_tag.get(tag, ()) if r.sent_ts >= since), key=lambda r: r.sent_ts)
             ends = resets.get(tag)
-            ends = [
-                end for end in (ends if isinstance(ends, list) else [])
-                if _is_number(end) and since <= end - FIVE_HOUR_S < horizon
-            ]
-            quiet = chain is None and bool(rows) and self._quiet_before(tag, rows[0].sent_ts)
-            new = _five_hour_windows(rows, ends, chain, quiet, until)
+            new = self._windows_after_stored(
+                tag, by_tag.get(tag, ()), ends if isinstance(ends, list) else [], until, horizon
+            )
             if new:
-                windows[tag] = stored + new
+                windows[tag] = (self._windows.get(tag) or []) + new
         return windows
+
+    def _windows_after_stored(
+        self,
+        tag: str,
+        rows: Iterable[_Request],
+        ends: Iterable[object],
+        until: float,
+        horizon: float,
+    ) -> list[_Window]:
+        """The 5-hour windows of ``tag`` that open after its stored ones and
+        before ``until`` (module docstring, "Past 5-hour windows"). ``rows``
+        are its raw requests, and ``ends`` the resets its recorded readings
+        give, of which those of windows that open before ``horizon`` count."""
+        stored = self._windows.get(tag) or []
+        chain: float | None = stored[-1].end if stored else None
+        if chain is not None and (self._history_from is None or chain < self._history_from):
+            chain = None  # requests since may have been deleted unread
+        # Rows and readings before this are in a stored window, folded, or
+        # before the history start.
+        since = max(self._ingest_from, chain if chain is not None else self._history_from or 0.0)
+        rows = sorted((r for r in rows if r.sent_ts >= since), key=lambda r: r.sent_ts)
+        ends = [end for end in ends if _is_number(end) and since <= end - FIVE_HOUR_S < horizon]
+        quiet = chain is None and bool(rows) and self._quiet_before(tag, rows[0].sent_ts)
+        return _five_hour_windows(rows, ends, chain, quiet, until)
 
     def _quiet_before(self, tag: str, ts: float) -> bool:
         """Whether ``tag`` is known to have sent nothing in the five hours
-        before ``ts``, the first of its raw requests :meth:`_store_windows`
-        takes: the stretch lies inside the history, and no hour of it before
-        the fold line holds a sum of the account."""
+        before ``ts``, the first of its raw requests
+        :meth:`_windows_after_stored` takes: the stretch lies inside the
+        history, and no hour of it before the fold line holds a sum of the
+        account."""
         since = ts - FIVE_HOUR_S
         if self._history_from is None or since < self._history_from:
             return False
