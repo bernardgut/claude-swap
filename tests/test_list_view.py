@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.console import Console, Group
 from rich.text import Span, Text
 
 from claude_swap import list_view, printer
@@ -409,6 +411,30 @@ class TestWrap:
     @pytest.mark.parametrize("columns", [0, -1])
     def test_a_width_under_one_cell_is_taken_as_one(self, columns):
         assert [line.plain for line in list_view.wrap("ab", columns)] == ["a", "b"]
+
+    @pytest.mark.parametrize("settings", [
+        {"overflow": "ellipsis"}, {"overflow": "crop"}, {"overflow": "ignore"}, {"no_wrap": True},
+        {"justify": "right"}, {"justify": "center"}, {"justify": "full"},
+        {"justify": "right", "overflow": "ellipsis", "no_wrap": True},
+    ], ids=["ellipsis", "crop", "ignore", "no-wrap", "right", "center", "full", "all-three"])
+    def test_the_lines_carry_none_of_the_text_s_layout_to_where_they_are_drawn(self, settings):
+        # Drawn on its own, as a Group draws each line, a line would apply what it carries.
+        prose = "Tokens this computer sent per window " + "x" * 45 + " end"
+
+        def drawn(lines, width):
+            out = io.StringIO()
+            Console(file=out, width=width, color_system=None).print(Group(*lines))
+            return out.getvalue()
+
+        lines = list_view.wrap(Text(prose, **settings), 40)
+        assert {(line.justify, line.overflow, line.no_wrap) for line in lines} == {(None, None, None)}
+        for width in (30, 60):
+            assert drawn(lines, width) == drawn(list_view.wrap(prose, 40), width)
+
+    @pytest.mark.parametrize("columns", [1, 0])
+    def test_a_character_wider_than_the_width_keeps_a_line_of_its_own(self, columns):
+        assert [line.plain for line in list_view.wrap("中文字", columns)] == ["中", "文", "字"]
+        assert [line.plain for line in list_view.wrap("a中b", columns)] == ["a", "中", "b"]
 
 
 # ---------------------------------------------------------------------------
