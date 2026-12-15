@@ -2358,6 +2358,39 @@ def test_a_scan_that_reads_or_changes_anything_saves_the_ledger(env, change):
     }[change]
 
 
+@pytest.mark.parametrize("before", ["throttled-refresh", "cancelled-scan"])
+def test_a_scan_that_reads_nothing_saves_what_the_ledger_took_in_since_its_last_save(env, before):
+    # The same ledger took in a log line within the throttle, or read a
+    # request in a scan cancelled before its save. The next scan reads
+    # nothing new, and the file still lacks it.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    ledger = _ledger(backup, config, clock=_clock(now))
+    ledger.clock = _clock(now + 10)
+    if before == "throttled-refresh":
+        _log_switches(backup, (now + 5, "1", "2"))
+        assert ledger.refresh(ROSTER)
+    else:
+        _append(project / "s.jsonl", now + 5, "m2")
+        cancel = threading.Event()
+        scan_file = tokens.Ledger._scan_file
+
+        def read_then_cancel(self, *args, **kwargs):
+            finished = scan_file(self, *args, **kwargs)
+            cancel.set()
+            return finished
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(tokens.Ledger, "_scan_file", read_then_cancel)
+            assert ledger.refresh(ROSTER, cancel=cancel, force=True)
+    ledger.clock = _clock(now + 30)
+    assert ledger.refresh(ROSTER, force=True)
+    raw = json.loads((backup / "history" / tokens.CACHE_FILENAME).read_text(encoding="utf-8"))
+    assert raw["scannedAt"] == now + 30
+    assert (len(raw["events"]), len(raw["requests"])) == {"throttled-refresh": (1, 1), "cancelled-scan": (0, 2)}[before]
+
+
 def test_a_scan_that_decides_a_session_for_its_own_login_saves_the_decision(env):
     # The run session's login is stored after the first read. The next scan
     # reads nothing new but credits the session to it, and a command whose

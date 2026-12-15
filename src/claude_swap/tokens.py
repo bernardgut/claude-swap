@@ -243,12 +243,12 @@ whose span began before the scan. A transcript that cannot be opened counts
 as unread until it can be, so the fold waits for it. Once a scan has listed
 and read every file, refreshes are throttled to one per
 :data:`REFRESH_MIN_S` across processes, and a refresh that finds another
-process scanning returns at once. A scan that reads nothing new and changes
-nothing leaves the ledger file as it is, which on a heavy ledger is a
-rewrite of tens of megabytes, and records only when it started, in a stamp
-beside that file (``<ledger file>.scanned``); a load takes the stamp as the
-last scan while the ledger file is the one it names, for the throttle and
-for the pause rule above.
+process scanning returns at once. A scan that ends with nothing read or
+changed since the ledger file was loaded or last saved does not rewrite it,
+which on a heavy ledger is tens of megabytes; it records only when it
+started, in a stamp beside that file (``<ledger file>.scanned``), and a load
+takes the stamp as the last scan while the ledger file is the one it names,
+for the throttle and for the pause rule above.
 """
 
 from __future__ import annotations
@@ -1347,6 +1347,11 @@ class Ledger:
         self._pending_until: float | None = None
         self._pending_bytes: int = 0
         self._cache_mtime_ns: int | None = None
+        # The ledger's _shape when its file was last loaded or saved, and
+        # whether a scan has read a transcript byte since: a scan after which
+        # neither tells the file is behind only stamps its start (_scan_all).
+        self._file_shape: tuple | None = None
+        self._unsaved_read = False
         # A ledger file this build must neither read nor write over
         # (_load_cache): every refresh fails and nothing is saved.
         self._foreign = False
@@ -1455,6 +1460,7 @@ class Ledger:
         self._mark_losses(lost or lost_hours, whole, stat.st_mtime)
         self._take_stamp()
         self._reindex()
+        self._file_shape, self._unsaved_read = self._shape(), False
 
     def _set_aside(self) -> None:
         """Rename the ledger file this build cannot read, so no save replaces
@@ -1608,6 +1614,7 @@ class Ledger:
             # The last save stays as it was, and the next refresh reads on from it.
             _logger.debug("token ledger save failed: %s", e)
             return False
+        self._file_shape, self._unsaved_read = self._shape(), False
         return True
 
     def _reload_if_changed(self) -> None:
@@ -1623,10 +1630,10 @@ class Ledger:
             self._take_stamp()
 
     def _stamp_scan(self) -> bool:
-        """Record this scan's start beside the ledger file, for a scan that
-        changed nothing else (module docstring, "Reading within a time
-        budget"). False when the ledger file is not the one this process
-        holds, so the scan saves it, or the write failed."""
+        """Record this scan's start beside the ledger file, for a scan after
+        which that file still holds all of the ledger (module docstring,
+        "Reading within a time budget"). False when the ledger file is not
+        the one this process holds, so the scan saves it, or the write failed."""
         if self._foreign or self._cache_mtime_ns is None or self._scanned_at is None:
             return False
         stamp = {"ledger": self._cache_mtime_ns, "scannedAt": self._scanned_at}
@@ -1658,10 +1665,10 @@ class Ledger:
             self._scanned_at = max(self._scanned_at, stamp["scannedAt"])
 
     def _shape(self) -> tuple:
-        """What a scan that reads no transcript can still change, for telling
-        whether it changed anything: how many entries each part holds, which
-        a fold or a forgotten file lowers, the scan-state numbers, and each
-        session's owner and pin."""
+        """What can change in the ledger without a transcript byte read, for
+        telling whether its file still holds all of it: how many entries
+        each part holds, which a log line raises and a fold or a forgotten
+        file lowers, the scan-state numbers, and each session's owner and pin."""
         return (
             len(self._requests), len(self._files), len(self._prompts), len(self._events),
             len(self._sessions), len(self._copies),
@@ -1763,10 +1770,8 @@ class Ledger:
         cancel: threading.Event | None,
     ) -> None:
         """One scan: events, walk, read in order until the deadline, fold, and
-        save, or only stamp the scan's start when it read and changed nothing
-        (module docstring, "Reading within a time budget")."""
-        before = self._shape()
-        read = False
+        save, or only stamp the scan's start when the ledger file still holds
+        all of the ledger (module docstring, "Reading within a time budget")."""
         last_scan = self._scanned_at
         self._scanned_at = now
         # Only a run whose clock was ahead leaves the fold line or the history
@@ -1813,7 +1818,7 @@ class Ledger:
                 # inode, or shorter than where we stopped): read it from the
                 # start. Requests already counted from the old file stay
                 # counted, and the message-id check stops them counting twice.
-                read = True
+                self._unsaved_read = True
                 info = {"ino": ino, "off": 0, "n": 0, "last": None, "prev": None,
                         "s": session, "first": None, "owner": None}
                 self._files[key] = info
@@ -1827,7 +1832,7 @@ class Ledger:
                 pending_bytes += size - info["off"]
                 pending_until = max(pending_until or 0.0, mtime)
                 continue
-            read = True
+            self._unsaved_read = True
             try:
                 finished = self._scan_file(path, info, session, is_subagent, stop_at, cancel, mtime)
             except OSError as e:
@@ -1859,7 +1864,7 @@ class Ledger:
         self._pins(roster, self._timeline(roster), self._sessions, record=True)
         if pending_until is None and not cut:
             self._fold(now, roster)
-        if read or self._shape() != before or not self._stamp_scan():
+        if self._unsaved_read or self._shape() != self._file_shape or not self._stamp_scan():
             self._save_cache()
 
     def _save_reserve_s(self) -> float:
