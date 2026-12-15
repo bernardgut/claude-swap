@@ -815,23 +815,38 @@ def kept(tmp_path_factory, t0) -> tokens.Ledger:
     folder's ``history/``, loaded in a backup root of its own with the clock
     at ``t0`` and the data folder's recorded 5-hour resets, as
     ``tokens.ledger_for`` loads it. Never refreshed: it reads no transcript
-    and writes nothing."""
-    name = tokens._ledger_names(Path(os.path.realpath(_claude_dir() / "projects")))[0]
-    source = _data_dir() / "history" / name
-    if not source.is_file():
-        pytest.skip(f"no kept ledger history/{name}")
+    and writes nothing.
+
+    cswap names it as ``tokens._ledger_names`` does: ``tokens.<hash of the
+    projects folder>.json`` under another ``CLAUDE_CONFIG_DIR``, else
+    ``tokens.json``. This module makes every folder the default profile's,
+    so both names are looked for, the hashed one first, and the copy takes
+    the name the module's ledgers use. Skips when neither exists, and when
+    the one found names no transcript of this folder, as the default
+    profile's ``tokens.json`` does when these transcripts are another
+    ``CLAUDE_CONFIG_DIR``'s that cswap has kept no ledger for.
+    """
+    projects = Path(os.path.realpath(_claude_dir() / "projects"))
+    stem = tokens.CACHE_FILENAME.removesuffix(".json")
+    names = [f"{stem}.{tokens._file_key(projects)}.json", tokens.CACHE_FILENAME]
+    found = [_data_dir() / "history" / name for name in names if (_data_dir() / "history" / name).is_file()]
+    if not found:
+        pytest.skip(f"no kept ledger: neither history/{names[0]} nor history/{names[1]}")
     root = tmp_path_factory.mktemp("kept")
-    copy = root / "history" / name
-    copy.parent.mkdir(mode=0o700)
-    shutil.copyfile(source, copy)
-    copy.chmod(0o600)
+    target = root / "history" / tokens._ledger_names(projects)[0]
+    target.parent.mkdir(mode=0o700)
+    # The copy keeps the last save's time, which a dropped row moves historyFrom to.
+    shutil.copy2(found[0], target)
+    target.chmod(0o600)
     led = tokens.Ledger(
         root, config_dir=_claude_dir(), log_path=root / "no.log", clock=lambda: t0,
         five_hour_resets=functools.partial(usage_readings.five_hour_resets, _data_dir()),
     )
-    if led._foreign or not copy.exists():
+    if led._foreign or not target.exists():
         pytest.skip("the kept ledger is of a layout this build does not read")
-    assert led.cache_path == copy
+    assert led.cache_path == target
+    if not {tokens._file_key(path) for path in projects.rglob("*.jsonl")} & set(led._files):
+        pytest.skip(f"history/{found[0].name} names no transcript of this folder")
     return led
 
 
