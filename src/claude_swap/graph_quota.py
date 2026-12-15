@@ -123,7 +123,7 @@ class _Marks:
 
 
 def _label(row: Row) -> str:
-    return graph_view._cut(row.plan if row.plan is not None else UNKNOWN_LABEL, LABEL_MAX)
+    return graph_view.shorten(row.plan if row.plan is not None else UNKNOWN_LABEL, LABEL_MAX)
 
 
 def _closed(row: Row) -> tuple[Week, ...]:
@@ -207,7 +207,7 @@ def _row_line(row: Row, first: bool, scale: float, page: Layout, palette: Palett
     cells.append(("│", "dim"))
     running = next((week for week in row.weeks if week.current), None)
     cells.append(_cell(running, scale, palette, marks) if running is not None else (" ", ""))
-    graph_view._append_runs(text, cells)
+    graph_view.append_runs(text, cells)
     text.append_text(_figures(row, page, palette))
     text.rstrip()
     return text
@@ -254,10 +254,10 @@ def _legend(graph: QuotaGraph, marks: _Marks) -> list[str]:
     causes = []
     coverage = graph.coverage
     if BEFORE in marks.causes and coverage is not None and coverage.history_from is not None:
-        since = graph_view._day(coverage.history_from)
+        since = graph_view.local_day(coverage.history_from)
         models_from = coverage.models_from
         if models_from is not None and models_from > coverage.history_from:
-            since += f"; per model {graph_view._day(models_from)}"
+            since += f"; per model {graph_view.local_day(models_from)}"
         causes.append(f"began before the history ({since})")
     if UNREAD in marks.causes or (BEFORE in marks.causes and (coverage is None or coverage.history_from is None)):
         causes.append("not fully read yet")
@@ -281,7 +281,7 @@ def _legend(graph: QuotaGraph, marks: _Marks) -> list[str]:
         out.append("Usage readings are recorded only while tokens.show is on.")
     if coverage is not None and not coverage.complete:
         out.append(STILL_READING)
-    readings = f" Readings recorded since {graph_view._day(graph.readings_from)}." if graph.readings_from else ""
+    readings = f" Readings recorded since {graph_view.local_day(graph.readings_from)}." if graph.readings_from else ""
     out.append(
         f"Whole percents put a figure up to 1/pct off (5 % at {MIN_PCT} %); use elsewhere makes it low."
         + readings

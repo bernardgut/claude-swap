@@ -183,7 +183,7 @@ class _Row:
     pct: float | None
 
 
-def _cut(text: str, width: int) -> str:
+def shorten(text: str, width: int) -> str:
     """``text`` cut to ``width`` cells, ending in ``…`` when it was longer."""
     if cell_len(text) <= width:
         return text
@@ -202,7 +202,7 @@ def _rows(account: GraphAccount, now: float) -> list[_Row]:
     for kind, row in measures:
         if row is None or not row.windows:
             continue
-        label = _cut(row.label, LABEL_MAX)
+        label = shorten(row.label, LABEL_MAX)
         if any(window.approximate and row.shown(window) for window in row.windows):
             label += " ≈"
         peak, last, running = row.peak, row.last, row.now
@@ -294,10 +294,10 @@ def _header(account: GraphAccount, age: str | None, columns: int, palette: Palet
     email, alias = account.email, account.alias
     text = build(email, alias)
     if text.cell_len > columns:
-        email = _cut(email, max(4, cell_len(email) - (text.cell_len - columns)))
+        email = shorten(email, max(4, cell_len(email) - (text.cell_len - columns)))
         text = build(email, alias)
     if text.cell_len > columns and alias:
-        alias = _cut(alias, max(4, cell_len(alias) - (text.cell_len - columns)))
+        alias = shorten(alias, max(4, cell_len(alias) - (text.cell_len - columns)))
         text = build(email, alias)
     if text.cell_len > columns:
         text.truncate(columns, overflow="ellipsis")
@@ -314,7 +314,7 @@ def _glyph(row: _Row, window: Window) -> str:
     return _BLOCKS[height(window.sent, row.scale) - 1]
 
 
-def _append_runs(text: Text, cells: Iterable[tuple[str, str]]) -> None:
+def append_runs(text: Text, cells: Iterable[tuple[str, str]]) -> None:
     """Append ``(glyph, style)`` cells, one span per run of a style."""
     run, style = "", ""
     for glyph, glyph_style in cells:
@@ -381,7 +381,7 @@ def _row_line(row: _Row, page: Layout, graph: TokenGraph, palette: Palette, mark
     cells.append(("│", "dim"))
     running = row.series.now
     cells.append(_cell(row, running, graph, palette, marks) if running is not None else (" ", ""))
-    _append_runs(text, cells)
+    append_runs(text, cells)
     for name in page.figures:
         text.append(f"{getattr(row, name):>{_FIGURE_W}}")
     if row.pct is not None:
@@ -389,7 +389,7 @@ def _row_line(row: _Row, page: Layout, graph: TokenGraph, palette: Palette, mark
     return text
 
 
-def _day(ts: float) -> str:
+def local_day(ts: float) -> str:
     """``Nov 9``: the local day of ``ts``, as the list names a period's start."""
     day = datetime.fromtimestamp(ts)
     return f"{day:%b} {day.day}"
@@ -437,10 +437,10 @@ def _legend(
     causes = []
     coverage = graph.coverage
     if _BEFORE in marks.causes and coverage is not None and coverage.history_from is not None:
-        since = _day(coverage.history_from)
+        since = local_day(coverage.history_from)
         models_from = coverage.models_from
         if marks.per_model and models_from is not None and models_from > coverage.history_from:
-            since += f"; per model {_day(models_from)}"
+            since += f"; per model {local_day(models_from)}"
         causes.append(f"began before the history ({since})")
     if _UNREAD in marks.causes:
         causes.append("not fully read yet")
@@ -572,7 +572,7 @@ def _running_start(row: _Row) -> str:
         return ""
     if row.kind == "5h":
         return f"{datetime.fromtimestamp(running.start):%H:%M}"
-    return _day(running.start)
+    return local_day(running.start)
 
 
 def _dated(row: _Row) -> list[bool]:
@@ -659,7 +659,7 @@ def _tall_row(row: _Row, page: TallLayout, graph: TokenGraph, palette: Palette, 
     # Dates newest first, each where it ends a blank before the next one or the rule.
     dates, limit = [" "] * page.area, page.area
     for i in reversed(range(len(past))):
-        at, label = first + i * width, _day(past[i].start)
+        at, label = first + i * width, local_day(past[i].start)
         if dated[i] and at + len(label) < limit:
             dates[at:at + len(label)] = label
             limit = at
@@ -676,7 +676,7 @@ def _tall_row(row: _Row, page: TallLayout, graph: TokenGraph, palette: Palette, 
     )
     lines = []
     for left, cells, end, tail in zip(lefts, bars, ends, (*tails, Text())):
-        _append_runs(left, [*cells, ("│", "dim"), end])
+        append_runs(left, [*cells, ("│", "dim"), end])
         left.append_text(tail)
         left.rstrip()
         lines.append(left)
