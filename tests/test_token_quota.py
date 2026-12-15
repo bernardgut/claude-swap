@@ -175,6 +175,26 @@ class TestAWeek:
                                 _coverage(pending_until=NOW - DAY), 0.0)
         assert week.value == 0 and week.cause is None
 
+    def test_a_week_is_summed_from_the_hour_that_holds_its_start_wherever_the_fold_line_is(self):
+        start = _utc(2026, 11, 29, 14, 30)
+        end = start + WEEK
+        points = [Point(start + 2 * H, 50.0, end), Point(start + 3 * H, 50.0, end)]
+        # 5,000 tokens sent ten minutes before the start, 1,000 ten minutes after.
+        before, after = _request(start - 600, inp=5000), _request(start + 600, inp=1000)
+        figures = []
+        for fold, requests, cells in (
+            # Before the fold line reaches the start, the requests are kept one by one;
+            (_utc(2026, 11, 29, 14), [before, after], []),
+            # after, the hour that holds the start is one hourly sum.
+            (_utc(2026, 11, 30), [], [(_utc(2026, 11, 29, 14), FABLE, 6000, 0, 0, 0)]),
+        ):
+            coverage = _coverage(ingest_from=fold)
+            week = token_quota.week(start, end, NOW, points, TokenIndex(requests, cells, fold), "fable",
+                                    coverage, 0.0)
+            figures.append((week.at, week.value))
+        # Cut at 17:00, the first whole hour the 50 % stood at.
+        assert figures == [(start + 2 * H + 1800, 6000 * 100 / 50)] * 2
+
 
 class TestAccountWeeks:
     def test_a_reading_joins_the_week_its_reset_ends_within_a_minute(self):
@@ -260,6 +280,21 @@ class TestAccountRows:
         account = Account(1, "t", None, _reading(pct=77.0, reset=NOW - 60), NOW - H, _index())
         [(_name, row)] = token_quota.account_rows(account, {}, _coverage(), NOW, NOW - WEEK, 0.0)
         assert row.now is None and row.weeks[-1].current
+
+    def test_a_closed_week_keeps_its_figure_once_the_stored_reading_moves_on(self):
+        end = RESET - WEEK
+        start = end - WEEK
+        index = _index(cells=_hourly(start, 30, 1000))
+        # 45 % recorded at start + 10:50; the recorder skipped the unchanged 45 % fetched at start + 11:20.
+        points = {("t", "Fable"): [Point(start + 10 * H + 3000, 45.0, end)]}
+        stored = Account(1, "t", None, _reading(pct=45.0, reset=end), start + 11 * H + 1200, index)
+        # The next fetch, in the running week, replaces the stored reading.
+        fetched = Account(1, "t", None, _reading(pct=3.0, reset=RESET), NOW - H, index)
+        closed = []
+        for account in (stored, fetched):
+            [(_name, row)] = token_quota.account_rows(account, points, _coverage(), NOW, NOW - 2 * WEEK, 0.0)
+            closed.append(next(week for week in row.weeks if week.end == end))
+        assert closed == [Week(start, end, False, 45, cause=UNCUT)] * 2
 
 
 def _row_values(row: Row) -> list:

@@ -19,8 +19,12 @@ A row's weeks follow its window's schedule (``token_series.weekly_bounds``)
 through the reset of the account's stored reading, else the newest one
 recorded (``token_series.weekly_anchor``). A reading belongs to the week
 whose end lies within ``usage_readings.RESET_TOLERANCE_S`` of its reset, if
-it was taken before that reset; the stored reading counts as one more,
-taken when it was fetched.
+it was taken before that reset. While its reset lies ahead, the stored
+reading counts as one more of the running week, taken when it was fetched,
+since the recorder skips a reading that has not changed; a closed week has
+the recorded ones alone, which the next fetch leaves as they are. A week
+is summed from the hour that holds its start, as the hourly sums hold it
+(weekly windows start on whole hours, ``token_windows``).
 
 Which reading
 -------------
@@ -31,9 +35,10 @@ the first reading that shows it to the last. The week takes the highest
 percent from MIN_PCT to MAX_PCT with a moment the token history cuts at
 exactly: while the week runs, that first reading, which the requests kept
 one by one cover; once it has closed, the first whole hour from that
-reading to the last, which the hourly sums cut at too, so a closed week's
-figure stays what it was when the week ended. The server's percentage is
-read in whole percents, so a figure can be up to 1/pct off (5 % at 20 %).
+reading to the last, which the hourly sums cut at too. A closed week's
+readings and sums are then kept as they are, so its figure stays what it
+was when the week ended. The server's percentage is read in whole
+percents, so a figure can be up to 1/pct off (5 % at 20 %).
 
 Counted in full
 ---------------
@@ -283,10 +288,11 @@ def week(
     pct, at = chosen
     if at is None:
         return Week(start, end, current, pct, cause=UNCUT)
-    if not token_series.complete(start, at, coverage, fragment):
-        cause = BEFORE if token_series.before_history(start, coverage, per_model=True) else UNREAD
+    begin = math.floor(start / _HOUR_S) * _HOUR_S
+    if not token_series.complete(begin, at, coverage, fragment):
+        cause = BEFORE if token_series.before_history(begin, coverage, per_model=True) else UNREAD
         return Week(start, end, current, pct, at, cause=cause)
-    sent, received, cache_read, cache_write = index.window(start, at, fragment)
+    sent, received, cache_read, cache_write = index.window(begin, at, fragment)
     return Week(start, end, current, pct, at, weighted(sent, received, cache_read, cache_write) * 100 / pct)
 
 
@@ -361,7 +367,8 @@ def account_rows(
             continue
         readings = list(recorded)
         pct, reset = _pct(window.get("pct")), token_series.weekly_anchor(window.get("resets_at"))
-        if pct is not None and reset is not None and account.fetched_at is not None:
+        running = pct is not None and reset is not None and reset > now
+        if running and account.fetched_at is not None:
             readings.append(Point(account.fetched_at, pct, reset))
         weeks = account_weeks(
             bounds, readings, account.index, token_windows.model_fragment(name), coverage, now, complete_from
@@ -369,7 +376,7 @@ def account_rows(
         median, last, change = summary(weeks)
         rows.append((name, Row(
             account.number, label, account.record, weeks,
-            pct if reset is not None and reset > now else None, median, last, change,
+            pct if running else None, median, last, change,
         )))
     return rows
 
