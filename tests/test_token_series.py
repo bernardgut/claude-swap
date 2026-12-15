@@ -91,6 +91,11 @@ class TestTokenIndex:
 class TestComplete:
     FOLD = NOW - 8 * DAY
 
+    @pytest.fixture(autouse=True)
+    def _off_windows(self, monkeypatch):
+        # The cases follow Coverage.covers' rule off Windows; the last test sets win32.
+        monkeypatch.setattr(sys, "platform", "linux")
+
     @pytest.mark.parametrize("coverage, start, end, fragment, done", [
         (_coverage(scanned_at=None), NOW - DAY, NOW, None, False),
         (_coverage(history_from=None), NOW - DAY, NOW, None, False),
@@ -495,7 +500,8 @@ class TestAccountSeries:
         five = _series(_max_reading(), since=NOW - DAY, five_hour_past=placed).five_hour
         assert [(w.start, w.end, w.sent) for w in five.windows[:-1]] == [(NOW - DAY - 2 * H, NOW - DAY + 3 * H, 9)]
 
-    def test_a_placed_5h_window_is_complete_by_the_coverage(self):
+    def test_a_placed_5h_window_is_complete_by_the_coverage(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")  # Coverage.covers' rule off Windows
         coverage = _coverage(history_from=NOW - 30 * DAY, ingest_from=FOLD, pending_until=NOW - 3 * DAY)
         placed = [
             (NOW - 30 * DAY - 2 * H, NOW - 30 * DAY + 3 * H, 5, 5, 0, 0, False),  # starts before the history
@@ -509,7 +515,8 @@ class TestAccountSeries:
         assert [w.complete for w in five.windows] == [
             token_series.complete(w.start, w.end, coverage) for w in five.windows]
 
-    def test_a_5h_window_rebuilt_since_the_fold_line_is_not_final_while_a_file_is_unread(self):
+    def test_a_5h_window_rebuilt_since_the_fold_line_is_not_final_while_a_file_is_unread(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")  # Coverage.covers' rule off Windows
         placed = [
             (FOLD - 2 * DAY, FOLD - 2 * DAY + 5 * H, 5, 5, 0, 0, True),  # stored by a fold
             (NOW - 2 * DAY, NOW - 2 * DAY + 5 * H, 7, 7, 0, 0, True),  # rebuilt since the fold line
