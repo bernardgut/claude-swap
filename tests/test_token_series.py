@@ -107,6 +107,9 @@ class TestComplete:
         # An unread file written at pending_until.
         (_coverage(pending_until=NOW - 3 * DAY), NOW - 2 * DAY, NOW, None, True),
         (_coverage(pending_until=NOW - 3 * DAY), NOW - 4 * DAY, NOW, None, False),
+        # A record is never newer than its file: one stamped as the file was written can be unread.
+        (_coverage(pending_until=NOW - 3 * DAY), NOW - 3 * DAY, NOW, None, False),
+        (_coverage(pending_until=NOW - 3 * DAY), NOW - 3 * DAY + 1, NOW, None, True),
         (_coverage(pending_until=NOW - 3 * DAY), NOW - 12 * DAY, NOW - 5 * DAY, None, False),
         # Nothing unread can add to a window that ended by the fold line.
         (_coverage(pending_until=NOW - 3 * DAY), NOW - 15 * DAY, NOW - 8 * DAY, None, True),
@@ -116,25 +119,29 @@ class TestComplete:
     ], ids=["never-scanned", "no-history-start", "before-the-history", "at-the-history-start",
             "model-before-its-start", "model-at-its-start", "all-models-before-the-model-start",
             "model-after-the-fold-line", "model-at-the-fold-line", "model-just-before-the-fold-line",
-            "after-an-unread-file", "before-an-unread-file",
-            "unread-file-window-across-the-line", "unread-file-window-before-the-line",
+            "after-an-unread-file", "before-an-unread-file", "when-an-unread-file-was-written",
+            "a-second-after-an-unread-file", "unread-file-window-across-the-line", "unread-file-window-before-the-line",
             "cut-walk-window-past-the-line", "cut-walk-window-before-the-line", "cut-walk-model-before-its-start"])
     def test_a_window_is_complete_once_nothing_unread_can_add_to_it(self, coverage, start, end, fragment, done):
         assert token_series.complete(start, end, coverage, fragment) is done
 
-    @pytest.mark.parametrize("coverage, start, done", [
+    @pytest.mark.parametrize("coverage, start, done, placed", [
         # From the fold line on, any unread file can hold a request that opens it earlier.
-        (_coverage(pending_until=NOW - 3 * DAY), NOW - 2 * DAY, False),
-        (_coverage(pending_until=NOW - 3 * DAY), FOLD, False),
-        (_coverage(), FOLD, True),
+        (_coverage(pending_until=NOW - 3 * DAY), NOW - 2 * DAY, False, True),
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD, False, False),
+        (_coverage(), FOLD, True, True),
+        # An unread file last written before the line can still hold such a request.
+        (_coverage(pending_until=FOLD - H), FOLD, False, True),
+        (_coverage(pending_until=FOLD - H), FOLD - 1, True, True),
         # Before the line a fold stored it, after a read of every file.
-        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 5 * H, True),
-        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 2 * H, False),
-    ], ids=["since-the-line", "at-the-line", "at-the-line-all-read", "stored", "stored-across-the-line"])
-    def test_a_rebuilt_5h_window_since_the_fold_line_waits_for_every_file(self, coverage, start, done):
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 5 * H, True, True),
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 2 * H, False, False),
+    ], ids=["since-the-line", "at-the-line", "at-the-line-all-read", "at-the-line-older-file-unread",
+            "just-before-the-line-older-file-unread", "stored", "stored-across-the-line"])
+    def test_a_rebuilt_5h_window_since_the_fold_line_waits_for_every_file(self, coverage, start, done, placed):
+        # placed: the same window placed by a reading.
         assert token_series.complete(start, start + 5 * H, coverage, rebuilt=True) is done
-        if start < self.FOLD:
-            assert token_series.complete(start, start + 5 * H, coverage) is done
+        assert token_series.complete(start, start + 5 * H, coverage) is placed
 
     @pytest.mark.parametrize("coverage, start, per_model, before", [
         (_coverage(history_from=None, scanned_at=None), NOW - DAY, False, True),
@@ -147,11 +154,15 @@ class TestComplete:
         (_coverage(models_from=NOW - 2 * DAY), NOW - 7 * DAY, True, False),
         (_coverage(models_from=NOW - 2 * DAY), FOLD, True, False),
         (_coverage(models_from=NOW - 2 * DAY), FOLD - 1, True, True),
+        # Without a model start, a per-model window before the fold line.
+        (tokens.Coverage(NOW, None, 0, NOW - 40 * DAY, FOLD, None), FOLD - 1, True, True),
+        (tokens.Coverage(NOW, None, 0, NOW - 40 * DAY, FOLD, None), FOLD, True, False),
         # Unread files make a window incomplete, not early.
         (_coverage(pending_until=NOW), NOW - 2 * DAY, False, False),
     ], ids=["no-history-start", "before-the-history", "at-the-history-start", "all-models-before-the-model-start",
             "model-before-its-start", "model-at-its-start", "model-after-the-fold-line", "model-at-the-fold-line",
-            "model-just-before-the-fold-line", "unread-files"])
+            "model-just-before-the-fold-line", "no-model-start-just-before-the-fold-line",
+            "no-model-start-at-the-fold-line", "unread-files"])
     def test_a_window_began_before_its_history_where_complete_says_so(self, coverage, start, per_model, before):
         assert token_series.before_history(start, coverage, per_model) is before
         if coverage.scanned_at is not None and before:
