@@ -48,6 +48,7 @@ import os
 import re
 import shutil
 import statistics
+import sys
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -1189,12 +1190,16 @@ def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
     totals_s = time.monotonic() - started
     recount = _Recount(led, graph_roster)
     differ, recounted = Counter(), Counter()
+    not_final = 0
     for (slot, kind, fragment, window), count in zip(compared, counts):
         complete = _graph_complete(
             count.complete, window.start, window.end, fragment, coverage, window.approximate
         )
         if (window.sent, window.received, window.complete) != (count.sent, count.received, complete):
             differ[(slot, kind)] += 1
+        # Complete by span_totals, and not by the last clause of _graph_complete.
+        not_final += (not coverage.complete and count.complete and window.approximate
+                      and window.start >= coverage.ingest_from)
         inp, read, write, out = recount.window(tags[slot], window.start, window.end, fragment)
         sums = (window.sent, window.received, window.cache_read, window.cache_write)
         if sums != (inp + read + write, out, read, write):
@@ -1202,7 +1207,8 @@ def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
     rebuilt = sum(1 for _slot, _kind, _fragment, window in compared if window.approximate)
     counted = ", ".join(f"{kind} {kinds[kind]}" for kind in ("billing", "7d", "per-model", "5h"))
     print(f"\nL12 {which}: {len(series)} slots, {len(spans)} windows of the graph against "
-          f"span_totals and a recount ({counted}; {rebuilt} 5h windows rebuilt from requests), {folded} 5h "
+          f"span_totals and a recount ({counted}; {rebuilt} 5h windows rebuilt from requests, {not_final} of "
+          f"them complete by span_totals but not final while a file is unread), {folded} 5h "
           f"windows stored by a fold left out: {sum(differ.values())} differ from span_totals, "
           f"{sum(recounted.values())} from the recount, {len(shapes)} rows out of shape; rows built in "
           f"{graph_s:.2f}s, span_totals in {totals_s:.2f}s")
@@ -1210,6 +1216,10 @@ def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
     assert not shapes, f"rows out of shape: {shapes}"
     assert not differ, f"windows that differ from span_totals, by slot and row: {sorted(differ.items())}"
     assert not recounted, f"windows that differ from the recount, by slot and row: {sorted(recounted.items())}"
+    # The unread copy checks that a rebuilt 5h window is not final while a file is unread,
+    # which off Windows only a window that starts after that file shows (Coverage.covers).
+    assert which != "unread" or not_final or sys.platform == "win32", (
+        "no 5h window rebuilt from requests starts after the unread file: the rule went unchecked")
 
 
 # -- L13: the quota weeks (report) ----------------------------------------------
