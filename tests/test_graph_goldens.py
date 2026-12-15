@@ -396,14 +396,18 @@ def _quota(**settings) -> Scenario:
     return Scenario(accounts, "1", intervals, cleanup_days=_QUOTA_HISTORY_DAYS, settings=settings)
 
 
-def _quota_stored(since: float | None = None, **settings):
+def _quota_stored(since: float | None = None, until: float | None = None, **settings):
     """Build the weekly limit world, with the readings taken from ``since``
-    on recorded before the ledger's first read, as a list that fetched them
-    leaves them, and each account's last reading stored."""
+    on and before ``until`` recorded before the ledger's first read, as a
+    list that fetched them leaves them, and each account's last reading
+    stored."""
     def built(home, monkeypatch):
         sc = _quota(**settings)
         sw = display.build(home, sc, monkeypatch, prescan=False)
-        rows = [reading for reading in _quota_world()[1] if since is None or reading.ts >= since]
+        rows = [
+            reading for reading in _quota_world()[1]
+            if (since is None or reading.ts >= since) and (until is None or reading.ts < until)
+        ]
         if rows:
             assert usage_readings.record(sw.backup_dir, rows, NOW) > 0
         tokens.ledger_for(sw.backup_dir).refresh(sw.token_roster(), force=True)
@@ -453,12 +457,13 @@ SCENARIOS = {
     # and refute for the other.
     "graph-gate": _stored(_gate, _gate_readings),
     # The weekly limit world with its readings of ten weeks and two days,
-    # of the last twenty hours only, and of none, and the same with
-    # tokens.show turned off since.
+    # of the last twenty hours only, and of none; with tokens.show turned
+    # off five days ago, so that the readings stop there while each
+    # account's stored one is fresh; and with it off and none recorded.
     "quota": _quota_stored(),
     "quota-young": _quota_stored(since=NOW - 20 * H),
     "quota-empty": _quota_stored(since=NOW + 1),
-    "quota-off": _quota_stored(**{"tokens.show": "false"}),
+    "quota-off": _quota_stored(until=NOW - 5 * D, **{"tokens.show": "false"}),
     "quota-empty-off": _quota_stored(since=NOW + 1, **{"tokens.show": "false"}),
     # No account is managed.
     "nobody": lambda home, monkeypatch: None,

@@ -1,11 +1,11 @@
 Fable: weighted tokens this computer sent per 100 % of the weekly limit|
                              median   last   now change|
  Team       1    ██████▆▆▆│▆  30.3M  24.1M   44%   -20%|
-            2   ░████ █▃▆▆│▆  30.2M  24.2M   53%   -20%|
+            2   ░████ █▃▆▆│▆  30.2M  24.5M   53%   -19%|
             3?  ░█████████│   60.7M  48.6M   15%   -20%|
  Ultra      4    ███░█████│█  58.7M  58.4M   29%    -1%|
-            5    █████_███│   58.7M  59.1M    7%    +1%|
- unknown    6   ░█████████│   20.1M  20.1M    0%     0%|
+            5    █████_███│   58.7M  59.9M    7%    +3%|
+ unknown    6   ░█████████│   20.1M  20.4M    0%    +2%|
 │ now: right of it the week still running. A week is the weighted tokens this|
 computer sent from its start until its usage reading stood at its highest whole|
 percent from 20 to 99 (in a closed week, at a whole hour), × 100 ÷ that percent;|
