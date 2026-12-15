@@ -303,9 +303,9 @@ RETENTION_S = 8 * 86400
 HISTORY_DAYS = 400
 HISTORY_S = HISTORY_DAYS * 86400
 
-# Minimum seconds between two transcript scans, across processes (the stamp
-# is in the ledger file). The watch screen redraws often, and a shell may run
-# several cswap commands in a row.
+# Minimum seconds between two transcript scans, across processes (the last
+# scan's start is in the ledger file, or in the stamp beside it). The watch
+# screen redraws often, and a shell may run several cswap commands in a row.
 REFRESH_MIN_S = 15.0
 
 # Transcripts are read in pieces of this size, with the deadline checked in
@@ -1703,16 +1703,19 @@ class Ledger:
 
         ``deadline`` is a ``time.monotonic`` instant; reading stops a save
         reserve before it (:data:`SAVE_RESERVE_S` plus a share per raw row,
-        but runs at least :data:`MIN_SCAN_S`), and the ledger is saved. ``cancel`` stops the
-        read at the next piece and skips the save. Throttled to one scan per
-        :data:`REFRESH_MIN_S` across processes unless ``force`` or the last
-        scan left files unread or unlisted. If another thread or process is
-        already scanning, returns at once. Without Claude Code's ``projects/``
-        folder it reads only the account changes logged, so what the ledger
-        holds is credited as with the folder, and writes nothing. Never
-        raises: the counts are informational, so an error is logged and False
-        returned; what the scan read before it is not saved, and the figures
-        are not to be shown.
+        but runs at least :data:`MIN_SCAN_S`), and the ledger is saved, or
+        only the scan's start is stamped beside its file when that file
+        still holds all of it (module docstring, "Reading within a time
+        budget"). ``cancel`` stops the read at the next piece and skips the
+        save. Throttled to one scan per :data:`REFRESH_MIN_S` across
+        processes unless ``force`` or the last scan left files unread or
+        unlisted. If another thread or process is already scanning, returns
+        at once. Without Claude Code's ``projects/`` folder it reads only the
+        account changes logged, so what the ledger holds is credited as with
+        the folder, and writes nothing. Never raises: the counts are
+        informational, so an error is logged and False returned; what the
+        scan read before it is not saved, and the figures are not to be
+        shown.
         """
         self._roster = roster
         if self._foreign:
