@@ -2356,6 +2356,46 @@ def test_a_scan_that_reads_or_changes_anything_saves_the_ledger(env, change):
     }[change]
 
 
+def test_a_scan_that_decides_a_session_for_its_own_login_saves_the_decision(env):
+    # The run session's login is stored after the first read. The next scan
+    # reads nothing new but credits the session to it, and a command whose
+    # roster names no login keeps that decision, read from the file.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    _ledger(backup, config, _with_logins(), clock=_clock(now + 60))
+    totals = tokens.Ledger(backup, config_dir=config).totals(0, tokens.Roster(ROSTER.slots, "1"))
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 1}
+
+
+def test_a_scan_that_moves_the_history_start_saves_it(env):
+    # Thirty hours after the last scan, with a cleanup period of a day, a scan
+    # reads nothing new but moves the history start, which the next command
+    # reads from the file.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 1}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1")
+    before = _ledger(backup, config, clock=_clock(_when(2026, 12, 11))).coverage().history_from
+    moved = _ledger(backup, config, clock=_clock(_when(2026, 12, 12, 6))).coverage().history_from
+    assert moved > before
+    assert tokens.Ledger(backup, config_dir=config).coverage().history_from == moved
+
+
+def test_a_scan_whose_walk_is_cut_short_saves_that_files_may_be_unread(env, monkeypatch):
+    # The deadline stops the walk before it lists every file and nothing is
+    # read: the next command reads from the file that a figure may be low.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    cut = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60))
+    walk = cut._walk
+    monkeypatch.setattr(cut, "_walk", lambda stop_at: (walk(stop_at)[0], True))
+    assert cut.refresh(ROSTER, force=True)
+    assert tokens.Ledger(backup, config_dir=config).coverage().pending_until == now + 60
+
+
 def test_a_stamped_scan_is_the_last_one_for_the_cleanup_pause(env):
     # Twenty hours after a save a scan finds nothing new; twenty hours later,
     # 40 hours after the save, no pause longer than a day has passed.
