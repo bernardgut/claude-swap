@@ -8271,12 +8271,13 @@ class ClaudeAccountSwitcher:
         :meth:`_graph_inputs` reads every account, since a plan's median,
         the accounts it marks and its scale stand whichever accounts are
         named; then the usage readings recorded from the week before the
-        later of when they begin and the time ``weeks`` weeks ago are read
-        (``usage_readings.scoped_points``), newest month first, until
-        ``_QUOTA_READ_UNTIL_S`` after the command started. The rows are
-        those of the accounts ``identifiers`` names, every account when
-        none, each from the week that holds that later time. None when no
-        account is managed.
+        later of when they begin and the time ``weeks`` weeks ago
+        (``token_series.MAX_WEEKS`` without it, as the clamped ``--weeks``
+        reaches) are read (``usage_readings.scoped_points``), newest month
+        first, until ``_QUOTA_READ_UNTIL_S`` after the command started. The
+        rows are those of the accounts ``identifiers`` names, every account
+        when none, each from the week that holds that later time. None when
+        no account is managed.
 
         Raises:
             AccountNotFoundError, ConfigError: as :meth:`graph_slots`.
@@ -8294,9 +8295,7 @@ class ClaudeAccountSwitcher:
         readings_from = usage_readings.first_row_at(self.backup_dir)
         if readings_from is None:
             return token_quota.QuotaGraph((), inputs.coverage, inputs.now, recording=inputs.recording)
-        since = readings_from
-        if weeks:
-            since = max(since, inputs.now - weeks * token_series.WEEK_S)
+        since = max(readings_from, inputs.now - (weeks or token_series.MAX_WEEKS) * token_series.WEEK_S)
         points, complete_from = usage_readings.scoped_points(
             self.backup_dir, since - token_series.WEEK_S, inputs.now, stop_at=origin + _QUOTA_READ_UNTIL_S
         )

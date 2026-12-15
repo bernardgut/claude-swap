@@ -18111,8 +18111,12 @@ class TestTokenGraph:
 class TestTokenQuota:
     """The weeks of ``cswap tokens --graph --quota`` (token_quota)."""
 
-    def _readings(self, switcher: ClaudeAccountSwitcher, now: float, *ages: float) -> None:
-        """A Fable reading of each of the two slots at each age, recorded."""
+    def _readings(
+        self, switcher: ClaudeAccountSwitcher, now: float, *ages: float, recorded_at: float | None = None
+    ) -> None:
+        """A Fable reading of each of the two slots at each age, recorded at
+        ``recorded_at`` (``now`` when not given), the clock the recorder
+        prunes its months by."""
         from claude_swap import usage_readings
 
         iso = TestTokenFigures()._iso
@@ -18122,7 +18126,8 @@ class TestTokenQuota:
             ]}, now - age)
             for age in ages for slot, email in (("1", "test@example.com"), ("2", "account2@example.com"))
         ]
-        assert usage_readings.record(switcher.backup_dir, readings, now) == len(readings)
+        recorded = usage_readings.record(switcher.backup_dir, readings, now if recorded_at is None else recorded_at)
+        assert recorded == len(readings)
 
     def test_no_managed_account_reads_or_writes_anything(self, temp_home: Path):
         def tree():
@@ -18185,13 +18190,42 @@ class TestTokenQuota:
         [(since, until, stop_at)] = calls
         first = usage_readings.first_row_at(switcher.backup_dir)
         assert first == pytest.approx(now - 20 * 86400, abs=1)
-        drawn_from = first if weeks is None else max(first, quota.now - weeks * token_series.WEEK_S)
+        drawn_from = max(first, quota.now - (weeks or token_series.MAX_WEEKS) * token_series.WEEK_S)
         assert since == pytest.approx(drawn_from - token_series.WEEK_S, abs=1e-6)
         assert until == quota.now and quota.readings_from == first
         assert stop_at == switcher._token_budget_from + switcher_module._QUOTA_READ_UNTIL_S
         [block] = quota.blocks
         assert block.name == "Fable" and [row.number for row in block.rows] == [1, 2]
         assert all(row.weeks[0].end > drawn_from >= row.weeks[0].start for row in block.rows)
+
+    def test_without_weeks_the_rows_reach_back_as_far_as_with_the_most_weeks(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        from claude_swap import token_series, usage_readings
+
+        now = time.time()
+        switcher = TestTokenGraph()._graph_switcher(temp_home, sample_sequence_data, now)
+        oldest = 61 * token_series.WEEK_S
+        # Recorded as of the oldest reading, so that no month of them is pruned yet.
+        self._readings(switcher, now, oldest, 86400, recorded_at=now - oldest)
+        assert usage_readings.first_row_at(switcher.backup_dir) == pytest.approx(now - oldest, abs=1)
+        calls = []
+        scoped_points = usage_readings.scoped_points
+
+        def recorded(backup_root, since, until, stop_at=None):
+            calls.append(since)
+            return scoped_points(backup_root, since, until, stop_at)
+
+        monkeypatch.setattr(usage_readings, "scoped_points", recorded)
+        every = switcher.token_quota()
+        most = switcher.token_quota(weeks=token_series.MAX_WEEKS)
+        reach = token_series.MAX_WEEKS * token_series.WEEK_S
+        # The readings are read from the week before the first one drawn.
+        assert calls == [pytest.approx(quota.now - reach - token_series.WEEK_S, abs=1e-6) for quota in (every, most)]
+        for quota in (every, most):
+            [block] = quota.blocks
+            assert [len(row.weeks) for row in block.rows] == [token_series.MAX_WEEKS + 1] * 2
+            assert all(row.weeks[0].end > quota.now - reach >= row.weeks[0].start for row in block.rows)
 
     def test_every_account_is_compared_and_the_named_ones_drawn(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
