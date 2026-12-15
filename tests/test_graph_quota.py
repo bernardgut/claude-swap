@@ -136,6 +136,18 @@ class TestRows:
                       {"Team": 5 * M})
         assert _page(_graph(block))[2] == " Team    1  ░_█ │"
 
+    def test_a_row_without_a_percentage_now_keeps_each_figure_under_its_title(self):
+        # The stored reading's reset has passed: no percentage, the figures after it in place.
+        block = Block("Fable", (
+            _row(1, "Team", TEAM, [M, 2 * M], M, None, 1.5 * M, 2 * M, -0.2),
+            _row(2, "Team", TEAM, [2 * M, M], None, 40.0, 1.5 * M, M, 0.05),
+        ), {"Team": 2 * M})
+        assert _page(_graph(block))[1:4] == [
+            "                 median   last   now change",
+            " Team    1  ▄█│▄  1.50M  2.00M         -20%",
+            "         2  █▄│   1.50M  1.00M   40%    +5%",
+        ]
+
     def test_the_plan_label_shows_on_its_group_s_first_row_and_unknown_without_a_record(self):
         long_plan = {"plan": {"tier": "x", "planDisplayName": "Team Premium Seat"}, "fetchedAt": NOW}
         block = Block("Fable", (
@@ -185,6 +197,7 @@ class TestRows:
 
     def test_a_page_is_drawn_at_least_forty_columns_wide(self):
         assert _page(columns=10) == _page(columns=40)
+        assert graph_quota.page_layout(_graph(), 10) == graph_quota.page_layout(_graph(), 40)
 
 
 class TestLegend:
@@ -296,6 +309,22 @@ class TestColour:
         # A blank week carries no style.
         assert "█ █" in _strip(lines[3]) and "\x1b[0m \x1b[38" in lines[3]
 
+    def test_the_mark_of_a_cut_row_is_dim(self, truecolor):
+        values = [(k % 8 + 1) * M for k in range(30)]
+        block = Block("Fable", (_row(1, "Team", TEAM, values, 4 * M, 50.0, 4 * M, M, 0.1),), {"Team": 8 * M})
+        [row] = [line for line in graph_quota.draw(_graph(block), 60, Palette.DARK) if _rows([line.plain])]
+        assert "\x1b[2m‹\x1b[0m" in list_view.to_ansi(row)
+
+    @pytest.mark.parametrize("nothing", ["no-reading", "tokens-show-off", "no-window"])
+    def test_a_page_with_nothing_to_draw_is_dim(self, truecolor, nothing):
+        graph = {
+            "no-reading": lambda: _graph(readings_from=None),
+            "tokens-show-off": lambda: _graph(readings_from=None, recording=False),
+            "no-window": lambda: QuotaGraph((), _coverage(), NOW, READINGS),
+        }[nothing]()
+        lines = graph_quota.draw(graph, 100, Palette.DARK)
+        assert lines and [list_view.to_ansi(line) for line in lines] == [f"\x1b[2m{line.plain}\x1b[0m" for line in lines]
+
     @pytest.mark.parametrize("palette", [Palette.DARK, Palette.LIGHT, Palette.BASIC], ids=["dark", "light", "basic"])
     def test_without_its_colour_codes_the_page_is_the_plain_one(self, truecolor, palette):
         graph = _graph(coverage=_coverage(pending_until=NOW - DAY))
@@ -346,9 +375,30 @@ def _made_up_graph(weeks: int, accounts: int) -> QuotaGraph:
                       recording=weeks % 3 != 0)
 
 
+# The cells each figure takes, its title right-aligned over it.
+_WIDTHS = {"median": 7, "last": 7, "now": 6, "change": 7}
+
+
 def _room(page: graph_quota.Layout, figures: tuple[str, ...], columns: int) -> int:
-    widths = {"median": 7, "last": 7, "now": 6, "change": 7}
-    return columns - (8 + page.label_width) - 2 - sum(widths[name] for name in figures)
+    return columns - (8 + page.label_width) - 2 - sum(_WIDTHS[name] for name in figures)
+
+
+def _figures_under_their_titles(lines: list[str], page: graph_quota.Layout) -> None:
+    """Each figure a row shows ends where its title ends, a blank before
+    it; nothing follows the last one."""
+    for i, line in enumerate(lines):
+        if "│" not in line or line.startswith("│"):
+            continue
+        at = page.rule + 2
+        titles = lines[i - 1] if "│" not in lines[i - 1] else None
+        for name in page.figures:
+            end = at + _WIDTHS[name]
+            cell = line.ljust(end)[at:end]
+            assert cell[0] == " " and (cell.isspace() or cell[-1] != " "), (name, line)
+            if titles is not None:
+                assert titles[:end].endswith(name), (name, titles)
+            at = end
+        assert len(line) <= at, line
 
 
 @pytest.mark.parametrize("accounts", [1, 12])
@@ -364,6 +414,7 @@ def test_every_page_fits_its_width(weeks, accounts):
         page = graph_quota.page_layout(graph, columns)
         rows = [line for line in lines if "│" in line and not line.startswith("│")]
         assert len(rows) == 2 * accounts and {line.index("│") for line in rows} == {page.rule}, columns
+        _figures_under_their_titles(lines, page)
         fuller = sets[:sets.index(page.figures)]
         assert all(_room(page, figures, columns) < min(weeks, 8) for figures in fuller), columns
         if previous is not None:
