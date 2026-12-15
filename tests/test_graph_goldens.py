@@ -851,10 +851,11 @@ def _check_golden(case: Case, actual: str, update: bool) -> None:
 
 
 def _case_id(case: Case) -> str:
+    width = f"@columns-{case.columns}" if case.columns not in (None, 100) and not case.terminal else ""
     terminal = f"@terminal-{case.columns}" if case.terminal else ""
     unset = "@no-columns" if case.columns is None or not case.exported else ""
     no_color = "@no-color" if case.no_color else ""
-    return f"{case.golden}@{case.state}{terminal}{unset}{no_color}:{' '.join(case.argv) or 'no-args'}"
+    return f"{case.golden}@{case.state}{width}{terminal}{unset}{no_color}:{' '.join(case.argv) or 'no-args'}"
 
 
 def _update() -> bool:
@@ -880,6 +881,12 @@ def test_the_help_prints_its_golden(case, temp_home, monkeypatch, capsys):
 
 def test_every_golden_belongs_to_a_case():
     assert {path.name for path in GOLDENS.iterdir()} == {case.golden for case in CASES}
+
+
+def test_every_case_has_an_id_of_its_own():
+    """A failure names the case that broke, its width included."""
+    ids = [_case_id(case) for case in CASES]
+    assert sorted(ids) == sorted(set(ids))
 
 
 @needs_tzset
