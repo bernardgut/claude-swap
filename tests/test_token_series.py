@@ -270,9 +270,16 @@ class TestSeries:
         assert [Series("5h", windows, rebuild_confirmed=True).confirmed(w) for w in windows] == [True, True, True]
         assert not Series("5h", windows).shown(windows[2])
 
+    def test_the_running_window_counts_as_confirmed_while_its_bounds_stand(self):
+        placed, rebuilt = _window(WEEK, 800, current=True), _window(WEEK, 800, approximate=True, current=True)
+        assert Series("5h", (_window(0, 100), placed)).now_confirmed == placed
+        assert Series("5h", (_window(0, 100), rebuilt)).now_confirmed is None
+        assert Series("5h", (_window(0, 100), rebuilt), rebuild_confirmed=True).now_confirmed == rebuilt
+        assert Series("5h", (_window(0, 100, approximate=True),), rebuild_confirmed=True).now_confirmed is None
+
     def test_no_window_gives_no_figure(self):
         row = Series("7d", ())
-        assert (row.peak, row.last, row.now) == (None, None, None)
+        assert (row.peak, row.last, row.now, row.now_confirmed) == (None, None, None, None)
 
     def test_the_percentage_holds_while_its_reset_lies_ahead(self):
         assert Series("7d", (), 73.0, _iso(NOW + 60)).pct_now(NOW) == 73.0

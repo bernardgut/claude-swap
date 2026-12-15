@@ -121,7 +121,7 @@ class Series:
     def confirmed(self, window: Window) -> bool:
         """Whether the bounds of ``window`` stand: it was not rebuilt from
         requests, or the recorded readings confirm the rebuild
-        (``rebuild_confirmed``). The running window has a figure only then."""
+        (``rebuild_confirmed``)."""
         return not window.approximate or self.rebuild_confirmed
 
     def shown(self, window: Window) -> bool:
@@ -132,6 +132,13 @@ class Series:
     def now(self) -> Window | None:
         """The running window, if one is."""
         return next((window for window in reversed(self.windows) if window.current), None)
+
+    @property
+    def now_confirmed(self) -> Window | None:
+        """The running window while its bounds stand (:meth:`confirmed`),
+        else None: only then does it have a figure and a start."""
+        running = self.now
+        return running if running is not None and self.confirmed(running) else None
 
     @property
     def last(self) -> Window | None:

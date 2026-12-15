@@ -25,8 +25,8 @@ after a row's label says the row draws rebuilt windows. The peak and the
 scale are the whole row's, so a cell reads the same at every width and
 beside every other account. A figure takes at most four characters
 (:func:`figure`), and ``≥`` marks a running window that is not counted in
-full yet; a running window whose bounds do not stand (``Series.confirmed``)
-has no figure and no percentage.
+full yet; a running window whose bounds do not stand
+(``Series.now_confirmed``) has no figure and no percentage.
 
 Widths
 ------
@@ -205,9 +205,9 @@ def _rows(account: GraphAccount, now: float) -> list[_Row]:
         label = shorten(row.label, LABEL_MAX)
         if any(window.approximate and row.shown(window) for window in row.windows):
             label += " ≈"
-        peak, last, running = row.peak, row.last, row.now
+        peak, last, running = row.peak, row.last, row.now_confirmed
         now_text = ""
-        if running is not None and row.confirmed(running):
+        if running is not None:
             now_text = ("" if running.complete else "≥") + figure(running.sent)
         rows.append(_Row(
             row, kind, label, tuple(window for window in row.windows if not window.current),
@@ -567,8 +567,8 @@ def _running_start(row: _Row) -> str:
     """When the running window of ``row`` began, for the line under it: its
     day, or its time for a 5-hour window; nothing while it has no bounds
     that stand."""
-    running = row.series.now
-    if running is None or not row.series.confirmed(running):
+    running = row.series.now_confirmed
+    if running is None:
         return ""
     if row.kind == "5h":
         return f"{datetime.fromtimestamp(running.start):%H:%M}"
