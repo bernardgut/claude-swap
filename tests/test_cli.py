@@ -3528,11 +3528,13 @@ class TestTokensCommand:
         (["--tall", "--graph"], ["1"]),
         (["--graph", "3", "dev", "--t"], ["3"]),
     ], ids=["named", "the-only-one", "named-twice"])
-    def test_graph_tall_draws_one_account_three_lines_a_measure(self, capsys, argv, slots):
+    def test_graph_tall_draws_one_account_three_lines_a_measure(self, capsys, monkeypatch, argv, slots):
         from claude_swap import graph_view
         from claude_swap.token_series import TokenGraph
         from claude_swap.tokens import Coverage
 
+        # The graph is fitted to COLUMNS, also when piped: wide enough that no sentence wraps.
+        monkeypatch.setenv("COLUMNS", "100")
         graph = TokenGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0)
         with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
              patch.object(graph_view, "compact", side_effect=AssertionError("compact")), \
@@ -3613,12 +3615,14 @@ class TestTokensCommand:
         (["--quota", "--graph", "3", "dev", "--weeks", "4"], ["3", "dev"], 4),
         (["--graph", "3", "--q", "--weeks", "100000"], ["3"], 58),
     ], ids=["every-account", "named", "abbreviated-weeks-clamped"])
-    def test_graph_quota_draws_the_switcher_s_weeks_and_nothing_else(self, capsys, argv, accounts, weeks):
+    def test_graph_quota_draws_the_switcher_s_weeks_and_nothing_else(self, capsys, monkeypatch, argv, accounts, weeks):
         from claude_swap import graph_quota
         from claude_swap.token_quota import QuotaGraph
         from claude_swap.tokens import Coverage
         from claude_swap.usage_bars import Palette
 
+        # The page is fitted to COLUMNS, also when piped, and compared with one drawn 100 wide.
+        monkeypatch.setenv("COLUMNS", "100")
         quota = QuotaGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0, 1_762_000_000.0)
         with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
              patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
