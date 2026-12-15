@@ -112,6 +112,11 @@ def _index(requests=(), cells=()) -> TokenIndex:
 
 
 class TestAWeek:
+    def test_a_week_runs_from_its_start_up_to_but_not_at_its_end(self):
+        end = RESET - WEEK
+        assert not token_quota.week(end - WEEK, end, end, [], _index(), "fable", _coverage(), 0.0).current
+        assert token_quota.week(end, RESET, end, [], _index(), "fable", _coverage(), 0.0).current
+
     def test_its_figure_is_the_weighted_tokens_to_the_moment_per_server_percent(self):
         start = RESET - WEEK
         index = _index([
@@ -204,7 +209,9 @@ class TestAccountWeeks:
             # The first week's two readings, a minute either side; together they stand across a whole hour.
             Point(RESET - WEEK - 5 * DAY + 600, 40.0, RESET - WEEK + 60),
             Point(RESET - WEEK - 5 * DAY + H + 600, 40.0, RESET - WEEK - 60),
-            # A minute and a second off, and one taken at its own reset.
+            # A minute and a second off either side of a week's end, and one taken at its own reset.
+            Point(RESET - WEEK - 5 * DAY + 2 * H, 90.0, RESET - WEEK - 61),
+            Point(RESET - WEEK - 5 * DAY + 3 * H, 90.0, RESET - WEEK - 61),
             Point(RESET - 6 * DAY, 90.0, RESET + 61),
             Point(RESET, 90.0, RESET),
         ]
@@ -266,20 +273,46 @@ class TestAccountRows:
 
     def test_without_a_stored_reset_the_newest_recorded_one_places_the_weeks(self):
         points = {("t", "Fable"): [Point(NOW - 9 * DAY, 30.0, RESET - 2 * WEEK + 20),
-                                   Point(NOW - 2 * DAY, 30.0, RESET - 30)]}
-        account = Account(1, "t", None, _reading(pct=None, reset=None), None, _index())
+                                   Point(NOW - 2 * DAY, 25.0, RESET - 30)]}
+        # A stored percentage without a reset names no week: no percentage now, and no reading of the week.
+        account = Account(1, "t", None, _reading(pct=30.0, reset=None), NOW - H, _index())
         [(name, row)] = token_quota.account_rows(account, points, _coverage(), NOW, NOW - WEEK, 0.0)
         assert (name, row.plan, row.now) == ("Fable", None, None)
         assert [w.end for w in row.weeks] == [RESET - 30 - WEEK, RESET - 30]
+        assert row.weeks[-1].pct == 25
 
     def test_a_window_with_no_reset_anywhere_has_no_row(self):
         account = Account(1, "t", None, _reading(reset=None), NOW, _index())
         assert token_quota.account_rows(account, {}, _coverage(), NOW, NOW - WEEK, 0.0) == []
 
-    def test_the_percentage_now_only_while_its_reset_lies_ahead(self):
-        account = Account(1, "t", None, _reading(pct=77.0, reset=NOW - 60), NOW - H, _index())
+    @pytest.mark.parametrize("reset", [NOW - 60, NOW])
+    def test_the_percentage_now_only_while_its_reset_lies_ahead(self, reset):
+        account = Account(1, "t", None, _reading(pct=77.0, reset=reset), NOW - H, _index())
         [(_name, row)] = token_quota.account_rows(account, {}, _coverage(), NOW, NOW - WEEK, 0.0)
         assert row.now is None and row.weeks[-1].current
+
+    def test_a_stored_reading_without_its_fetch_time_is_no_reading_of_its_week(self):
+        # UsageStore.entries gives no fetch time for a row whose fetchedAt is not a number.
+        account = Account(1, "t", None, _reading(pct=50.0), None, _index())
+        [(_name, row)] = token_quota.account_rows(account, {}, _coverage(), NOW, NOW - WEEK, 0.0)
+        assert row.now == 50.0 and row.weeks[-1] == Week(RESET - WEEK, RESET, True)
+
+    def test_a_stored_window_that_is_not_an_object_or_has_no_name_is_left_out(self):
+        usage = {"scoped": ["Fable", {"name": "Fable", "pct": 40.0, "resets_at": _iso(RESET)}, {"pct": 3.0}]}
+        account = Account(1, "t", None, usage, NOW - H, _index())
+        rows = token_quota.account_rows(account, {}, _coverage(), NOW, NOW - WEEK, 0.0)
+        assert [(name, row.now) for name, row in rows] == [("Fable", 40.0)]
+
+    def test_windows_only_the_recorded_readings_name_follow_by_name(self):
+        # Seven names, so that a set's own order is this one only by a rare chance.
+        recorded = ["Sonnet", "Haiku", "Zephyr", "Mythos", "Aurora", "Kestrel", "Lumen", "Opus 4.8"]
+        points = {("t", name): [Point(NOW - DAY, 40.0, RESET)] for name in recorded}
+        usage = {"scoped": [{"name": "Opus 4.8", "pct": 30.0, "resets_at": _iso(RESET)}]}
+        account = Account(1, "t", None, usage, NOW - H, _index())
+        rows = token_quota.account_rows(account, points, _coverage(), NOW, NOW - WEEK, 0.0)
+        assert [name for name, _row in rows] == [
+            "Opus 4.8", "Aurora", "Haiku", "Kestrel", "Lumen", "Mythos", "Sonnet", "Zephyr",
+        ]
 
     def test_a_closed_week_keeps_its_figure_once_the_stored_reading_moves_on(self):
         end = RESET - WEEK
@@ -303,17 +336,18 @@ def _row_values(row: Row) -> list:
 
 class TestBlocks:
     @staticmethod
-    def _account(number, plan, per_hour, tag=None, name="Fable"):
+    def _account(number, plan, per_hour, tag=None, name="Fable", running=1):
         """An account whose readings stood at 50 % across a whole hour of each of
-        four closed weeks and the running one, its use ``per_hour`` an hour."""
+        four closed weeks and the running one, its use ``per_hour`` an hour,
+        ``running`` times that in the running week."""
         tag = tag or f"tag-{number}"
         weeks = [(RESET - (k + 1) * WEEK, RESET - k * WEEK) for k in range(4, -1, -1)]
         points = []
         for start, end in weeks:
             points += [Point(start + 10 * H + 60, 50.0, end), Point(start + 11 * H + 60, 50.0, end)]
         cells = [cell for start, _end in weeks for cell in _hourly(start, 11, per_hour)]
-        requests = [_request(start + h * H + 1, inp=per_hour) for start, _end in weeks if start >= FOLD
-                    for h in range(11)]
+        requests = [_request(start + h * H + 1, inp=per_hour * (running if end == RESET else 1))
+                    for start, end in weeks if start >= FOLD for h in range(11)]
         account = Account(number, tag, _plan(plan) if plan else None, _reading(name=name), NOW - H,
                           TokenIndex(requests, [c for c in cells if c[0] < FOLD], FOLD))
         return account, {(tag, name): points}
@@ -342,6 +376,12 @@ class TestBlocks:
         [block] = self._blocks([(1, "Team", base), (2, "Team", base), (3, "Team", third)])
         assert [row.marked for row in block.rows] == [False, False, marked]
         assert block.scales["Team"] == pytest.approx(22 * (base if marked else max(base, third)))
+
+    def test_the_running_week_counts_toward_its_plan_s_scale(self):
+        [block] = self._blocks([(1, "Team", 100, None, "Fable", 4), (2, "Team", 100)])
+        # Eleven hours to the 50 % reading of the running week, at 400 an hour.
+        assert block.rows[0].weeks[-1].value == pytest.approx(11 * 400 * 2)
+        assert block.scales == {"Team": pytest.approx(11 * 400 * 2)}
 
     def test_marks_need_three_medians_of_one_plan(self):
         [block] = self._blocks([(1, "Team", 100), (2, "Team", 400), (3, "Ultra", 100), (4, None, 100),
