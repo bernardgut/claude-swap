@@ -16,7 +16,8 @@ above the scale stays at ``█``. ``_`` is a week counted at 0, nothing sent
 from this computer; ``░`` a week not counted in full
 (``token_quota.Week.cause``); a blank cell a week with no reading from
 ``token_quota.MIN_PCT`` to ``token_quota.MAX_PCT`` %. A figure takes at most
-five characters, three significant digits (:func:`figure`).
+five characters, three significant digits (:func:`figure`), and a change at
+most six (:func:`change_text`).
 
 Widths
 ------
@@ -60,6 +61,9 @@ MIN_WEEKS = 8
 LABEL_MAX = 12
 # What the label of the accounts without a plan record reads.
 UNKNOWN_LABEL = "unknown"
+# The largest change, in percent, shown as it is: past it, as after weeks
+# used mostly elsewhere, the text would fill its column.
+CHANGE_MAX = 999
 
 STILL_READING = "Still reading this computer's logs: ░ weeks may fill in; run again."
 
@@ -90,8 +94,11 @@ def figure(value: float) -> str:
 
 
 def change_text(change: float) -> str:
-    """A row's change as a whole percent, signed: ``-20%``, ``+5%``, ``0%``."""
+    """A row's change as a whole percent, signed: ``-20%``, ``+5%``, ``0%``,
+    and ``>+999%`` above :data:`CHANGE_MAX`, so it leaves its column a blank."""
     whole = math.floor(change * 100 + 0.5)
+    if whole > CHANGE_MAX:
+        return f">+{CHANGE_MAX}%"
     return f"{whole:+d}%" if whole else "0%"
 
 

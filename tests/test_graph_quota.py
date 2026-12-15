@@ -106,9 +106,14 @@ class TestFigure:
                 assert len(graph_quota.figure(mantissa * 10**exponent)) <= 5
 
     @pytest.mark.parametrize("change, text", [(-0.2, "-20%"), (0.05, "+5%"), (0.004, "0%"), (-0.005, "0%"),
-                                              (-0.006, "-1%"), (0.125, "+13%"), (-0.125, "-12%"), (1.5, "+150%")])
+                                              (-0.006, "-1%"), (0.125, "+13%"), (-0.125, "-12%"), (1.5, "+150%"),
+                                              (-0.9999, "-100%"), (9.994, "+999%")])
     def test_change_is_a_signed_whole_percent(self, change, text):
         assert graph_quota.change_text(change) == text
+
+    @pytest.mark.parametrize("change", [9.996, 100.0, 1e6])
+    def test_a_change_above_999_percent_leaves_its_column_a_blank(self, change):
+        assert graph_quota.change_text(change) == ">+999%"
 
 
 class TestRows:
@@ -345,6 +350,8 @@ class TestColour:
 HISTORY_WEEKS = (0, 1, 4, 9, 30, 57)
 WIDTHS = range(40, 201)
 _PLANS = ("Team", "Ultra", "Enterprise Premium", None)
+# Changes up to the largest a used-elsewhere history gives, a million percent.
+_CHANGES = (None, -0.9999, -0.995, 0.0, 12.3, 9.994, 9.996, 1e2, 1e4, 1e6)
 
 
 def _made_up_graph(weeks: int, accounts: int) -> QuotaGraph:
@@ -368,7 +375,7 @@ def _made_up_graph(weeks: int, accounts: int) -> QuotaGraph:
                       and rng.random() < 0.5}
             rows.append(_row(number * 7, plan, None, values, week_value(), rng.choice([None, 0.0, 47.5, 100.0]),
                              rng.choice([None, rng.uniform(1, 2e12)]), rng.choice([None, rng.uniform(1, 2e12)]),
-                             rng.choice([None, -0.995, 0.0, 12.3]), marked=rng.random() < 0.2, causes=causes))
+                             rng.choice(_CHANGES), marked=rng.random() < 0.2, causes=causes))
         rows.sort(key=lambda row: _PLANS.index(row.plan))
         blocks.append(Block(name, tuple(rows), {plan: rng.uniform(1, 2e12) for plan in _PLANS}))
     return QuotaGraph(tuple(blocks), _coverage(pending_until=NOW - DAY if weeks % 2 else None), NOW, READINGS,
