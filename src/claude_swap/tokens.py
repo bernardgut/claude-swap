@@ -1026,12 +1026,14 @@ def _five_hour_windows(
 def rebuild_confirmed(
     rebuilt: Sequence[_Window], ends: Iterable[object], first_row_at: float | None, now: float
 ) -> bool:
-    """Whether an account's recorded readings confirm the 5-hour windows its
+    """Whether an account's usage readings confirm the 5-hour windows its
     requests open by themselves (module docstring, "Past 5-hour windows").
 
-    ``rebuilt`` are those windows, oldest first, ``ends`` the resets its
-    recorded readings give, and ``first_row_at`` when the recorded readings
-    begin. Each reset whose window one of ``rebuilt`` overlaps by more than
+    ``rebuilt`` are those windows, oldest first; ``ends`` the resets they
+    are checked against, as :meth:`Ledger.five_hour_history` gathers them:
+    those of the account's recorded readings and its stored usage reading's;
+    and ``first_row_at`` when the recorded readings of every account begin.
+    Each reset whose window one of ``rebuilt`` overlaps by more than
     :data:`REBUILD_MATCH_S` is a check, passed when one of them ends within
     :data:`REBUILD_MATCH_S` of it. Windows open on a ten-minute grid, so a
     shorter overlap comes from a reset read a second off it. A reset that
@@ -1040,7 +1042,7 @@ def rebuild_confirmed(
     ``now``, at least :data:`REBUILD_MIN_CHECKS` checks were made and each
     one passed. Use of the account that this computer never saw, or a
     request credited to it that another account paid for, moves a rebuilt
-    window, which fails its check when a recorded reset covers it.
+    window, which fails its check when one of ``ends`` covers it.
     """
     if first_row_at is None or first_row_at > now - REBUILD_RECORDED_S:
         return False
