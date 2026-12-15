@@ -2297,6 +2297,105 @@ def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
     assert again.prompts()[0].calls == 2
 
 
+@pytest.mark.parametrize("forced", [True, False], ids=["forced", "after-the-throttle"])
+def test_a_scan_that_reads_and_changes_nothing_stamps_its_start_and_leaves_the_ledger(env, monkeypatch, forced):
+    # Rewriting a heavy ledger takes most of a second. The stamp beside it
+    # keeps when the scan started, for the throttle and the pause rule.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    saved, mtime_ns = cache.read_bytes(), cache.stat().st_mtime_ns
+    again = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60))  # another process
+    assert again.refresh(ROSTER, force=forced)
+    assert (cache.read_bytes(), cache.stat().st_mtime_ns) == (saved, mtime_ns)
+    later = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 70))
+    assert later.coverage().scanned_at == now + 60
+    # A list within the throttle of the stamped scan reads nothing.
+    walks = []
+    monkeypatch.setattr(later, "_walk", lambda *args: walks.append(args) or ([], False))
+    assert later.refresh(ROSTER)
+    assert walks == []
+
+
+def test_a_stamp_written_after_the_load_counts_before_the_next_refresh(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    first = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 70))
+    tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60)).refresh(ROSTER, force=True)
+    walks = []
+    monkeypatch.setattr(first, "_walk", lambda *args: walks.append(args) or ([], False))
+    assert first.refresh(ROSTER)
+    assert walks == [] and first.coverage().scanned_at == now + 60
+
+
+@pytest.mark.parametrize("change", ["line-without-request", "log-line", "file-deleted"])
+def test_a_scan_that_reads_or_changes_anything_saves_the_ledger(env, change):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    _write(project / "t.jsonl", [_user(now - 90), _reply(now - 89, "m2")])
+    _ledger(backup, config, clock=_clock(now))
+    if change == "line-without-request":
+        _write(project / "s.jsonl", [_tool_result(now - 50)], mode="a")
+    elif change == "log-line":
+        _log_switches(backup, (now - 40, "1", "2"))
+    else:
+        (project / "t.jsonl").unlink()
+    assert tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60)).refresh(ROSTER, force=True)
+    raw = json.loads((backup / "history" / tokens.CACHE_FILENAME).read_text(encoding="utf-8"))
+    assert raw["scannedAt"] == now + 60
+    size = (project / "s.jsonl").stat().st_size
+    assert {
+        "line-without-request": any(info["off"] == size for info in raw["files"].values()),
+        "log-line": len(raw["events"]) == 1,
+        "file-deleted": len(raw["files"]) == 1,
+    }[change]
+
+
+def test_a_stamped_scan_is_the_last_one_for_the_cleanup_pause(env):
+    # Twenty hours after a save a scan finds nothing new; twenty hours later,
+    # 40 hours after the save, no pause longer than a day has passed.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 1}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1")
+    history_from = _ledger(backup, config, clock=_clock(_when(2026, 12, 11))).coverage().history_from
+    _ledger(backup, config, clock=_clock(_when(2026, 12, 11, 20)))
+    assert _ledger(backup, config, clock=_clock(_when(2026, 12, 12, 16))).coverage().history_from == history_from
+
+
+@pytest.mark.parametrize("stamp", [
+    lambda mtime_ns, at: json.dumps({"ledger": mtime_ns + 1, "scannedAt": at}),
+    lambda mtime_ns, at: json.dumps({"ledger": str(mtime_ns), "scannedAt": at}),
+    lambda mtime_ns, at: json.dumps({"ledger": mtime_ns, "scannedAt": "x"}),
+    lambda mtime_ns, at: json.dumps([mtime_ns, at]),
+    lambda mtime_ns, at: "{",
+], ids=["another-file", "mtime-text", "time-text", "list", "not-json"])
+def test_a_stamp_of_another_ledger_file_or_a_damaged_one_is_ignored(env, stamp):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    cache.with_name(cache.name + ".scanned").write_text(stamp(cache.stat().st_mtime_ns, now + 600))
+    assert tokens.Ledger(backup, config_dir=config).coverage().scanned_at == now
+
+
+def test_a_scan_that_changes_nothing_saves_a_ledger_file_removed_since_the_load(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    cache.unlink()
+    ledger.clock = _clock(now + 60)
+    assert ledger.refresh(ROSTER, force=True)
+    assert json.loads(cache.read_text(encoding="utf-8"))["scannedAt"] == now + 60
+
+
 def test_a_command_reads_for_three_seconds_and_a_list_at_most_every_fifteen():
     # docs/tokens.md states both numbers.
     assert (tokens.SCAN_BUDGET_S, tokens.REFRESH_MIN_S) == (3.0, 15.0)

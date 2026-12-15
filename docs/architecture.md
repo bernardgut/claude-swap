@@ -68,6 +68,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `history/usage-YYYY-MM.jsonl`, `history/usage-state.json` | `usage_readings.py` | Each usage reading that changed, and one per account every six hours, a file per month (`tokens.HISTORY_DAYS`); each account's last reading |
 | `history/tokens.json`, `history/tokens.<hash>.json` (`tokens._ledger_names`) | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model and past 5-hour windows (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed |
+| `history/tokens.json.scanned`, one beside each ledger | `tokens.py` | When the last read that found nothing new started, for the ledger file as it was saved |
 | `cache/tokens_ledger.json` | none | The ledger of `cswap tokens` in the 1.6.0 release ([tokens.md](tokens.md#where-the-history-is-kept)) |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |

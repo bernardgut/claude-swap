@@ -243,7 +243,12 @@ whose span began before the scan. A transcript that cannot be opened counts
 as unread until it can be, so the fold waits for it. Once a scan has listed
 and read every file, refreshes are throttled to one per
 :data:`REFRESH_MIN_S` across processes, and a refresh that finds another
-process scanning returns at once.
+process scanning returns at once. A scan that reads nothing new and changes
+nothing leaves the ledger file as it is, which on a heavy ledger is a
+rewrite of tens of megabytes, and records only when it started, in a stamp
+beside that file (``<ledger file>.scanned``); a load takes the stamp as the
+last scan while the ledger file is the one it names, for the throttle and
+for the pause rule above.
 """
 
 from __future__ import annotations
@@ -1321,6 +1326,7 @@ class Ledger:
         cache_name, lock_name = _ledger_names(self.projects_dir)
         self.cache_path = get_history_dir(backup_root) / cache_name
         self.lock_path = get_history_dir(backup_root) / lock_name
+        self.stamp_path = self.cache_path.with_name(cache_name + ".scanned")
         self.clock = clock
         self._five_hour_resets = five_hour_resets
 
@@ -1447,6 +1453,7 @@ class Ledger:
         self._windows = _stored_windows(raw.get("windows"))
         whole = self._restore_scan_state(raw)
         self._mark_losses(lost or lost_hours, whole, stat.st_mtime)
+        self._take_stamp()
         self._reindex()
 
     def _set_aside(self) -> None:
@@ -1604,13 +1611,64 @@ class Ledger:
         return True
 
     def _reload_if_changed(self) -> None:
-        """Take another process's save before scanning on top of it."""
+        """Take another process's save before scanning on top of it, or the
+        start of its later scan that changed nothing (:meth:`_take_stamp`)."""
         try:
             mtime_ns = self.cache_path.stat().st_mtime_ns
         except OSError:
             return
         if mtime_ns != self._cache_mtime_ns:
             self._load_cache()
+        else:
+            self._take_stamp()
+
+    def _stamp_scan(self) -> bool:
+        """Record this scan's start beside the ledger file, for a scan that
+        changed nothing else (module docstring, "Reading within a time
+        budget"). False when the ledger file is not the one this process
+        holds, so the scan saves it, or the write failed."""
+        if self._foreign or self._cache_mtime_ns is None or self._scanned_at is None:
+            return False
+        stamp = {"ledger": self._cache_mtime_ns, "scannedAt": self._scanned_at}
+        try:
+            if self.cache_path.stat().st_mtime_ns != self._cache_mtime_ns:
+                return False
+            atomic_write_bytes(self.stamp_path, json.dumps(stamp).encode("ascii"))
+        except OSError as e:
+            _logger.debug("token ledger stamp not written: %s", type(e).__name__)
+            return False
+        return True
+
+    def _take_stamp(self) -> None:
+        """Take the start of a later scan that changed nothing
+        (:meth:`_stamp_scan`) as the last scan, when its stamp names the
+        ledger file as loaded."""
+        if self._scanned_at is None or self._cache_mtime_ns is None:
+            return
+        try:
+            stamp = json.loads(self.stamp_path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return
+        if (
+            isinstance(stamp, dict)
+            and type(stamp.get("ledger")) is int
+            and stamp["ledger"] == self._cache_mtime_ns
+            and _is_time(stamp.get("scannedAt"))
+        ):
+            self._scanned_at = max(self._scanned_at, stamp["scannedAt"])
+
+    def _shape(self) -> tuple:
+        """What a scan that reads no transcript can still change, for telling
+        whether it changed anything: how many entries each part holds, which
+        a fold or a forgotten file lowers, the scan-state numbers, and each
+        session's owner and pin."""
+        return (
+            len(self._requests), len(self._files), len(self._prompts), len(self._events),
+            len(self._sessions), len(self._copies),
+            sum(map(len, self._hours.values())), sum(map(len, self._windows.values())),
+            self._ingest_from, self._history_from, self._models_from, self._pending_until, self._pending_bytes,
+            [meta[:_BEGINS] for meta in self._sessions.values()],
+        )
 
     def _reindex(self) -> None:
         """Rebuild the lookups derived from ``_requests`` and ``_prompts``."""
@@ -1704,7 +1762,11 @@ class Ledger:
         deadline: float | None,
         cancel: threading.Event | None,
     ) -> None:
-        """One scan: events, walk, read in order until the deadline, fold, save."""
+        """One scan: events, walk, read in order until the deadline, fold, and
+        save, or only stamp the scan's start when it read and changed nothing
+        (module docstring, "Reading within a time budget")."""
+        before = self._shape()
+        read = False
         last_scan = self._scanned_at
         self._scanned_at = now
         # Only a run whose clock was ahead leaves the fold line or the history
@@ -1751,6 +1813,7 @@ class Ledger:
                 # inode, or shorter than where we stopped): read it from the
                 # start. Requests already counted from the old file stay
                 # counted, and the message-id check stops them counting twice.
+                read = True
                 info = {"ino": ino, "off": 0, "n": 0, "last": None, "prev": None,
                         "s": session, "first": None, "owner": None}
                 self._files[key] = info
@@ -1764,6 +1827,7 @@ class Ledger:
                 pending_bytes += size - info["off"]
                 pending_until = max(pending_until or 0.0, mtime)
                 continue
+            read = True
             try:
                 finished = self._scan_file(path, info, session, is_subagent, stop_at, cancel, mtime)
             except OSError as e:
@@ -1795,7 +1859,8 @@ class Ledger:
         self._pins(roster, self._timeline(roster), self._sessions, record=True)
         if pending_until is None and not cut:
             self._fold(now, roster)
-        self._save_cache()
+        if read or self._shape() != before or not self._stamp_scan():
+            self._save_cache()
 
     def _save_reserve_s(self) -> float:
         """Seconds to keep for the fold and the save, by the rows to write."""
