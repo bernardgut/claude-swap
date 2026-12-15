@@ -426,8 +426,12 @@ class TestWrap:
             Console(file=out, width=width, color_system=None).print(Group(*lines))
             return out.getvalue()
 
-        lines = list_view.wrap(Text(prose, **settings), 40)
+        text = Text(prose, **settings)
+        lines = list_view.wrap(text, 40)
         assert {(line.justify, line.overflow, line.no_wrap) for line in lines} == {(None, None, None)}
+        # The Text given keeps its own.
+        assert (text.justify, text.overflow, text.no_wrap) == (
+            settings.get("justify"), settings.get("overflow"), settings.get("no_wrap"))
         for width in (30, 60):
             assert drawn(lines, width) == drawn(list_view.wrap(prose, 40), width)
 
