@@ -350,7 +350,7 @@ class TestColour:
 HISTORY_WEEKS = (0, 1, 4, 9, 30, 57)
 WIDTHS = range(40, 201)
 _PLANS = ("Team", "Ultra", "Enterprise Premium", None)
-# Changes up to the largest a used-elsewhere history gives, a million percent.
+# Changes as fractions: none, down to -99.99 %, either side of +999 %, and far past it.
 _CHANGES = (None, -0.9999, -0.995, 0.0, 12.3, 9.994, 9.996, 1e2, 1e4, 1e6)
 
 
