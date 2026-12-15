@@ -14,31 +14,51 @@ The real paths come from the environment only; nothing here falls back to
 the home directory, so the suite's temporary-home isolation stays intact.
 They are read and never written: every ledger built here lives under the
 test's temporary directory, and the conftest guard refuses writes anywhere
-near the real store. Output names slots, counts, sums and dates; never an
-email, a path or any transcript content. The roster comes from
-``cache/usage.json`` (the rows carry an email and organization id) and holds
-no stored login, so L1 to L10 credit every request by the account changes
-in the log, as A3 does. L11 adds the stored logins of ``sequence.json``
-(account and organization ids) and reports what crediting a ``cswap run``
-session by its ``session-owner`` record changes.
+near the real store. Output names slots, plans, per-model windows, counts,
+sums and dates; never an email, a path or any transcript content. The
+roster comes from ``cache/usage.json`` (the rows carry an email and
+organization id) and holds no stored login, so L1 to L10 credit every
+request by the account changes in the log, as A3 does. L11 adds the stored
+logins of ``sequence.json`` (account and organization ids) and reports what
+crediting a ``cswap run`` session by its ``session-owner`` record changes.
+
+L12 to L14 build what ``cswap tokens --graph`` and its ``--quota`` draw by
+the functions the graph calls, from the stored readings of
+``cache/usage.json``, the plan records and the usage readings recorded in
+the data folder's ``history/``. L12 and L14 run on the module's read and on
+a copy of the ledger cswap keeps in ``history/``, loaded in a temporary
+backup root and never refreshed; L13 runs on that copy.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import statistics
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from claude_swap import fork_adopt, settings, subscription, token_windows, tokens, usage_readings
+from claude_swap import (
+    fork_adopt,
+    settings,
+    subscription,
+    token_quota,
+    token_series,
+    token_windows,
+    tokens,
+    usage_readings,
+)
+from claude_swap.poll_policy import parse_reset_ts
 
 LIVE = os.environ.get("CSWAP_LIVE_TOKENS") == "1"
 CLAUDE_DIR = os.environ.get("CSWAP_LIVE_CLAUDE_DIR", "")
@@ -784,3 +804,387 @@ def test_l11_report_what_crediting_run_sessions_by_their_owner_changes(ledger, r
     print(f"\nL11: {len(logins)} stored logins; {len(ledger._sessions)} sessions, {owned} name an owner, "
           f"{len(pinned)} credited to it; {len(moved)} of {len(ledger._requests)} raw requests "
           f"({sum(r.sent for r in moved)} tokens sent) leave the account the log names")
+
+
+# -- L12: the graph's sums ------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def kept(tmp_path_factory, t0) -> tokens.Ledger:
+    """A copy of the ledger cswap keeps for these transcripts in the data
+    folder's ``history/``, loaded in a backup root of its own with the clock
+    at ``t0`` and the data folder's recorded 5-hour resets, as
+    ``tokens.ledger_for`` loads it. Never refreshed: it reads no transcript
+    and writes nothing."""
+    name = tokens._ledger_names(Path(os.path.realpath(_claude_dir() / "projects")))[0]
+    source = _data_dir() / "history" / name
+    if not source.is_file():
+        pytest.skip(f"no kept ledger history/{name}")
+    root = tmp_path_factory.mktemp("kept")
+    copy = root / "history" / name
+    copy.parent.mkdir(mode=0o700)
+    shutil.copyfile(source, copy)
+    copy.chmod(0o600)
+    led = tokens.Ledger(
+        root, config_dir=_claude_dir(), log_path=root / "no.log", clock=lambda: t0,
+        five_hour_resets=functools.partial(usage_readings.five_hour_resets, _data_dir()),
+    )
+    if led._foreign or not copy.exists():
+        pytest.skip("the kept ledger is of a layout this build does not read")
+    assert led.cache_path == copy
+    return led
+
+
+@pytest.fixture(scope="module", params=["one-shot", "kept"])
+def real_ledger(request) -> tokens.Ledger:
+    """The module's one-shot read of the transcripts, then the kept ledger."""
+    return request.getfixturevalue("ledger" if request.param == "one-shot" else "kept")
+
+
+def _which(request) -> str:
+    """The ``real_ledger`` a test runs on: ``one-shot`` or ``kept``."""
+    return request.node.callspec.params["real_ledger"]
+
+
+def _with_readings(led: tokens.Ledger, monkeypatch) -> tokens.Ledger:
+    """``led`` placing 5-hour windows by the data folder's recorded resets
+    for this test, as the ledger of ``tokens.ledger_for`` places them."""
+    resets = functools.partial(usage_readings.five_hour_resets, _data_dir())
+    monkeypatch.setattr(led, "_five_hour_resets", resets)
+    return led
+
+
+def _plan_records(roster: tokens.Roster) -> dict[str, dict]:
+    """Slot -> its stored plan record, where that is valid, as the graph reads them."""
+    path = _data_dir() / "cache" / subscription.PLAN_FILENAME
+    stored = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(stored, dict):
+        stored = {}
+    return {
+        slot: stored[key] for slot, key in roster.slots.items() if subscription.valid_record(stored.get(key))
+    }
+
+
+def _stored_reading(row: dict) -> tuple[dict | None, float | None]:
+    """A usage.json row's last good reading and when it was taken, as
+    ``UsageStore.entries`` reads them."""
+    usage, fetched_at = row.get("lastGood"), row.get("fetchedAt")
+    return (usage if isinstance(usage, dict) else None,
+            fetched_at if isinstance(fetched_at, (int, float)) else None)
+
+
+def _five_hour_ends(roster: tokens.Roster, usage_rows: dict[str, dict]) -> dict[str, list[float]]:
+    """Tag -> the reset its stored reading's 5-hour window names (none when
+    it names none), for each tag whose reading has that window: what the
+    graph checks a rebuild by besides the recorded resets."""
+    ends = {}
+    for slot, tag in roster.tags().items():
+        usage, _fetched_at = _stored_reading(usage_rows[slot])
+        window = usage.get("five_hour") if usage is not None else None
+        if isinstance(window, dict):
+            resets_at = window.get("resets_at")
+            reset = parse_reset_ts(resets_at) if isinstance(resets_at, str) else None
+            ends[tag] = [reset] if reset is not None else []
+    return ends
+
+
+def _graph(led: tokens.Ledger, roster: tokens.Roster, usage_rows: dict[str, dict], t0: float) -> dict:
+    """Slot -> its rows as ``cswap tokens --graph`` builds them from ``led``
+    at ``t0`` (``switcher.token_graph``)."""
+    coverage, tags = led.coverage(), roster.tags()
+    plans = _plan_records(roster)
+    billing_day = settings.load_token_settings(_data_dir()).billing_day
+    history = led.history(roster, set(tags.values()))
+    ends = _five_hour_ends(roster, usage_rows)
+    five_hour = led.five_hour_history(
+        {tag: history[tag][0] for tag in ends}, ends, usage_readings.first_row_at(_data_dir()), t0
+    )
+    series = {}
+    for slot, tag in tags.items():
+        usage, fetched_at = _stored_reading(usage_rows[slot])
+        past, confirmed = five_hour.get(tag, ((), False))
+        series[slot] = token_series.account_series(
+            token_series.TokenIndex(*history[tag], coverage.ingest_from), usage, fetched_at,
+            subscription.billing_anchor(plans.get(slot)), billing_day, coverage, t0,
+            five_hour_past=past, rebuild_confirmed=confirmed,
+        )
+    return series
+
+
+def _graph_complete(
+    count: tokens.Count, window: token_series.Window, fragment: str | None, coverage: tokens.Coverage
+) -> bool:
+    """The graph's ``complete`` for a window whose span sums to ``count``,
+    by the rule ``token_series`` documents ("Complete"): span_totals' once
+    every file is read. While one is not, a window that ended by the fold
+    line is complete from the history start on (a per-model one from
+    ``modelsFrom`` on), and a 5-hour window rebuilt from requests that
+    starts at or after the line is not."""
+    if coverage.complete:
+        return count.complete
+    if window.end <= coverage.ingest_from:
+        return (
+            coverage.scanned_at is not None
+            and coverage.history_from is not None
+            and window.start >= coverage.history_from
+            and (fragment is None
+                 or (coverage.models_from is not None and window.start >= coverage.models_from))
+        )
+    return count.complete and not (window.approximate and window.start >= coverage.ingest_from)
+
+
+def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
+    real_ledger, roster, usage_rows, t0, monkeypatch, request
+):
+    led = _with_readings(real_ledger, monkeypatch)
+    coverage, tags = led.coverage(), roster.tags()
+    started = time.monotonic()
+    series = _graph(led, roster, usage_rows, t0)
+    graph_s = time.monotonic() - started
+    stored = {tag: {(w.start, w.end) for w in led._windows.get(tag, ())} for tag in tags.values()}
+    spans, compared, kinds = [], [], Counter()
+    folded = 0
+    for slot, account in series.items():
+        for row in account.rows():
+            kind = ("billing" if row is account.billing else "7d" if row is account.seven_day
+                    else "5h" if row is account.five_hour else "per-model")
+            fragment = token_windows.model_fragment(row.label) if kind == "per-model" else None
+            for window in row.windows:
+                if kind == "5h" and (window.start, window.end) in stored[tags[slot]]:
+                    # A fold summed it request by request, where a span before
+                    # the fold line sums whole hours.
+                    folded += 1
+                    continue
+                spans.append(tokens.Span(tags[slot], window.start, fragment, window.end))
+                compared.append((slot, kind, fragment, window))
+                kinds[kind] += 1
+    started = time.monotonic()
+    counts = led.span_totals(spans, roster)
+    totals_s = time.monotonic() - started
+    differ = Counter(
+        (slot, kind)
+        for (slot, kind, fragment, window), count in zip(compared, counts)
+        if (window.sent, window.received) != (count.sent, count.received)
+        or window.complete != _graph_complete(count, window, fragment, coverage)
+    )
+    rebuilt = sum(1 for _slot, _kind, _fragment, window in compared if window.approximate)
+    counted = ", ".join(f"{kind} {kinds[kind]}" for kind in ("billing", "7d", "per-model", "5h"))
+    print(f"\nL12 {_which(request)}: {len(series)} slots, {len(spans)} windows of the graph against "
+          f"span_totals ({counted}; {rebuilt} 5h windows rebuilt from requests), {folded} 5h windows "
+          f"stored by a fold left out: {sum(differ.values())} differ; rows built in {graph_s:.2f}s, "
+          f"span_totals in {totals_s:.2f}s")
+    assert spans, "the graph has no window"
+    assert not differ, f"windows that differ from span_totals, by slot and row: {sorted(differ.items())}"
+
+
+# -- L13: the quota weeks (report) ----------------------------------------------
+
+
+# The quota's weights with a cache read at Fable's own price (token_quota.Weights).
+FABLE_PRICED = token_quota.WEIGHTS._replace(cache_read=0.025)
+
+
+def _week_state(week: token_quota.Week) -> str:
+    """How a week counts: ``counted``, the cause it is not counted in full,
+    or ``blank`` without a reading from 20 to 99 %."""
+    if week.value is not None:
+        return "counted"
+    return week.cause or "blank"
+
+
+def _weighed(
+    week: token_quota.Week, index: token_series.TokenIndex, fragment: str, weights: token_quota.Weights
+) -> float:
+    """A counted week's figure under ``weights``, from its cut and the history."""
+    sums = index.window(math.floor(week.start / 3600) * 3600, week.at, fragment)
+    return token_quota.weighted(*sums, weights=weights) * 100 / week.pct
+
+
+def _spread(medians: list[float]) -> str:
+    """How far one plan's account medians lie apart: the largest less the
+    smallest, against their median."""
+    if len(medians) < 2:
+        return "n/a"
+    return f"{(max(medians) - min(medians)) / statistics.median(medians):.1%}"
+
+
+def test_l13_report_the_quota_weeks_and_how_far_each_plan_s_medians_spread(kept, roster, usage_rows, t0):
+    readings_from = usage_readings.first_row_at(_data_dir())
+    if readings_from is None:
+        pytest.skip("no usage readings recorded")
+    coverage, tags = kept.coverage(), roster.tags()
+    # The readings switcher.token_quota reads, here all of them: no read budget.
+    since = max(readings_from, t0 - token_series.MAX_WEEKS * token_series.WEEK_S)
+    points, complete_from = usage_readings.scoped_points(_data_dir(), since - token_series.WEEK_S, t0)
+    plans = _plan_records(roster)
+    history = kept.history(roster, set(tags.values()))
+    accounts = {}
+    for slot in sorted(tags, key=int):
+        usage, fetched_at = _stored_reading(usage_rows[slot])
+        index = token_series.TokenIndex(*history[tags[slot]], coverage.ingest_from)
+        accounts[int(slot)] = token_quota.Account(
+            int(slot), tags[slot], plans.get(slot), usage, fetched_at, index
+        )
+    blocks = token_quota.blocks(list(accounts.values()), points, coverage, t0, since, complete_from)
+    lines = [f"L13: readings from {_utc_day(readings_from)}, {sum(map(len, points.values()))} of them of "
+             f"a per-model window; weeks from the one that holds {_utc_day(since)}; {len(blocks)} "
+             f"per-model windows"]
+    for block in blocks:
+        fragment = token_windows.model_fragment(block.name)
+        fable = "fable" in fragment
+        medians: dict[str | None, tuple[list[float], list[float]]] = defaultdict(lambda: ([], []))
+        for row in block.rows:
+            account = accounts[row.number]
+            for week in row.weeks:
+                if week.at is not None and not week.current:
+                    assert week.at % 3600 == 0, (
+                        f"slot {row.number}: a closed {block.name} week cut off the hour")
+                if week.value is not None:
+                    assert week.value == pytest.approx(
+                        _weighed(week, account.index, fragment, token_quota.WEIGHTS)
+                    ), f"slot {row.number}: a {block.name} week's figure is not that of its cut"
+            states = Counter(_week_state(week) for week in row.weeks if not week.current)
+            nothing = sum(1 for week in row.weeks if not week.current and week.value == 0)
+            running = next((_week_state(week) for week in row.weeks if week.current), "none")
+            # Each recorded reading by the week it joins (token_quota, "Weeks").
+            joined = after = earlier = off = 0
+            for point in points.get((account.tag, block.name), ()):
+                if point.ts >= point.reset:
+                    after += 1
+                elif any(abs(week.end - point.reset) <= usage_readings.RESET_TOLERANCE_S for week in row.weeks):
+                    joined += 1
+                elif row.weeks and point.reset < row.weeks[0].start + usage_readings.RESET_TOLERANCE_S:
+                    earlier += 1
+                else:
+                    off += 1
+            weeks = [f"{states['counted']} counted" + (f" ({nothing} with nothing sent)" if nothing else "")]
+            causes = ("blank", token_quota.BEFORE, token_quota.UNREAD, token_quota.UNCUT, token_quota.LATE)
+            weeks += [f"{states[state]} {state}" for state in causes if states[state]]
+            line = (f"L13 {block.name} slot {row.number} ({row.plan or 'no plan record'}"
+                    f"{', marked ?' if row.marked else ''}): {sum(states.values())} closed weeks: "
+                    f"{', '.join(weeks)}; the running week {running}; readings: {joined} in a week, "
+                    f"{earlier} of an earlier week, {after} taken at or after their reset, "
+                    f"{off} off the weeks' schedule")
+            if row.median is not None:
+                medians[row.plan][0].append(row.median)
+                line += f"; median {tokens.human(row.median)}"
+                if fable:
+                    priced = [replace(week, value=_weighed(week, account.index, fragment, FABLE_PRICED))
+                              if week.value is not None else week for week in row.weeks]
+                    median = token_quota.summary(priced)[0]
+                    medians[row.plan][1].append(median)
+                    line += f", {tokens.human(median)} with Fable cache reads at 0.025"
+            lines.append(line)
+        for plan, (standard, priced) in medians.items():
+            lines.append(f"L13 {block.name} {plan or 'no plan record'}: {len(standard)} accounts with a "
+                         f"median, spread {_spread(standard)} under the standard weights"
+                         + (f", {_spread(priced)} with Fable cache reads at 0.025" if fable else ""))
+    print("\n" + "\n".join(lines))
+
+
+# -- L14: rebuilt 5-hour windows against the recorded resets (report) -----------
+
+
+def _reset_checks(windows: list, resets: list[float]) -> tuple[int, int, list[float], int]:
+    """``resets`` set against 5-hour ``windows`` rebuilt from requests
+    alone, counted anew by the rules of ``tokens.rebuild_confirmed``: the
+    checks made, the checks passed, how far the nearest window ends from the
+    reset of each check that failed (positive when after it), and the resets
+    no window reaches. A window reaches a reset when it overlaps the reset's
+    window by more than ``tokens.REBUILD_MATCH_S``, and passes the check when
+    it ends that close to the reset; a reset that close to the one checked
+    before it is that one read again."""
+    match = tokens.REBUILD_MATCH_S
+    checks = passed = unreached = 0
+    off: list[float] = []
+    checked = previous = None
+    for end in sorted({float(round(reset)) for reset in resets}):
+        again = previous is not None and end - previous <= match
+        previous = end
+        if checked is not None and end - checked <= match:
+            continue
+        near = [w.end - end for w in windows
+                if w.start < end - match and w.end > end - tokens.FIVE_HOUR_S + match]
+        if not near:
+            unreached += not again
+            continue
+        checked = end
+        checks += 1
+        offset = min(near, key=abs)
+        if abs(offset) <= match:
+            passed += 1
+        else:
+            off.append(offset)
+    return checks, passed, off, unreached
+
+
+def _failed(offsets: list[float]) -> str:
+    """The failed checks by how far, and which way, the nearest rebuilt
+    window ends from the reset."""
+    buckets = Counter(
+        ("<=10m" if abs(o) <= 600 else "<=1h" if abs(o) <= 3600 else ">1h") + (" after" if o > 0 else " before")
+        for o in offsets
+    )
+    return ", ".join(f"{n} {bucket}" for bucket, n in sorted(buckets.items()))
+
+
+def _confirmed(first: float, now: float, checks: int, passed: int) -> bool:
+    """The gate's verdict (``tokens.rebuild_confirmed``) from an account's
+    checks and when the readings begin."""
+    return first <= now - tokens.REBUILD_RECORDED_S and checks >= tokens.REBUILD_MIN_CHECKS and passed == checks
+
+
+def test_l14_report_how_close_rebuilt_5h_windows_end_to_the_recorded_resets(
+    real_ledger, roster, usage_rows, t0, monkeypatch, request
+):
+    first = usage_readings.first_row_at(_data_dir())
+    if first is None:
+        pytest.skip("no usage readings recorded")
+    led = _with_readings(real_ledger, monkeypatch)
+    tags = roster.tags()
+    history = led.history(roster, set(tags.values()))
+    ends = _five_hour_ends(roster, usage_rows)
+    gate = led.five_hour_history({tag: history[tag][0] for tag in ends}, ends, first, t0)
+    # The gate checks the resets recorded since the fold line and the stored reading's.
+    recorded = usage_readings.five_hour_resets(_data_dir(), led._ingest_from, t0)
+    # Folds that placed no window by a recorded reset stored the windows the
+    # requests open by themselves, back to the history start.
+    alone = not any(window.source == "observed" for windows in led._windows.values() for window in windows)
+    every = usage_readings.five_hour_resets(_data_dir(), led._history_from or 0.0, t0) if alone else {}
+    which, lines, confirmed = _which(request), [], 0
+    for slot, tag in sorted(tags.items(), key=lambda item: int(item[0])):
+        tail = led._windows_after_stored(tag, history[tag][0], (), math.inf, math.inf)
+        rebuilt = led._windows.get(tag, []) + tail if alone else tail
+        assert all(w.end - w.start == tokens.FIVE_HOUR_S for w in rebuilt), (
+            f"slot {slot}: a window not 5 h long")
+        assert all(a.end <= b.start for a, b in zip(rebuilt, rebuilt[1:])), (
+            f"slot {slot}: rebuilt windows overlap")
+        parts = []
+        if alone:
+            checks, passed, off, unreached = _reset_checks(rebuilt, every.get(tag, []))
+            parts.append(f"since the history start {len(rebuilt)} rebuilt windows, {checks} checks, {passed} "
+                         f"passed{', failed ' + _failed(off) if off else ''}, {unreached} resets out of reach")
+        if tag in ends:
+            resets = [*recorded.get(tag, []), *ends[tag]]
+            checks, passed, off, _unreached = _reset_checks(tail, resets)
+            verdict = _confirmed(first, t0, checks, passed)
+            assert verdict == gate[tag][1], f"slot {slot}: the gate's verdict is not that of its checks"
+            # The checks counted are the gate's own: over the resets up to each
+            # one, with readings old enough, it decides as they do.
+            aged = min(first, t0 - tokens.REBUILD_RECORDED_S)
+            ordered = sorted({float(round(reset)) for reset in resets})
+            differ = [
+                k for k in range(1, len(ordered) + 1)
+                if tokens.rebuild_confirmed(tail, ordered[:k], aged, t0)
+                != _confirmed(aged, t0, *_reset_checks(tail, ordered[:k])[:2])
+            ]
+            assert not differ, f"slot {slot}: the gate decides otherwise than its checks {len(differ)} times"
+            confirmed += verdict
+            parts.append(f"the gate {len(tail)} windows since the fold line, {checks} checks, {passed} passed"
+                         f"{', failed ' + _failed(off) if off else ''}: {'' if verdict else 'not '}confirmed")
+        else:
+            parts.append("no 5h reading, no gate")
+        lines.append(f"L14 {which} slot {slot}: " + "; ".join(parts))
+    print(f"\nL14 {which}: readings from {_utc_day(first)}, {(t0 - first) / 86400:.1f} days back; the gate "
+          f"wants {tokens.REBUILD_RECORDED_S / 86400:.0f} days and {tokens.REBUILD_MIN_CHECKS} checks; "
+          f"{confirmed} of {len(ends)} accounts with a 5h reading confirmed\n" + "\n".join(lines))
