@@ -894,9 +894,13 @@ def kept_unread(kept) -> tokens.Ledger:
     fold line were still unread (``pendingUntil``, ``pendingBytes``) and no
     recorded reset placed a 5-hour window, so each one after its stored
     windows is rebuilt from requests: the graph's rules for a window while a
-    file is unread meet real windows of every kind."""
+    file is unread meet real windows of every kind. The kept ledger's own
+    ``pendingUntil`` is not kept: saved during a read, it can lie after
+    every rebuilt window, and no window would start after the unread file.
+    The copy is the graph's and its oracles' alike, so it claims nothing of
+    the real read."""
     led = copy.copy(kept)
-    led._pending_until = max(kept._pending_until or 0.0, kept._ingest_from + 2 * 86400)
+    led._pending_until = kept._ingest_from + 2 * 86400
     led._pending_bytes = max(kept._pending_bytes, 1)
     led._five_hour_resets = None
     return led
