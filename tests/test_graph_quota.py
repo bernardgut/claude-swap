@@ -169,6 +169,16 @@ class TestRows:
             " unknown         7  ",
         ]
 
+    def test_a_plan_label_of_wide_characters_keeps_the_rule_in_its_column(self):
+        # Three characters of two cells each.
+        wide = {"plan": {"tier": "x", "planDisplayName": "チーム"}, "fetchedAt": NOW}
+        block = Block("Fable", (_row(3, "チーム", wide, [M, 2 * M]), _row(6, "Team", TEAM, [M, 2 * M])),
+                      {"チーム": 2 * M, "Team": 2 * M})
+        rule = graph_quota.page_layout(_graph(block), 100).rule
+        rows = _rows(_page(_graph(block)))
+        assert [cell_len(line[:line.index("│")]) for line in rows] == [rule, rule]
+        assert rows[0].startswith(" チーム    3 ") and rows[1].startswith(" Team      6 ")
+
     def test_a_row_with_more_weeks_than_fit_shows_the_newest_behind_a_mark(self):
         values = [(k % 8 + 1) * M for k in range(30)]
         block = Block("Fable", (_row(1, "Team", TEAM, values, 4 * M, 50.0, 4 * M, M, 0.1),), {"Team": 8 * M})

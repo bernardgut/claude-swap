@@ -861,6 +861,15 @@ class TestTall:
     def test_a_tall_page_is_drawn_at_least_forty_columns_wide(self):
         assert _tall(_graph(_team()), 20) == _tall(_graph(_team()), 40)
 
+    def test_a_label_of_wide_characters_keeps_the_axis_and_the_rule_in_their_columns(self):
+        # Five characters of two cells each, beside "billing".
+        graph = _graph(_account(scoped=[_series("模型名字五", [5 * M, 6 * M], 50.0)]))
+        page = graph_view.tall_layout(graph, 100)
+        measures = [line for line in _tall(graph) if line.startswith("     ") and "│" in line]
+        assert page.label_width == 10 and len(measures) == 8
+        assert {cell_len(line[:line.index("│")]) for line in measures} == {page.rule}
+        assert {cell_len(line[:line.index("┤")]) for line in measures if "┤" in line} == {page.lead - 1}
+
 
 def _reset_since(account: GraphAccount) -> GraphAccount:
     """``account`` with each window of its reading reset an hour ago, so no row shows a percentage."""
