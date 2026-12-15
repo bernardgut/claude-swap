@@ -26,14 +26,20 @@ L12 to L14 build what ``cswap tokens --graph`` and its ``--quota`` draw by
 the functions the graph calls, from the stored readings of
 ``cache/usage.json``, the plan records and the usage readings recorded in
 the data folder's ``history/``, and credit as the graph does: with the
-stored logins of ``sequence.json``. L12 and L14 run on a read of their own
-of the transcripts (``one-shot``), credited so, and on a copy of the ledger
-cswap keeps for these transcripts in ``history/`` (``kept``), loaded in a
-temporary backup root and never refreshed; L13 runs on that copy.
+stored logins of ``sequence.json``. Each sets what it builds against a
+recount by the documented rules. They run on a read of their own of the
+transcripts (``one-shot``), credited so, on a copy of the ledger cswap
+keeps for these transcripts in ``history/`` (``kept``), loaded in a
+temporary backup root and never refreshed, and on that copy with a
+transcript marked unread and no 5-hour window placed by a reading
+(``unread``): L12 on all three, L13 on the copies, L14 on the read and the
+copy.
 """
 
 from __future__ import annotations
 
+import bisect
+import copy
 import functools
 import hashlib
 import json
@@ -44,7 +50,6 @@ import shutil
 import statistics
 import time
 from collections import Counter, defaultdict
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -883,8 +888,22 @@ def kept(tmp_path_factory, t0) -> tokens.Ledger:
     return led
 
 
-# The ledger each test of L12 and L14 runs on, by the name in its id.
-_LEDGERS = {"one-shot": "graph_read", "kept": "kept"}
+@pytest.fixture(scope="module")
+def kept_unread(kept) -> tokens.Ledger:
+    """The kept ledger as if a transcript last written two days after its
+    fold line were still unread (``pendingUntil``, ``pendingBytes``) and no
+    recorded reset placed a 5-hour window, so each one after its stored
+    windows is rebuilt from requests: the graph's rules for a window while a
+    file is unread meet real windows of every kind."""
+    led = copy.copy(kept)
+    led._pending_until = max(kept._pending_until or 0.0, kept._ingest_from + 2 * 86400)
+    led._pending_bytes = max(kept._pending_bytes, 1)
+    led._five_hour_resets = None
+    return led
+
+
+# The ledger each test of L12 to L14 runs on, by the name in its id.
+_LEDGERS = {"one-shot": "graph_read", "kept": "kept", "unread": "kept_unread"}
 
 
 def _plan_records(roster: tokens.Roster) -> dict[str, dict]:
@@ -906,6 +925,12 @@ def _stored_reading(row: dict) -> tuple[dict | None, float | None]:
             fetched_at if isinstance(fetched_at, (int, float)) else None)
 
 
+def _reset_second(resets_at: object) -> float | None:
+    """A reading's ``resets_at`` to the second, None when it names none."""
+    reset = parse_reset_ts(resets_at) if isinstance(resets_at, str) else None
+    return float(round(reset)) if reset is not None else None
+
+
 def _five_hour_ends(roster: tokens.Roster, usage_rows: dict[str, dict]) -> dict[str, list[float]]:
     """Tag -> the reset its stored reading's 5-hour window names (none when
     it names none), for each tag whose reading has that window: what the
@@ -921,9 +946,12 @@ def _five_hour_ends(roster: tokens.Roster, usage_rows: dict[str, dict]) -> dict[
     return ends
 
 
-def _graph(led: tokens.Ledger, roster: tokens.Roster, usage_rows: dict[str, dict], t0: float) -> dict:
+def _graph(
+    led: tokens.Ledger, roster: tokens.Roster, usage_rows: dict[str, dict], t0: float
+) -> tuple[dict, dict]:
     """Slot -> its rows as ``cswap tokens --graph`` builds them from ``led``
-    at ``t0`` (``switcher.token_graph``)."""
+    at ``t0`` (``switcher.token_graph``), and tag -> the 5-hour windows the
+    ledger placed and whether its rebuilt ones are confirmed."""
     coverage, tags = led.coverage(), roster.tags()
     plans = _plan_records(roster)
     billing_day = settings.load_token_settings(_data_dir()).billing_day
@@ -941,81 +969,246 @@ def _graph(led: tokens.Ledger, roster: tokens.Roster, usage_rows: dict[str, dict
             subscription.billing_anchor(plans.get(slot)), billing_day, coverage, t0,
             five_hour_past=past, rebuild_confirmed=confirmed,
         )
-    return series
+    return series, five_hour
 
 
 def _graph_complete(
-    count: tokens.Count, window: token_series.Window, fragment: str | None, coverage: tokens.Coverage
+    count_complete: bool,
+    start: float,
+    end: float,
+    fragment: str | None,
+    coverage: tokens.Coverage,
+    rebuilt: bool = False,
 ) -> bool:
-    """The graph's ``complete`` for a window whose span sums to ``count``,
-    by the rule ``token_series`` documents ("Complete"): span_totals' once
-    every file is read. While one is not, a window that ended by the fold
-    line is complete from the history start on (a per-model one from
-    ``modelsFrom`` on), and a 5-hour window rebuilt from requests that
-    starts at or after the line is not."""
+    """The graph's ``complete`` for a window from ``start`` to ``end`` whose
+    span ``span_totals`` calls ``count_complete``, by the rule
+    ``token_series`` documents ("Complete"): span_totals' once every file is
+    read. While one is not, a window that ended by the fold line is complete
+    from the history start on (a per-model one from ``modelsFrom`` on), and
+    a 5-hour window ``rebuilt`` from requests that starts at or after the
+    line is not."""
     if coverage.complete:
-        return count.complete
-    if window.end <= coverage.ingest_from:
+        return count_complete
+    if end <= coverage.ingest_from:
         return (
             coverage.scanned_at is not None
             and coverage.history_from is not None
-            and window.start >= coverage.history_from
+            and start >= coverage.history_from
             and (fragment is None
-                 or (coverage.models_from is not None and window.start >= coverage.models_from))
+                 or (coverage.models_from is not None and start >= coverage.models_from))
         )
-    return count.complete and not (window.approximate and window.start >= coverage.ingest_from)
+    return count_complete and not (rebuilt and start >= coverage.ingest_from)
 
 
-@pytest.mark.parametrize("which", ["one-shot", "kept"])
+def _floor(coverage: tokens.Coverage, now: float) -> float:
+    """Where a row of the graph reaches back to without ``--weeks``: the
+    history start, else the fold line of a first read, else ``now``, never
+    before the hourly sums the ledger keeps nor after ``now``."""
+    if coverage.history_from is not None:
+        start = coverage.history_from
+    else:
+        start = coverage.ingest_from if coverage.ingest_from > 0 else now
+    return min(now, max(start, now - tokens.HISTORY_S))
+
+
+class _Recount:
+    """Each identity's tokens summed from the ledger's raw rows and hourly
+    sums, credited as ``Ledger.span_totals`` credits them, without the code
+    that builds the graph or the quota."""
+
+    def __init__(self, led: tokens.Ledger, roster: tokens.Roster):
+        credit = led._crediting(roster)[1]
+        rows: dict[str, list] = defaultdict(list)
+        for request in led._requests:
+            rows[credit(request)[0]].append(request)
+        self._rows = {tag: sorted(listed, key=lambda r: r.sent_ts) for tag, listed in rows.items()}
+        self._times = {tag: [r.sent_ts for r in listed] for tag, listed in self._rows.items()}
+        self._cells: dict[str, dict[int, dict]] = {}
+        for tag, cells in led._hours.items():
+            by_hour = self._cells[tag] = {}
+            for key, models in cells.items():
+                try:
+                    hour = datetime.strptime(key, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue  # a day its month lacks: no hour holds it
+                by_hour[int(hour.timestamp())] = models
+        self._ingest_from = led._ingest_from
+
+    def window(
+        self, tag: str, start: float, end: float, fragment: str | None = None
+    ) -> tuple[int, int, int, int]:
+        """``(input, cache read, cache write, output)`` of the requests sent
+        from ``start`` to before ``end`` and, when ``start`` is before the fold
+        line, of the hourly sums from the hour that holds ``start`` up to the
+        one that holds ``end``, of the models whose id contains ``fragment``
+        when one is given."""
+        sums = [0, 0, 0, 0]
+        rows, times = self._rows.get(tag, []), self._times.get(tag, [])
+        for r in rows[bisect.bisect_left(times, start):bisect.bisect_left(times, end)]:
+            if fragment is None or fragment in (r.model or ""):
+                for i, n in enumerate((r.input_tokens, r.cache_read, r.cache_write, r.output_tokens)):
+                    sums[i] += n
+        if start < self._ingest_from:
+            cells = self._cells.get(tag, {})
+            for hour in range(math.floor(start / 3600) * 3600, math.floor(end / 3600) * 3600, 3600):
+                for model, counts in (cells.get(hour) or {}).items():
+                    if fragment is None or fragment in model:
+                        for i, n in enumerate(counts):
+                            sums[i] += n
+        return sums[0], sums[1], sums[2], sums[3]
+
+
+def _placed_by_readings(led: tokens.Ledger, tag: str, resets: list[float]) -> list[tuple[int, int]]:
+    """The 5-hour windows recorded ``resets`` place after ``tag``'s stored
+    ones (tokens.py, "Past 5-hour windows"): each reset whose window opens
+    at or after both the fold line and the end of the last stored window
+    (the history start without one), less each that overlaps the one before
+    it."""
+    stored = led._windows.get(tag) or []
+    chain = stored[-1].end if stored else None
+    if chain is not None and (led._history_from is None or chain < led._history_from):
+        chain = None
+    since = max(led._ingest_from, chain if chain is not None else led._history_from or 0.0)
+    placed: list[tuple[int, int]] = []
+    for end in sorted({int(round(reset)) for reset in resets}):
+        if end - tokens.FIVE_HOUR_S >= since and (not placed or end - tokens.FIVE_HOUR_S >= placed[-1][1]):
+            placed.append((end - tokens.FIVE_HOUR_S, end))
+    return placed
+
+
+def _shape_errors(
+    slot: str,
+    account: token_series.AccountSeries,
+    usage: dict | None,
+    placed: list[tuple],
+    by_readings: list[tuple[int, int]],
+    floor: float,
+    now: float,
+) -> list[str]:
+    """What is wrong with the shape of one account's rows, none when right:
+    rows other than the stored reading names (billing, 7d, each per-model
+    window, 5h); billing or weekly windows with a gap, off their schedule,
+    that miss the floor or the running window; a 5-hour row other than the
+    windows ``placed`` that end after the floor, those the reading's running
+    window replaces left out, then that window; or one without a window a
+    recorded reset places (``by_readings``)."""
+    errors = []
+    usage = usage if isinstance(usage, dict) else {}
+    scoped = [w for w in usage.get("scoped") or () if isinstance(w, dict) and isinstance(w.get("name"), str)]
+    labels = ["billing"] + (["7d"] if isinstance(usage.get("seven_day"), dict) else [])
+    labels += [w["name"] for w in scoped] + (["5h"] if isinstance(usage.get("five_hour"), dict) else [])
+    if [row.label for row in account.rows()] != labels:
+        errors.append(f"slot {slot}: rows {[row.label for row in account.rows()]}, the reading names {labels}")
+
+    def runs_on(windows: tuple, length: float | None = None, anchor: float | None = None) -> bool:
+        return (
+            bool(windows)
+            and all(a.end == b.start for a, b in zip(windows, windows[1:]))
+            and windows[0].start <= floor < windows[0].end
+            and windows[-1].current and windows[-1].start <= now < windows[-1].end
+            and all(length is None or w.end - w.start == length for w in windows)
+            and all(anchor is None or (w.end - anchor) % token_series.WEEK_S == 0 for w in windows)
+        )
+
+    billing = account.billing.windows
+    if not runs_on(billing) or any(w.start % 3600 or w.end % 3600 for w in billing):
+        errors.append(f"slot {slot}: billing periods")
+    weekly = [(account.seven_day, usage.get("seven_day"))] if account.seven_day is not None else []
+    for row, window in [*weekly, *zip(account.scoped, scoped)]:
+        anchor = _reset_second(window.get("resets_at"))
+        if not (runs_on(row.windows, token_series.WEEK_S, anchor) if anchor is not None else not row.windows):
+            errors.append(f"slot {slot}: {row.label} weeks")
+    five = usage.get("five_hour")
+    if isinstance(five, dict) and account.five_hour is not None:
+        reset = _reset_second(five.get("resets_at"))
+        running = (reset - tokens.FIVE_HOUR_S, reset) if reset is not None and reset > now else None
+        want = [tuple(w) for w in placed if w[1] > floor]
+        if running is not None:
+            want = [w for w in want if w[1] <= running[0]]
+        windows = account.five_hour.windows
+        got = [(w.start, w.end, w.sent, w.received, w.cache_read, w.cache_write, w.approximate) for w in windows]
+        if running is None:
+            right = got == want
+        else:
+            right = got[:-1] == want and bool(windows) and (
+                windows[-1].start, windows[-1].end, windows[-1].current, windows[-1].approximate
+            ) == (*running, True, False)
+        if not right:
+            errors.append(f"slot {slot}: 5h windows")
+        drawn = {(w.start, w.end) for w in windows if not w.approximate}
+        missing = [
+            w for w in by_readings
+            if w[1] > floor and (running is None or w[1] <= running[0]) and w not in drawn
+        ]
+        if missing:
+            errors.append(f"slot {slot}: {len(missing)} 5h windows recorded resets place are not drawn")
+    return errors
+
+
+@pytest.mark.parametrize("which", ["one-shot", "kept", "unread"])
 def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
     which, graph_roster, usage_rows, t0, request
 ):
     led = request.getfixturevalue(_LEDGERS[which])
     coverage, tags = led.coverage(), graph_roster.tags()
     started = time.monotonic()
-    series = _graph(led, graph_roster, usage_rows, t0)
+    series, five_hour = _graph(led, graph_roster, usage_rows, t0)
     graph_s = time.monotonic() - started
+    floor = _floor(coverage, t0)
+    # The resets five_hour_history places windows by.
+    recorded = led._five_hour_resets(led._ingest_from, t0) if led._five_hour_resets is not None else {}
     stored = {tag: {(w.start, w.end) for w in led._windows.get(tag, ())} for tag in tags.values()}
-    spans, compared, kinds = [], [], Counter()
+    spans, compared, kinds, shapes = [], [], Counter(), []
     folded = 0
     for slot, account in series.items():
+        tag = tags[slot]
+        usage, _fetched_at = _stored_reading(usage_rows[slot])
+        shapes += _shape_errors(
+            slot, account, usage, five_hour.get(tag, ((), False))[0],
+            _placed_by_readings(led, tag, recorded.get(tag, [])), floor, t0,
+        )
         for row in account.rows():
             kind = ("billing" if row is account.billing else "7d" if row is account.seven_day
                     else "5h" if row is account.five_hour else "per-model")
             fragment = token_windows.model_fragment(row.label) if kind == "per-model" else None
             for window in row.windows:
-                if kind == "5h" and (window.start, window.end) in stored[tags[slot]]:
+                if kind == "5h" and (window.start, window.end) in stored[tag]:
                     # A fold summed it request by request, where a span before
                     # the fold line sums whole hours.
                     folded += 1
                     continue
-                spans.append(tokens.Span(tags[slot], window.start, fragment, window.end))
+                spans.append(tokens.Span(tag, window.start, fragment, window.end))
                 compared.append((slot, kind, fragment, window))
                 kinds[kind] += 1
     started = time.monotonic()
     counts = led.span_totals(spans, graph_roster)
     totals_s = time.monotonic() - started
-    differ = Counter(
-        (slot, kind)
-        for (slot, kind, fragment, window), count in zip(compared, counts)
-        if (window.sent, window.received) != (count.sent, count.received)
-        or window.complete != _graph_complete(count, window, fragment, coverage)
-    )
+    recount = _Recount(led, graph_roster)
+    differ, recounted = Counter(), Counter()
+    for (slot, kind, fragment, window), count in zip(compared, counts):
+        complete = _graph_complete(
+            count.complete, window.start, window.end, fragment, coverage, window.approximate
+        )
+        if (window.sent, window.received, window.complete) != (count.sent, count.received, complete):
+            differ[(slot, kind)] += 1
+        inp, read, write, out = recount.window(tags[slot], window.start, window.end, fragment)
+        sums = (window.sent, window.received, window.cache_read, window.cache_write)
+        if sums != (inp + read + write, out, read, write):
+            recounted[(slot, kind)] += 1
     rebuilt = sum(1 for _slot, _kind, _fragment, window in compared if window.approximate)
     counted = ", ".join(f"{kind} {kinds[kind]}" for kind in ("billing", "7d", "per-model", "5h"))
     print(f"\nL12 {which}: {len(series)} slots, {len(spans)} windows of the graph against "
-          f"span_totals ({counted}; {rebuilt} 5h windows rebuilt from requests), {folded} 5h windows "
-          f"stored by a fold left out: {sum(differ.values())} differ; rows built in {graph_s:.2f}s, "
-          f"span_totals in {totals_s:.2f}s")
+          f"span_totals and a recount ({counted}; {rebuilt} 5h windows rebuilt from requests), {folded} 5h "
+          f"windows stored by a fold left out: {sum(differ.values())} differ from span_totals, "
+          f"{sum(recounted.values())} from the recount, {len(shapes)} rows out of shape; rows built in "
+          f"{graph_s:.2f}s, span_totals in {totals_s:.2f}s")
     assert spans, "the graph has no window"
+    assert not shapes, f"rows out of shape: {shapes}"
     assert not differ, f"windows that differ from span_totals, by slot and row: {sorted(differ.items())}"
+    assert not recounted, f"windows that differ from the recount, by slot and row: {sorted(recounted.items())}"
 
 
 # -- L13: the quota weeks (report) ----------------------------------------------
-
-
-# The quota's weights with a cache read at Fable's own price (token_quota.Weights).
-FABLE_PRICED = token_quota.WEIGHTS._replace(cache_read=0.025)
 
 
 def _week_state(week: token_quota.Week) -> str:
@@ -1026,12 +1219,64 @@ def _week_state(week: token_quota.Week) -> str:
     return week.cause or "blank"
 
 
-def _weighed(
-    week: token_quota.Week, index: token_series.TokenIndex, fragment: str, weights: token_quota.Weights
-) -> float:
-    """A counted week's figure under ``weights``, from its cut and the history."""
-    sums = index.window(math.floor(week.start / 3600) * 3600, week.at, fragment)
-    return token_quota.weighted(*sums, weights=weights) * 100 / week.pct
+def _scoped_window(usage: dict | None, name: str) -> dict:
+    """The stored reading's first per-model window called ``name``, empty
+    when it names none."""
+    windows = (usage or {}).get("scoped") or ()
+    return next((w for w in windows if isinstance(w, dict) and w.get("name") == name), {})
+
+
+def _quota_points(recorded, usage: dict | None, name: str, fetched_at: float | None, now: float) -> list:
+    """A per-model window's readings as the quota takes them (token_quota,
+    "Weeks"): the recorded ones and, while its reset lies ahead, the stored
+    reading, taken when it was fetched."""
+    points = list(recorded)
+    window = _scoped_window(usage, name)
+    pct, reset = window.get("pct"), _reset_second(window.get("resets_at"))
+    if (isinstance(pct, (int, float)) and not isinstance(pct, bool) and reset is not None and reset > now
+            and fetched_at is not None):
+        points.append(usage_readings.Point(fetched_at, float(pct), reset))
+    return points
+
+
+def _rule_c(points: list, closed: bool, ingest_from: float) -> tuple[int | None, float | None]:
+    """The whole percent a week's figure is taken at and the moment it is cut
+    at, from the week's readings by the rules token_quota documents ("Which
+    reading"), without its code. Of the readings up to the first whose whole
+    percent is below an earlier one's: the highest whole percent from 20 to
+    99 with a moment to cut at, which is the first reading that shows it
+    while the week runs and that reading is not before the fold line, else
+    the first whole hour from that reading to the last that shows it; else
+    the highest of them with no moment; else neither."""
+    usable, top = [], -math.inf
+    for point in sorted(points, key=lambda point: point.ts):
+        if math.floor(point.pct) < top:
+            break
+        top = math.floor(point.pct)
+        usable.append(point)
+    shown: dict[int, tuple[float, float]] = {}
+    for point in usable:
+        whole = math.floor(point.pct)
+        if 20 <= whole <= 99:
+            shown[whole] = (shown.get(whole, (point.ts,))[0], point.ts)
+    for whole in sorted(shown, reverse=True):
+        first, last = shown[whole]
+        if not closed and first >= ingest_from:
+            return whole, first
+        hour = math.ceil(first / 3600) * 3600
+        if hour <= last:
+            return whole, float(hour)
+    return (max(shown), None) if shown else (None, None)
+
+
+def _quota_summary(values: list[float]) -> tuple[float | None, float | None, float | None]:
+    """A row's median, last and change from its closed weeks counted above 0,
+    oldest first (token_quota, "Counted in full")."""
+    if not values:
+        return None, None, None
+    before = values[:-1]
+    change = values[-1] / statistics.median(before) - 1 if len(before) >= 3 else None
+    return statistics.median(values), values[-1], change
 
 
 def _spread(medians: list[float]) -> str:
@@ -1042,18 +1287,20 @@ def _spread(medians: list[float]) -> str:
     return f"{(max(medians) - min(medians)) / statistics.median(medians):.1%}"
 
 
+@pytest.mark.parametrize("which", ["kept", "unread"])
 def test_l13_report_the_quota_weeks_and_how_far_each_plan_s_medians_spread(
-    kept, graph_roster, usage_rows, t0
+    which, graph_roster, usage_rows, t0, request
 ):
     readings_from = usage_readings.first_row_at(_data_dir())
     if readings_from is None:
         pytest.skip("no usage readings recorded")
-    coverage, tags = kept.coverage(), graph_roster.tags()
+    led = request.getfixturevalue(_LEDGERS[which])
+    coverage, tags = led.coverage(), graph_roster.tags()
     # The readings switcher.token_quota reads, here all of them: no read budget.
     since = max(readings_from, t0 - token_series.MAX_WEEKS * token_series.WEEK_S)
     points, complete_from = usage_readings.scoped_points(_data_dir(), since - token_series.WEEK_S, t0)
     plans = _plan_records(graph_roster)
-    history = kept.history(graph_roster, set(tags.values()))
+    history = led.history(graph_roster, set(tags.values()))
     accounts = {}
     for slot in sorted(tags, key=int):
         usage, fetched_at = _stored_reading(usage_rows[slot])
@@ -1062,29 +1309,91 @@ def test_l13_report_the_quota_weeks_and_how_far_each_plan_s_medians_spread(
             int(slot), tags[slot], plans.get(slot), usage, fetched_at, index
         )
     blocks = token_quota.blocks(list(accounts.values()), points, coverage, t0, since, complete_from)
-    lines = [f"L13: readings from {_utc_day(readings_from)}, {sum(map(len, points.values()))} of them of "
-             f"a per-model window; weeks from the one that holds {_utc_day(since)}; {len(blocks)} "
+
+    # Each week again, by the documented rules: its readings, the percent and
+    # the cut, whether its sum is final (span_totals and the graph's rule)
+    # and the figure under the weights 1, 1.25, 0.1 and 5 from a recount.
+    recount = _Recount(led, graph_roster)
+    cuts, spans = {}, []
+    for block in blocks:
+        fragment = token_windows.model_fragment(block.name)
+        for row in block.rows:
+            account = accounts[row.number]
+            own = _quota_points(points.get((account.tag, block.name), ()), account.usage, block.name,
+                                account.fetched_at, t0)
+            for k, week in enumerate(row.weeks):
+                mine = [p for p in own
+                        if p.ts < p.reset and abs(week.end - p.reset) <= usage_readings.RESET_TOLERANCE_S]
+                pct, at = _rule_c(mine, not week.current, coverage.ingest_from)
+                cuts[(block.name, row.number, k)] = (pct, at, len(spans) if at is not None else None)
+                if at is not None:
+                    spans.append(tokens.Span(account.tag, math.floor(week.start / 3600) * 3600, fragment, at))
+    finals = led.span_totals(spans, graph_roster)
+
+    lines = [f"L13 {which}: readings from {_utc_day(readings_from)}, {sum(map(len, points.values()))} of "
+             f"them of a per-model window; weeks from the one that holds {_utc_day(since)}; {len(blocks)} "
              f"per-model windows"]
+    wrong: Counter = Counter()
     for block in blocks:
         fragment = token_windows.model_fragment(block.name)
         fable = "fable" in fragment
         medians: dict[str | None, tuple[list[float], list[float]]] = defaultdict(lambda: ([], []))
         for row in block.rows:
             account = accounts[row.number]
-            for week in row.weeks:
-                if week.at is not None and not week.current:
-                    assert week.at % 3600 == 0, (
-                        f"slot {row.number}: a closed {block.name} week cut off the hour")
-                if week.value is not None:
-                    assert week.value == pytest.approx(
-                        _weighed(week, account.index, fragment, token_quota.WEIGHTS)
-                    ), f"slot {row.number}: a {block.name} week's figure is not that of its cut"
+            # The weeks follow the reading's schedule, else the newest recorded reset's.
+            recorded = points.get((account.tag, block.name), ())
+            anchor = _reset_second(_scoped_window(account.usage, block.name).get("resets_at"))
+            if anchor is None and recorded:
+                anchor = float(round(max(point.reset for point in recorded)))
+            weeks = row.weeks
+            if not (
+                weeks and anchor is not None
+                and all(a.end == b.start for a, b in zip(weeks, weeks[1:]))
+                and all(w.end - w.start == token_series.WEEK_S and (w.end - anchor) % token_series.WEEK_S == 0
+                        for w in weeks)
+                and weeks[0].start <= since < weeks[0].end and weeks[-1].current
+            ):
+                wrong[(row.number, block.name, "weeks")] += 1
+            values, priced_values = [], []
+            for k, week in enumerate(row.weeks):
+                pct, at, i = cuts[(block.name, row.number, k)]
+                begin = math.floor(week.start / 3600) * 3600
+                value = priced = None
+                if week.start < complete_from:
+                    pct = at = None
+                    cause = token_quota.LATE
+                elif pct is None:
+                    cause = None
+                elif at is None:
+                    cause = token_quota.UNCUT
+                elif not _graph_complete(finals[i].complete, begin, at, fragment, coverage):
+                    before = (coverage.history_from is None or begin < coverage.history_from
+                              or (begin < coverage.ingest_from
+                                  and (coverage.models_from is None or begin < coverage.models_from)))
+                    cause = token_quota.BEFORE if before else token_quota.UNREAD
+                else:
+                    cause = None
+                    inp, read, write, out = recount.window(account.tag, begin, at, fragment)
+                    value = (inp + 1.25 * write + 0.1 * read + 5 * out) * 100 / pct
+                    priced = (inp + 1.25 * write + 0.025 * read + 5 * out) * 100 / pct
+                    if not week.current and value > 0:
+                        values.append(value)
+                        priced_values.append(priced)
+                if (week.pct, week.at, week.value is None, week.cause) != (pct, at, value is None, cause) or (
+                    value is not None and week.value != pytest.approx(value)
+                ):
+                    wrong[(row.number, block.name)] += 1
+            if not all(
+                (a is None and b is None) or (a is not None and b is not None and a == pytest.approx(b))
+                for a, b in zip((row.median, row.last, row.change), _quota_summary(values))
+            ):
+                wrong[(row.number, block.name, "summary")] += 1
             states = Counter(_week_state(week) for week in row.weeks if not week.current)
             nothing = sum(1 for week in row.weeks if not week.current and week.value == 0)
             running = next((_week_state(week) for week in row.weeks if week.current), "none")
             # Each recorded reading by the week it joins (token_quota, "Weeks").
             joined = after = earlier = off = 0
-            for point in points.get((account.tag, block.name), ()):
+            for point in recorded:
                 if point.ts >= point.reset:
                     after += 1
                 elif any(abs(week.end - point.reset) <= usage_readings.RESET_TOLERANCE_S for week in row.weeks):
@@ -1093,29 +1402,29 @@ def test_l13_report_the_quota_weeks_and_how_far_each_plan_s_medians_spread(
                     earlier += 1
                 else:
                     off += 1
-            weeks = [f"{states['counted']} counted" + (f" ({nothing} with nothing sent)" if nothing else "")]
+            counts = [f"{states['counted']} counted" + (f" ({nothing} with nothing sent)" if nothing else "")]
             causes = ("blank", token_quota.BEFORE, token_quota.UNREAD, token_quota.UNCUT, token_quota.LATE)
-            weeks += [f"{states[state]} {state}" for state in causes if states[state]]
-            line = (f"L13 {block.name} slot {row.number} ({row.plan or 'no plan record'}"
+            counts += [f"{states[state]} {state}" for state in causes if states[state]]
+            line = (f"L13 {which} {block.name} slot {row.number} ({row.plan or 'no plan record'}"
                     f"{', marked ?' if row.marked else ''}): {sum(states.values())} closed weeks: "
-                    f"{', '.join(weeks)}; the running week {running}; readings: {joined} in a week, "
+                    f"{', '.join(counts)}; the running week {running}; readings: {joined} in a week, "
                     f"{earlier} of an earlier week, {after} taken at or after their reset, "
                     f"{off} off the weeks' schedule")
             if row.median is not None:
                 medians[row.plan][0].append(row.median)
                 line += f"; median {tokens.human(row.median)}"
-                if fable:
-                    priced = [replace(week, value=_weighed(week, account.index, fragment, FABLE_PRICED))
-                              if week.value is not None else week for week in row.weeks]
-                    median = token_quota.summary(priced)[0]
+                if fable and priced_values:
+                    median = statistics.median(priced_values)
                     medians[row.plan][1].append(median)
                     line += f", {tokens.human(median)} with Fable cache reads at 0.025"
             lines.append(line)
         for plan, (standard, priced) in medians.items():
-            lines.append(f"L13 {block.name} {plan or 'no plan record'}: {len(standard)} accounts with a "
-                         f"median, spread {_spread(standard)} under the standard weights"
+            lines.append(f"L13 {which} {block.name} {plan or 'no plan record'}: {len(standard)} accounts with "
+                         f"a median, spread {_spread(standard)} under the standard weights"
                          + (f", {_spread(priced)} with Fable cache reads at 0.025" if fable else ""))
+    lines.append(f"L13 {which}: {sum(wrong.values())} weeks or rows differ from the documented rules")
     print("\n" + "\n".join(lines))
+    assert not wrong, f"weeks and rows that differ from the documented rules: {sorted(wrong.items())}"
 
 
 # -- L14: rebuilt 5-hour windows against the recorded resets (report) -----------
