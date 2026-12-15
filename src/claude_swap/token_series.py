@@ -54,7 +54,10 @@ requests that starts at or after the fold line is complete only once every
 file is read, because an unread request before it would open it earlier;
 one that starts before the line was stored by a fold, which runs only then.
 A rebuilt 5-hour window draws with a height only once the recorded readings
-confirm the rebuild for its account (:meth:`Series.shown`).
+confirm the rebuild for its account (:meth:`Series.shown`), and a rebuilt
+running window has a figure only then too: until it is complete, its sum so
+far is no lower bound, since the window that opened earlier would have
+reset sooner (:meth:`Series.now_confirmed`).
 """
 
 from __future__ import annotations
@@ -121,8 +124,9 @@ class Series:
     def confirmed(self, window: Window) -> bool:
         """Whether the bounds of ``window`` stand: it was not rebuilt from
         requests, or the recorded readings confirm the rebuild
-        (``rebuild_confirmed``)."""
-        return not window.approximate or self.rebuild_confirmed
+        (``rebuild_confirmed``) and it is complete (module docstring,
+        "Complete"); before then an unread request could open it earlier."""
+        return not window.approximate or (self.rebuild_confirmed and window.complete)
 
     def shown(self, window: Window) -> bool:
         """Whether ``window`` draws with a height, rather than as not counted in full."""

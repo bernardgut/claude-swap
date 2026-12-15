@@ -26,7 +26,8 @@ scale are the whole row's, so a cell reads the same at every width and
 beside every other account. A figure takes at most four characters
 (:func:`figure`), and ``≥`` marks a running window that is not counted in
 full yet; a running window whose bounds do not stand
-(``Series.now_confirmed``) has no figure and no percentage.
+(``Series.now_confirmed``), such as one rebuilt from requests while a
+transcript is unread, has no figure and no percentage.
 
 Widths
 ------

@@ -215,6 +215,13 @@ class TestCells:
         lines = _page(_graph(_account(five_hour=confirmed)))
         assert _row(lines, "5h ≈").split()[3:] == ["▆█│▅", "9.0M", "9.0M", "6.0M", "40%"]
 
+    def test_a_rebuilt_running_window_has_no_figure_while_a_transcript_is_unread(self):
+        # Its sum so far is then no lower bound: an unread request could open it earlier.
+        confirmed = _series("5h", [7 * M, 9 * M, 6 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0, 2),
+                            incomplete=(2,), confirmed=True)
+        lines = _page(_graph(_account(five_hour=confirmed), coverage=_coverage(pending_until=NOW - H)))
+        assert _row(lines, "5h ≈").split()[3:] == ["▆█│░", "9.0M", "9.0M"]
+
     def test_the_percentage_goes_once_its_window_has_reset(self):
         row = _series("7d", [100 * M, 50 * M], 30.0, end=NOW + WEEK)
         passed = replace(row, resets_at=_iso(NOW - H))
@@ -807,6 +814,10 @@ class TestTall:
         assert _after(_measure(lines, "5h ≈")[3]) == _clock(NOW - 3 * H)
         idle = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW - H, running=False)
         assert _after(_measure(_tall(_graph(_account(five_hour=idle))), "5h")[3]) == ""
+        # Confirmed, but a transcript is unread: no start, and no figure.
+        unread = replace(confirmed, windows=(confirmed.windows[0], replace(confirmed.windows[1], complete=False)))
+        lines = _tall(_graph(_account(five_hour=unread), coverage=_coverage(pending_until=NOW - H)))
+        assert [_after(line) for line in _measure(lines, "5h")] == ["", "   last 7.0M", "░", ""]
 
     def test_the_figures_give_way_to_the_percentage_while_fewer_than_eight_windows_fit(self):
         sents = [(k % 8 + 1) * M for k in range(40)]

@@ -4333,6 +4333,43 @@ def test_a_window_rebuilt_since_the_fold_line_is_not_final_until_every_transcrip
     assert last(ledger) == (18 * H + 1800, 23 * H + 1800, 2000, True, True)
 
 
+def test_a_rebuilt_running_window_has_no_figure_until_every_transcript_is_read(env, monkeypatch):
+    # The stored reading's window has reset, so the running one is rebuilt
+    # from requests. An older transcript that cannot be read yet holds a
+    # request that opens it earlier: until then its bounds, and so its sum,
+    # are not known, even with the rebuild confirmed.
+    backup, config, project = env
+    day = X + 4 * DAY
+    now = float(day + 22 * H)
+    one = ROSTER.tags()["1"]
+    records = [record for k in range(4) for record in (_user(X + k * DAY + 180), _reply(X + k * DAY + 181, f"g{k}"))]
+    _write(project / "read.jsonl", [*records, _user(day + 20 * H), _reply(day + 20 * H + 1, "read", inp=1000)])
+    os.utime(project / "read.jsonl", (day + 20 * H + 60, day + 20 * H + 60))
+    _write(project / "older.jsonl", [_user(day + 18 * H + 1800), _reply(day + 18 * H + 1801, "older", inp=1000)])
+    os.utime(project / "older.jsonl", (day + 18 * H + 1860, day + 18 * H + 1860))
+    recorded = {one: [X + k * DAY + 5 * H for k in range(4)]}
+    usage = {"five_hour": {"pct": 30.0, "resets_at": _iso(day + 5 * H)}}
+
+    def running(ledger):
+        """The running window's start, sum and whether it has a figure, as the graph draws it."""
+        rows, coverage = ledger.history(ROSTER, [one])[one][0], ledger.coverage()
+        placed, confirmed = ledger.five_hour_history({one: rows}, {}, now - 8 * DAY, now)[one]
+        row = token_series.account_series(
+            token_series.TokenIndex(rows, [], coverage.ingest_from), usage, now - 3 * H, None, None, coverage, now,
+            five_hour_past=placed, rebuild_confirmed=confirmed).five_hour
+        return row.now.start - day, row.now.sent, row.now.approximate, row.now_confirmed is not None
+
+    with monkeypatch.context() as denied:
+        _deny(denied, "older.jsonl")
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
+                               five_hour_resets=lambda since, until: recorded)
+        ledger.refresh(ROSTER, force=True)
+        assert not ledger.coverage().complete
+        assert running(ledger) == (20 * H, 1000, True, False)
+    ledger.refresh(ROSTER, force=True)
+    assert running(ledger) == (18 * H + 1800, 2000, True, True)
+
+
 @pytest.mark.parametrize("error", [OSError("unreadable"), ValueError("unreadable")], ids=["os-error", "other-error"])
 def test_the_5h_history_rebuilds_every_window_while_the_resets_are_unreadable(env, caplog, error):
     backup, config, project = env

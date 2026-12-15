@@ -277,6 +277,14 @@ class TestSeries:
         assert Series("5h", (_window(0, 100), rebuilt), rebuild_confirmed=True).now_confirmed == rebuilt
         assert Series("5h", (_window(0, 100, approximate=True),), rebuild_confirmed=True).now_confirmed is None
 
+    def test_a_rebuilt_window_s_bounds_stand_only_once_it_is_complete(self):
+        # While a transcript is unread, a request in it could open the window earlier.
+        unread = _window(WEEK, 800, complete=False, approximate=True, current=True)
+        placed = _window(WEEK, 800, complete=False, current=True)
+        row = Series("5h", (_window(0, 100), unread), rebuild_confirmed=True)
+        assert not row.confirmed(unread) and row.now_confirmed is None
+        assert Series("5h", (_window(0, 100), placed)).now_confirmed == placed
+
     def test_no_window_gives_no_figure(self):
         row = Series("7d", ())
         assert (row.peak, row.last, row.now, row.now_confirmed) == (None, None, None, None)
