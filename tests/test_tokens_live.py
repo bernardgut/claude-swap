@@ -1513,7 +1513,8 @@ def test_l14_report_how_close_rebuilt_5h_windows_end_to_the_recorded_resets(
         if tag in ends:
             resets = [*recorded.get(tag, []), *ends[tag]]
             checks, passed, off, _unreached = _reset_checks(tail, resets)
-            verdict = _confirmed(first, t0, checks, passed)
+            # The gate decides only once every transcript is read (tokens.Ledger.five_hour_history).
+            verdict = led.coverage().complete and _confirmed(first, t0, checks, passed)
             assert verdict == gate[tag][1], f"slot {slot}: the gate's verdict is not that of its checks"
             # The checks counted are the gate's own: over the resets up to each
             # one, with readings old enough, it decides as they do.
@@ -1527,7 +1528,8 @@ def test_l14_report_how_close_rebuilt_5h_windows_end_to_the_recorded_resets(
             assert not differ, f"slot {slot}: the gate decides otherwise than its checks {len(differ)} times"
             confirmed += verdict
             parts.append(f"the gate {len(tail)} windows since the fold line, {checks} checks, {passed} passed"
-                         f"{', failed ' + _failed(off) if off else ''}: {'' if verdict else 'not '}confirmed")
+                         f"{', failed ' + _failed(off) if off else ''}: {'' if verdict else 'not '}confirmed"
+                         f"{'' if led.coverage().complete else ' (transcripts unread)'}")
         else:
             parts.append("no 5h reading, no gate")
         lines.append(f"L14 {which} slot {slot}: " + "; ".join(parts))
