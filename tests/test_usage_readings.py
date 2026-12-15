@@ -518,8 +518,9 @@ def test_five_hour_resets_lists_each_account_s_distinct_resets_by_window_start(t
 _A, _B = "a1a1a1a1a1a1a1a1", "b2b2b2b2b2b2b2b2"
 # Month files as a reader may find them, line by line: rows a writer
 # appended, lines that are no row (one with a time where a row's stamp
-# stands), a line a crash tore and the writer's next append ended, a last
-# row without its newline, and a reset with a fraction.
+# stands), a line a crash tore and the writer's next append ended, rows
+# whose per-model windows are not objects, a last row without its newline,
+# and a reset with a fraction.
 _FIXED_MONTHS = {
     "2026-10": (
         f'{{"ts":"2026-10-31T22:00:00Z","tag":"{_A}","acct":1,"h5":10,"h5_reset":"2026-11-01T02:00:00Z",'
@@ -535,6 +536,8 @@ _FIXED_MONTHS = {
         f'{{"ts":"2026-11-01T01:30:00Z","tag":"{_B}","h5":null,"h5_reset":"2026-11-01T05:30:00Z"}}\n'
         f'{{"ts":"2026-11-01T02:00:00Z","tag":"{_A}","h5":20,"h5_re\n'
         f'{{"ts":"2026-11-01T03:00:00Z","tag":"{_A}","acct":1,"h5":1,"h5_reset":"2026-11-01T08:00:00Z"}}\n'
+        f'{{"ts":"2026-11-01T03:30:00Z","tag":"{_A}","acct":1,"models":["Fable"]}}\n'
+        f'{{"ts":"2026-11-01T04:00:00Z","tag":"{_B}","models":{{"Fable":null}}}}\n'
         f'{{"ts":"2026-11-30T23:59:59Z","tag":"{_B}","acct":2,"h5":30,"h5_reset":"2026-12-01T01:00:00Z",'
         f'"models":{{"Fable":{{"pct":60,"reset":"2026-12-03T10:00:00Z"}},"Opus 4.8":{{"pct":null}}}}}}\n'
         f'{{"ts":"2026-11-30T23:59:59Z","tag":"{_A}","h5":40,"h5_reset":"2026-12-01T03:59:59Z"}}'
@@ -583,6 +586,8 @@ def test_the_readers_take_a_fixed_history_line_by_line(tmp_path):
             prev="2026-10-31T22:00:00Z"),
         row("2026-11-01T01:30:00Z", _B, None, Window(None, at("2026-11-01T05:30:00Z"))),
         row("2026-11-01T03:00:00Z", _A, 1, Window(1.0, at("2026-11-01T08:00:00Z"))),
+        row("2026-11-01T03:30:00Z", _A, 1),
+        row("2026-11-01T04:00:00Z", _B),
         row("2026-11-30T23:59:59Z", _B, 2, Window(30.0, at("2026-12-01T01:00:00Z")), None,
             {"Fable": Window(60.0, at("2026-12-03T10:00:00Z")), "Opus 4.8": Window(None, None)}),
         row("2026-11-30T23:59:59Z", _A, None, Window(40.0, at("2026-12-01T03:59:59Z"))),
@@ -592,7 +597,7 @@ def test_the_readers_take_a_fixed_history_line_by_line(tmp_path):
     ]
     assert usage_readings.read_rows(root, 0, 2e9) == rows
     # From the last second of one month to the first of the next, both included.
-    assert usage_readings.read_rows(root, at("2026-11-30T23:59:59Z"), at("2026-12-01T00:00:00Z")) == rows[5:9]
+    assert usage_readings.read_rows(root, at("2026-11-30T23:59:59Z"), at("2026-12-01T00:00:00Z")) == rows[7:11]
     assert usage_readings.read_rows(root, at("2026-10-31T23:59:59Z"), at("2026-11-01T00:00:00Z")) == rows[1:3]
     # A range that does not start or end on a whole second.
     assert usage_readings.read_rows(
