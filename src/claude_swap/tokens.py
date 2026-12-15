@@ -1347,9 +1347,9 @@ class Ledger:
         self._pending_until: float | None = None
         self._pending_bytes: int = 0
         self._cache_mtime_ns: int | None = None
-        # The ledger's _shape when its file was last loaded or saved, and
-        # whether a scan has read a transcript byte since: a scan after which
-        # neither tells the file is behind only stamps its start (_scan_all).
+        # The ledger's _shape at its last load or save, and whether a scan has
+        # since added, reset or begun reading a transcript; when neither says the
+        # file is behind, a scan only stamps its start (_scan_all).
         self._file_shape: tuple | None = None
         self._unsaved_read = False
         # A ledger file this build must neither read nor write over
