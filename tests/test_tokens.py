@@ -2471,6 +2471,26 @@ def test_a_scan_that_changes_nothing_saves_a_ledger_file_removed_since_the_load(
     assert json.loads(cache.read_text(encoding="utf-8"))["scannedAt"] == now + 60
 
 
+def test_a_scan_whose_stamp_cannot_be_written_saves_the_ledger(env, monkeypatch):
+    # Else nothing would keep when the scan started.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _ledger(backup, config, clock=_clock(now))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60))
+    write = tokens.atomic_write_bytes
+
+    def no_stamp(path, data, **kwargs):
+        if path == ledger.stamp_path:
+            raise PermissionError("read-only")
+        write(path, data, **kwargs)
+
+    monkeypatch.setattr(tokens, "atomic_write_bytes", no_stamp)
+    assert ledger.refresh(ROSTER, force=True)
+    assert json.loads(ledger.cache_path.read_text(encoding="utf-8"))["scannedAt"] == now + 60
+    assert not ledger.stamp_path.exists()
+
+
 def test_a_command_reads_for_three_seconds_and_a_list_at_most_every_fifteen():
     # docs/tokens.md states both numbers.
     assert (tokens.SCAN_BUDGET_S, tokens.REFRESH_MIN_S) == (3.0, 15.0)
