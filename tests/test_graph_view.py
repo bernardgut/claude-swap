@@ -233,6 +233,12 @@ class TestCells:
         lines = _page(_graph(_account(scoped=[row])))
         assert _row(lines, "Opus 4.8 wi… ")
 
+    def test_a_label_of_wide_characters_is_cut_by_its_cells(self):
+        # Seven characters of two cells each: fourteen cells.
+        label = graph_view.shorten("模型名字五六七", graph_view.LABEL_MAX)
+        assert label.startswith("模型名字五") and label.endswith("…")
+        assert cell_len(label) <= graph_view.LABEL_MAX
+
     def test_a_label_of_wide_characters_keeps_the_rule_in_its_column(self):
         # Five characters of two cells each.
         graph = _graph(_account(scoped=[_series("模型名字五", [5 * M, 6 * M], 50.0)]))
