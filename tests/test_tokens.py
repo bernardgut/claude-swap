@@ -2491,6 +2491,68 @@ def test_a_scan_whose_stamp_cannot_be_written_saves_the_ledger(env, monkeypatch)
     assert not ledger.stamp_path.exists()
 
 
+def test_a_stamp_older_than_the_ledger_file_s_scan_leaves_the_last_scan_at_the_file_s(env):
+    # A scan whose clock was read before another process saved stamps a
+    # start older than that save's, for the file as saved.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    stamp = {"ledger": cache.stat().st_mtime_ns, "scannedAt": now - 600}
+    cache.with_name(cache.name + ".scanned").write_text(json.dumps(stamp))
+    assert tokens.Ledger(backup, config_dir=config).coverage().scanned_at == now
+
+
+def test_each_ledger_file_keeps_a_stamp_of_its_own(env, temp_home):
+    # Another config home's projects/ folder has a ledger file of its own
+    # in the same history/, and each scan that changes nothing stamps it.
+    backup, config, project = env
+    profile = temp_home / "profile"
+    other = profile / "projects" / "-home-x-other"
+    other.mkdir(parents=True)
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _append(other / "o.jsonl", now - 90, "o1")
+    homes = (config, profile)
+    caches = [_ledger(backup, home, clock=_clock(now)).cache_path for home in homes]
+    # A stamp names its ledger file by mtime; two saves in one clock tick can share one.
+    mtimes = [caches[0].stat().st_mtime_ns, caches[0].stat().st_mtime_ns + 10**9]
+    os.utime(caches[1], ns=(mtimes[1], mtimes[1]))
+    for home in homes:
+        assert tokens.Ledger(backup, config_dir=home, clock=_clock(now + 60)).refresh(ROSTER, force=True)
+    assert [cache.stat().st_mtime_ns for cache in caches] == mtimes
+    assert [tokens.Ledger(backup, config_dir=home).coverage().scanned_at for home in homes] == [now + 60] * 2
+
+
+def test_a_scan_that_moves_only_the_fold_line_saves_it(env):
+    # An hour on, the fold line moves an hour though no request is old
+    # enough to fold, and the next command reads it from the file.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    first = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
+    _ledger(backup, config, clock=_clock(now + 3600))
+    assert tokens.Ledger(backup, config_dir=config).coverage().ingest_from == first + 3600
+
+
+def test_a_scan_that_moves_only_the_history_start_saves_it(env):
+    # A ledger file can hold a model start after its history start
+    # (Coverage.models_from). A pause longer than the cleanup period then
+    # moves the history start up to the cleanup line, short of the model start.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 1}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1")
+    _ledger(backup, config, clock=_clock(_when(2026, 12, 11)))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    raw["modelsFrom"] = _when(2026, 12, 11, 12)
+    cache.write_text(json.dumps(raw), encoding="utf-8")
+    _ledger(backup, config, clock=_clock(_when(2026, 12, 12, 6)))
+    coverage = tokens.Ledger(backup, config_dir=config).coverage()
+    assert (coverage.history_from, coverage.models_from) == (_when(2026, 12, 11, 6), _when(2026, 12, 11, 12))
+
+
 def test_a_command_reads_for_three_seconds_and_a_list_at_most_every_fifteen():
     # docs/tokens.md states both numbers.
     assert (tokens.SCAN_BUDGET_S, tokens.REFRESH_MIN_S) == (3.0, 15.0)
