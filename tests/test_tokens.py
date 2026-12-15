@@ -2799,6 +2799,46 @@ def test_a_damaged_cache_entry_is_dropped_and_the_ledger_reads_on(env, damage, c
     assert "refresh failed" not in caplog.text
 
 
+# A stored request row with every field of its type.
+_ROW = [1.7e9, 1.7e9, "s", "s:1", "claude-opus-5-5", "msg_1", 10, 20, 30, 40]
+
+
+@pytest.mark.parametrize("field, value", [
+    (0, 0), (0, tokens._MAX_TIME), (1, 1_700_000_000), (3, None), (4, None), (5, None), (6, 0), (9, 2**53),
+], ids=["time-zero", "time-last", "sent-whole", "prompt-none", "model-none", "id-none", "count-zero", "count-max"])
+def test_a_stored_request_row_is_kept_at_the_edge_of_each_field(field, value):
+    row = list(_ROW)
+    row[field] = value
+    assert tokens._valid_request(row)
+
+
+@pytest.mark.parametrize("field, value", [
+    *[(field, value) for field in (0, 1) for value in (-1.0, tokens._MAX_TIME + 1, float("nan"), float("inf"), True,
+                                                      "1", None)],
+    (2, None), (2, 5), (3, 5), (4, ["m"]), (5, True),
+    *[(field, value) for field in (6, 7, 8, 9) for value in (-1, 2**53 + 1, 1.0, True, None, "1")],
+])
+def test_a_stored_request_row_is_dropped_for_a_field_out_of_its_type_or_range(field, value):
+    row = list(_ROW)
+    row[field] = value
+    assert not tokens._valid_request(row)
+
+
+def test_a_stored_request_row_is_a_list_of_ten_fields():
+    assert tokens._valid_request(list(_ROW))
+    assert not any(tokens._valid_request(row) for row in (tuple(_ROW), _ROW[:9], [*_ROW, 1], None, "row"))
+
+
+@pytest.mark.parametrize("value, length, valid", [
+    ([0, 1, 2**53, 5], 4, True), ([1, 2], 2, True), ([1, 2, 3], 4, False), ([1, 2, 3, 4, 5], 4, False),
+    ((1, 2, 3, 4), 4, False), ([1, 2, 3, -1], 4, False), ([2**53 + 1, 1, 1, 1], 4, False),
+    ([1, 1.0, 1, 1], 4, False), ([1, 1, True, 1], 4, False), ([1, 1, 1, None], 4, False), (["1", 1], 2, False),
+    (None, 4, False),
+], ids=["four", "two", "short", "long", "tuple", "negative", "past-max", "float", "bool", "none", "text", "no-list"])
+def test_stored_counts_are_a_list_of_whole_numbers_in_range(value, length, valid):
+    assert tokens._valid_counts(value, length) is valid
+
+
 def test_a_damaged_read_state_is_dropped_and_the_file_read_again_without_counting_twice(env, caplog):
     backup, config, project = env
     now = time.time()

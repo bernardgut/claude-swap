@@ -749,15 +749,31 @@ def _is_time(value: object) -> bool:
 
 
 def _valid_request(row: object) -> bool:
-    """Whether a stored request row has the fields of :class:`_Request`."""
+    """Whether a stored request row has the fields of :class:`_Request`.
+
+    The checks of :func:`_is_time` and :func:`_is_count_type`, written out:
+    a ledger holds hundreds of thousands of rows, and the calls cost more
+    than the checks."""
+    if type(row) is not list or len(row) != 10:
+        return False
+    ts, sent_ts, session, prompt_key, model, msg_id, inp, read, write, out = row
     return (
-        type(row) is list
-        and len(row) == 10
-        and _is_time(row[0])
-        and _is_time(row[1])
-        and type(row[2]) is str
-        and all(type(value) in _TEXT_OR_NONE for value in row[3:6])
-        and all(_is_count_type(value) for value in row[6:10])
+        type(ts) in _NUMBER_TYPES
+        and type(sent_ts) in _NUMBER_TYPES
+        and 0 <= ts <= _MAX_TIME
+        and 0 <= sent_ts <= _MAX_TIME
+        and type(session) is str
+        and type(prompt_key) in _TEXT_OR_NONE
+        and type(model) in _TEXT_OR_NONE
+        and type(msg_id) in _TEXT_OR_NONE
+        and type(inp) is int
+        and type(read) is int
+        and type(write) is int
+        and type(out) is int
+        and 0 <= inp <= _MAX_COUNT
+        and 0 <= read <= _MAX_COUNT
+        and 0 <= write <= _MAX_COUNT
+        and 0 <= out <= _MAX_COUNT
     )
 
 
@@ -872,8 +888,15 @@ def _valid_prompt(meta: object) -> bool:
 
 
 def _valid_counts(value: object, length: int) -> bool:
-    """Whether a stored value is a list of ``length`` token counts."""
-    return type(value) is list and len(value) == length and all(_is_count_type(v) for v in value)
+    """Whether a stored value is a list of ``length`` token counts
+    (:func:`_is_count_type`, written out for the same reason as in
+    :func:`_valid_request`)."""
+    if type(value) is not list or len(value) != length:
+        return False
+    for count in value:
+        if type(count) is not int or not 0 <= count <= _MAX_COUNT:
+            return False
+    return True
 
 
 def _model_hours(raw: object) -> tuple[dict[str, dict[str, dict[str, list[int]]]], bool]:
@@ -881,15 +904,21 @@ def _model_hours(raw: object) -> tuple[dict[str, dict[str, dict[str, list[int]]]
     whether one was."""
     hours: dict[str, dict[str, dict[str, list[int]]]] = {}
     lost = raw is not None and not isinstance(raw, dict)
+    # Every identity has a cell for most hours, so each key is checked once.
+    hour_keys: dict[str, bool] = {}
     for tag, cells in _dict_or_empty(raw).items():
         lost = lost or not isinstance(cells, dict)
         kept: dict[str, dict[str, list[int]]] = {}
         for key, models in _dict_or_empty(cells).items():
-            good = {
-                model: counts for model, counts in _dict_or_empty(models).items()
-                if type(model) is str and _valid_counts(counts, 4)
-            }
-            hour = type(key) is str and _HOUR_KEY.fullmatch(key) is not None
+            hour = hour_keys.get(key) if type(key) is str else False
+            if hour is None:
+                hour = hour_keys[key] = _HOUR_KEY.fullmatch(key) is not None
+            good = _dict_or_empty(models)
+            for model, counts in good.items():
+                if type(model) is not str or not _valid_counts(counts, 4):
+                    good = {model: counts for model, counts in good.items()
+                            if type(model) is str and _valid_counts(counts, 4)}
+                    break
             lost = lost or not hour or not isinstance(models, dict) or len(good) < len(models)
             if hour and good:
                 kept[key] = good
