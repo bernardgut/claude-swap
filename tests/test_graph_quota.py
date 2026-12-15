@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -76,6 +77,23 @@ def _mockup_block() -> Block:
 def _graph(*blocks, coverage=None, readings_from=READINGS, recording=True, complete_from=None) -> QuotaGraph:
     return QuotaGraph(tuple(blocks) or (_mockup_block(),), coverage or _coverage(), NOW, readings_from, recording,
                       complete_from=complete_from)
+
+
+@pytest.fixture
+def zone(request):
+    """The local zone set to ``request.param``, a POSIX TZ string, for one
+    test, restored after; skipped where ``time.tzset`` is missing, that is
+    on Windows."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("the time zone needs time.tzset")
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setenv("TZ", request.param)
+        time.tzset()
+        try:
+            yield
+        finally:
+            patched.undo()
+            time.tzset()
 
 
 def _page(graph=None, columns=100, palette=Palette.DARK) -> list[str]:
@@ -249,13 +267,16 @@ class TestLegend:
         block = Block("Fable", (_row(1, "Team", TEAM, [None, M], M, causes={0: cause}),), {"Team": M})
         assert text in _legend(_page(_graph(block)))
 
-    def test_weeks_whose_readings_were_not_read_name_the_day_the_read_reached_back_to(self):
+    @pytest.mark.parametrize("zone, reached", [
+        ("UTC0", "Dec 1"), ("JST-9", "Dec 1 09:00"), ("NPT-5:45", "Dec 1 05:45"), ("EST5", "Nov 30 19:00"),
+    ], ids=["utc", "east", "east-quarter-hour", "west"], indirect=["zone"])
+    def test_weeks_whose_readings_were_not_read_name_when_the_read_reached_back_to(self, zone, reached):
+        # The readings are read by UTC month, so the read reaches back to the first instant of one.
         block = Block("Fable", (_row(1, "Team", TEAM, [None, M], M, causes={0: LATE}),), {"Team": M})
-        reached = _utc(2026, 12, 1, 12)
         assert (
-            f"░ not counted in full: the readings before {_day(reached)} were not read in time (--weeks N reads"
+            f"░ not counted in full: the readings before {reached} were not read in time (--weeks N reads"
             " fewer)."
-        ) in _legend(_page(_graph(block, complete_from=reached)))
+        ) in _legend(_page(_graph(block, complete_from=_utc(2026, 12, 1))))
         assert "░ not counted in full: the readings were not read in time (--weeks N reads fewer)." in _legend(
             _page(_graph(block)))
 

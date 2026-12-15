@@ -12,8 +12,8 @@ percent from 20 to 99 (in a closed week, at a whole hour), × 100 ÷ that percen
 weights: input 1, cache write 1.25, cache read 0.1, output 5. Blank: no such|
 reading. change: the last week against the median of the weeks before it.|
 Each plan has a scale of its own.|
-░ not counted in full: the readings before Dec 1 were not read in time (--weeks|
-N reads fewer).|
+░ not counted in full: the readings before Dec 1 01:00 were not read in time|
+(--weeks N reads fewer).|
 Whole percents put a figure up to 1/pct off (5 % at 20 %); use elsewhere makes|
 it low. Readings recorded since Sep 29.|
 Per-account figures are an estimate: each request is credited from cswap's|

@@ -40,6 +40,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -220,6 +221,15 @@ def _row_line(row: Row, first: bool, scale: float, page: Layout, palette: Palett
     return text
 
 
+def _reached(ts: float) -> str:
+    """When the read of the readings reached back to, local: ``Dec 1``, with
+    its time where that is not a local midnight (``Dec 1 01:00``), since
+    the readings are read by UTC month (``usage_readings.scoped_points``)."""
+    moment = datetime.fromtimestamp(ts)
+    day = graph_view.local_day(ts)
+    return day if moment.time() == datetime.min.time() else f"{day} {moment:%H:%M}"
+
+
 def _title(block: Block) -> str:
     return f"{block.name}: weighted tokens this computer sent per 100 % of the weekly limit"
 
@@ -271,7 +281,7 @@ def _legend(graph: QuotaGraph, marks: _Marks) -> list[str]:
     if UNCUT in marks.causes:
         causes.append(f"no percent from {MIN_PCT} to {MAX_PCT} stood at a whole hour")
     if LATE in marks.causes:
-        before = f" before {graph_view.local_day(graph.complete_from)}" if graph.complete_from is not None else ""
+        before = f" before {_reached(graph.complete_from)}" if graph.complete_from is not None else ""
         causes.append(f"the readings{before} were not read in time (--weeks N reads fewer)")
     if causes:
         out.append("░ not counted in full: " + ", or ".join(causes) + ".")
