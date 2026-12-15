@@ -2300,10 +2300,11 @@ def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
 @pytest.mark.parametrize("forced", [True, False], ids=["forced", "after-the-throttle"])
 def test_a_scan_that_reads_and_changes_nothing_stamps_its_start_and_leaves_the_ledger(env, monkeypatch, forced):
     # Rewriting a heavy ledger takes most of a second. The stamp beside it
-    # keeps when the scan started, for the throttle and the pause rule.
+    # keeps when the scan started, for the throttle and the pause rule. Both
+    # scans fall in one hour, since a scan in the next moves the fold line.
     backup, config, project = env
-    now = time.time()
-    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
     _ledger(backup, config, clock=_clock(now))
     cache = backup / "history" / tokens.CACHE_FILENAME
     saved, mtime_ns = cache.read_bytes(), cache.stat().st_mtime_ns
@@ -2321,8 +2322,8 @@ def test_a_scan_that_reads_and_changes_nothing_stamps_its_start_and_leaves_the_l
 
 def test_a_stamp_written_after_the_load_counts_before_the_next_refresh(env, monkeypatch):
     backup, config, project = env
-    now = time.time()
-    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
     _ledger(backup, config, clock=_clock(now))
     first = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 70))
     tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60)).refresh(ROSTER, force=True)
@@ -2335,12 +2336,13 @@ def test_a_stamp_written_after_the_load_counts_before_the_next_refresh(env, monk
 @pytest.mark.parametrize("change", ["line-without-request", "log-line", "file-deleted"])
 def test_a_scan_that_reads_or_changes_anything_saves_the_ledger(env, change):
     backup, config, project = env
-    now = time.time()
-    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
-    _write(project / "t.jsonl", [_user(now - 90), _reply(now - 89, "m2")])
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _append(project / "t.jsonl", now - 90, "m2")
     _ledger(backup, config, clock=_clock(now))
     if change == "line-without-request":
         _write(project / "s.jsonl", [_tool_result(now - 50)], mode="a")
+        os.utime(project / "s.jsonl", (now - 49, now - 49))
     elif change == "log-line":
         _log_switches(backup, (now - 40, "1", "2"))
     else:
@@ -2426,8 +2428,8 @@ def test_a_stamp_of_another_ledger_file_or_a_damaged_one_is_ignored(env, stamp):
 
 def test_a_scan_that_changes_nothing_saves_a_ledger_file_removed_since_the_load(env):
     backup, config, project = env
-    now = time.time()
-    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
     ledger = _ledger(backup, config, clock=_clock(now))
     cache = backup / "history" / tokens.CACHE_FILENAME
     cache.unlink()
