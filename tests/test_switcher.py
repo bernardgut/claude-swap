@@ -18172,7 +18172,6 @@ class TestTokenQuota:
     def test_the_readings_are_read_from_the_week_before_the_first_one_drawn_until_their_stop(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch, weeks
     ):
-        from claude_swap import switcher as switcher_module
         from claude_swap import token_series, usage_readings
 
         now = time.time()
@@ -18193,12 +18192,45 @@ class TestTokenQuota:
         drawn_from = max(first, quota.now - (weeks or token_series.MAX_WEEKS) * token_series.WEEK_S)
         assert since == pytest.approx(drawn_from - token_series.WEEK_S, abs=1e-6)
         assert until == quota.now and quota.readings_from == first
-        assert stop_at == switcher._token_budget_from + switcher_module._QUOTA_READ_UNTIL_S
+        # 3.8 s after the command started: after the ledger's read budget, with
+        # time left to sum and draw the weeks within five seconds.
+        assert stop_at - switcher._token_budget_from == pytest.approx(3.8, abs=1e-6)
+        assert tokens.SCAN_BUDGET_S < 3.8
         # Read in full: complete from where the read began.
         assert quota.complete_from == since
         [block] = quota.blocks
         assert block.name == "Fable" and [row.number for row in block.rows] == [1, 2]
         assert all(row.weeks[0].end > drawn_from >= row.weeks[0].start for row in block.rows)
+
+    def test_without_a_budget_origin_the_read_stops_counted_from_the_call(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        from claude_swap import usage_readings
+
+        now = time.time()
+        switcher = TestTokenGraph()._graph_switcher(temp_home, sample_sequence_data, now)
+        # As the menu bar's and the TUI's switchers are built.
+        switcher._token_budget_from = None
+        self._readings(switcher, now, 86400)
+        stops, reads = [], []
+        scoped_points = usage_readings.scoped_points
+        refresh = tokens.Ledger.refresh
+
+        def stopped(backup_root, since, until, stop_at=None):
+            stops.append(stop_at)
+            return scoped_points(backup_root, since, until, stop_at)
+
+        def read(self, roster, *, deadline=None, cancel=None, force=False):
+            reads.append(time.monotonic())
+            return refresh(self, roster, deadline=deadline, cancel=cancel, force=force)
+
+        monkeypatch.setattr(usage_readings, "scoped_points", stopped)
+        monkeypatch.setattr(tokens.Ledger, "refresh", read)
+        called = time.monotonic()
+        switcher.token_quota()
+        # Counted from the call, before the ledger is read.
+        [stop_at], [ledger_read] = stops, reads
+        assert called + 3.8 <= stop_at <= ledger_read + 3.8
 
     def test_without_weeks_the_rows_reach_back_as_far_as_with_the_most_weeks(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
@@ -18251,8 +18283,11 @@ class TestTokenQuota:
         [(accounts, drawn)] = calls
         assert [account.number for account in accounts] == [1, 2] and drawn == {2}
         assert [row.number for row in quota.blocks[0].rows] == [2]
-        # Each with its stored reading, slot 1's although its login cannot be read here.
+        # Each with its stored reading and when it was fetched, slot 1's although its login cannot be read here.
         assert [account.usage["seven_day"]["pct"] for account in accounts] == [40.0, 40.0]
+        entries = switcher._usage_store.entries({"1": ("test@example.com", ""), "2": ("account2@example.com", "")})
+        assert [account.fetched_at for account in accounts] == [entries[n].fetched_at for n in ("1", "2")]
+        assert accounts[0].fetched_at < accounts[1].fetched_at
         assert [account.tag for account in accounts] == [switcher.token_roster().tags()[n] for n in ("1", "2")]
 
 
