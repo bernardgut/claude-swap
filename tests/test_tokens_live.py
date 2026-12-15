@@ -25,9 +25,11 @@ crediting a ``cswap run`` session by its ``session-owner`` record changes.
 L12 to L14 build what ``cswap tokens --graph`` and its ``--quota`` draw by
 the functions the graph calls, from the stored readings of
 ``cache/usage.json``, the plan records and the usage readings recorded in
-the data folder's ``history/``. L12 and L14 run on the module's read and on
-a copy of the ledger cswap keeps in ``history/``, loaded in a temporary
-backup root and never refreshed; L13 runs on that copy.
+the data folder's ``history/``, and credit as the graph does: with the
+stored logins of ``sequence.json``. L12 and L14 run on a read of their own
+of the transcripts (``one-shot``), credited so, and on a copy of the ledger
+cswap keeps for these transcripts in ``history/`` (``kept``), loaded in a
+temporary backup root and never refreshed; L13 runs on that copy.
 """
 
 from __future__ import annotations
@@ -810,6 +812,37 @@ def test_l11_report_what_crediting_run_sessions_by_their_owner_changes(ledger, r
 
 
 @pytest.fixture(scope="module")
+def graph_roster(roster) -> tokens.Roster:
+    """The module's roster with the stored logins of ``sequence.json``, as
+    ``switcher.token_roster`` builds the graph's: a ``cswap run`` session is
+    credited to the account it ran as. No login without the file."""
+    from claude_swap.switcher import _stored_logins
+
+    sequence = _data_dir() / "sequence.json"
+    logins = _stored_logins(json.loads(sequence.read_text(encoding="utf-8"))) if sequence.exists() else {}
+    return tokens.Roster(roster.slots, roster.active, logins)
+
+
+@pytest.fixture(scope="module")
+def graph_read(tmp_path_factory, graph_roster, t0) -> tokens.Ledger:
+    """One unbounded read of every transcript, as the module's, credited
+    with the stored logins, so its folds credit as cswap's do. It folds with
+    no recorded reset, so the 5-hour windows it stores are those the
+    requests open by themselves; then it reads the data folder's recorded
+    resets for the views, as the ledger of ``tokens.ledger_for`` does."""
+    backup = tmp_path_factory.mktemp("graph-read")
+    led = tokens.Ledger(
+        backup, config_dir=_claude_dir(), log_path=_data_dir() / "claude-swap.log", clock=lambda: t0
+    )
+    started = time.monotonic()
+    led.refresh(graph_roster, force=True)
+    print(f"\nread with {len(graph_roster.logins)} stored logins: {time.monotonic() - started:.1f}s")
+    assert led.coverage().complete
+    led._five_hour_resets = functools.partial(usage_readings.five_hour_resets, _data_dir())
+    return led
+
+
+@pytest.fixture(scope="module")
 def kept(tmp_path_factory, t0) -> tokens.Ledger:
     """A copy of the ledger cswap keeps for these transcripts in the data
     folder's ``history/``, loaded in a backup root of its own with the clock
@@ -850,23 +883,8 @@ def kept(tmp_path_factory, t0) -> tokens.Ledger:
     return led
 
 
-@pytest.fixture(scope="module", params=["one-shot", "kept"])
-def real_ledger(request) -> tokens.Ledger:
-    """The module's one-shot read of the transcripts, then the kept ledger."""
-    return request.getfixturevalue("ledger" if request.param == "one-shot" else "kept")
-
-
-def _which(request) -> str:
-    """The ``real_ledger`` a test runs on: ``one-shot`` or ``kept``."""
-    return request.node.callspec.params["real_ledger"]
-
-
-def _with_readings(led: tokens.Ledger, monkeypatch) -> tokens.Ledger:
-    """``led`` placing 5-hour windows by the data folder's recorded resets
-    for this test, as the ledger of ``tokens.ledger_for`` places them."""
-    resets = functools.partial(usage_readings.five_hour_resets, _data_dir())
-    monkeypatch.setattr(led, "_five_hour_resets", resets)
-    return led
+# The ledger each test of L12 and L14 runs on, by the name in its id.
+_LEDGERS = {"one-shot": "graph_read", "kept": "kept"}
 
 
 def _plan_records(roster: tokens.Roster) -> dict[str, dict]:
@@ -948,13 +966,14 @@ def _graph_complete(
     return count.complete and not (window.approximate and window.start >= coverage.ingest_from)
 
 
+@pytest.mark.parametrize("which", ["one-shot", "kept"])
 def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
-    real_ledger, roster, usage_rows, t0, monkeypatch, request
+    which, graph_roster, usage_rows, t0, request
 ):
-    led = _with_readings(real_ledger, monkeypatch)
-    coverage, tags = led.coverage(), roster.tags()
+    led = request.getfixturevalue(_LEDGERS[which])
+    coverage, tags = led.coverage(), graph_roster.tags()
     started = time.monotonic()
-    series = _graph(led, roster, usage_rows, t0)
+    series = _graph(led, graph_roster, usage_rows, t0)
     graph_s = time.monotonic() - started
     stored = {tag: {(w.start, w.end) for w in led._windows.get(tag, ())} for tag in tags.values()}
     spans, compared, kinds = [], [], Counter()
@@ -974,7 +993,7 @@ def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
                 compared.append((slot, kind, fragment, window))
                 kinds[kind] += 1
     started = time.monotonic()
-    counts = led.span_totals(spans, roster)
+    counts = led.span_totals(spans, graph_roster)
     totals_s = time.monotonic() - started
     differ = Counter(
         (slot, kind)
@@ -984,7 +1003,7 @@ def test_l12_each_window_of_the_graph_sums_what_span_totals_sums(
     )
     rebuilt = sum(1 for _slot, _kind, _fragment, window in compared if window.approximate)
     counted = ", ".join(f"{kind} {kinds[kind]}" for kind in ("billing", "7d", "per-model", "5h"))
-    print(f"\nL12 {_which(request)}: {len(series)} slots, {len(spans)} windows of the graph against "
+    print(f"\nL12 {which}: {len(series)} slots, {len(spans)} windows of the graph against "
           f"span_totals ({counted}; {rebuilt} 5h windows rebuilt from requests), {folded} 5h windows "
           f"stored by a fold left out: {sum(differ.values())} differ; rows built in {graph_s:.2f}s, "
           f"span_totals in {totals_s:.2f}s")
@@ -1023,16 +1042,18 @@ def _spread(medians: list[float]) -> str:
     return f"{(max(medians) - min(medians)) / statistics.median(medians):.1%}"
 
 
-def test_l13_report_the_quota_weeks_and_how_far_each_plan_s_medians_spread(kept, roster, usage_rows, t0):
+def test_l13_report_the_quota_weeks_and_how_far_each_plan_s_medians_spread(
+    kept, graph_roster, usage_rows, t0
+):
     readings_from = usage_readings.first_row_at(_data_dir())
     if readings_from is None:
         pytest.skip("no usage readings recorded")
-    coverage, tags = kept.coverage(), roster.tags()
+    coverage, tags = kept.coverage(), graph_roster.tags()
     # The readings switcher.token_quota reads, here all of them: no read budget.
     since = max(readings_from, t0 - token_series.MAX_WEEKS * token_series.WEEK_S)
     points, complete_from = usage_readings.scoped_points(_data_dir(), since - token_series.WEEK_S, t0)
-    plans = _plan_records(roster)
-    history = kept.history(roster, set(tags.values()))
+    plans = _plan_records(graph_roster)
+    history = kept.history(graph_roster, set(tags.values()))
     accounts = {}
     for slot in sorted(tags, key=int):
         usage, fetched_at = _stored_reading(usage_rows[slot])
@@ -1149,16 +1170,17 @@ def _confirmed(first: float, now: float, checks: int, passed: int) -> bool:
     return first <= now - tokens.REBUILD_RECORDED_S and checks >= tokens.REBUILD_MIN_CHECKS and passed == checks
 
 
+@pytest.mark.parametrize("which", ["one-shot", "kept"])
 def test_l14_report_how_close_rebuilt_5h_windows_end_to_the_recorded_resets(
-    real_ledger, roster, usage_rows, t0, monkeypatch, request
+    which, graph_roster, usage_rows, t0, request
 ):
     first = usage_readings.first_row_at(_data_dir())
     if first is None:
         pytest.skip("no usage readings recorded")
-    led = _with_readings(real_ledger, monkeypatch)
-    tags = roster.tags()
-    history = led.history(roster, set(tags.values()))
-    ends = _five_hour_ends(roster, usage_rows)
+    led = request.getfixturevalue(_LEDGERS[which])
+    tags = graph_roster.tags()
+    history = led.history(graph_roster, set(tags.values()))
+    ends = _five_hour_ends(graph_roster, usage_rows)
     gate = led.five_hour_history({tag: history[tag][0] for tag in ends}, ends, first, t0)
     # The gate checks the resets recorded since the fold line and the stored reading's.
     recorded = usage_readings.five_hour_resets(_data_dir(), led._ingest_from, t0)
@@ -1166,7 +1188,7 @@ def test_l14_report_how_close_rebuilt_5h_windows_end_to_the_recorded_resets(
     # requests open by themselves, back to the history start.
     alone = not any(window.source == "observed" for windows in led._windows.values() for window in windows)
     every = usage_readings.five_hour_resets(_data_dir(), led._history_from or 0.0, t0) if alone else {}
-    which, lines, confirmed = _which(request), [], 0
+    lines, confirmed = [], 0
     for slot, tag in sorted(tags.items(), key=lambda item: int(item[0])):
         tail = led._windows_after_stored(tag, history[tag][0], (), math.inf, math.inf)
         rebuilt = led._windows.get(tag, []) + tail if alone else tail
@@ -1200,6 +1222,7 @@ def test_l14_report_how_close_rebuilt_5h_windows_end_to_the_recorded_resets(
         else:
             parts.append("no 5h reading, no gate")
         lines.append(f"L14 {which} slot {slot}: " + "; ".join(parts))
-    print(f"\nL14 {which}: readings from {_utc_day(first)}, {(t0 - first) / 86400:.1f} days back; the gate "
-          f"wants {tokens.REBUILD_RECORDED_S / 86400:.0f} days and {tokens.REBUILD_MIN_CHECKS} checks; "
-          f"{confirmed} of {len(ends)} accounts with a 5h reading confirmed\n" + "\n".join(lines))
+    print(f"\nL14 {which}: requests credited with {len(graph_roster.logins)} stored logins; readings from "
+          f"{_utc_day(first)}, {(t0 - first) / 86400:.1f} days back; the gate wants "
+          f"{tokens.REBUILD_RECORDED_S / 86400:.0f} days and {tokens.REBUILD_MIN_CHECKS} checks; {confirmed} of "
+          f"{len(ends)} accounts with a 5h reading confirmed\n" + "\n".join(lines))
