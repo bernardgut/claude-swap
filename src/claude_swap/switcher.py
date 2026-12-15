@@ -8316,7 +8316,9 @@ class ClaudeAccountSwitcher:
             accounts, points, inputs.coverage, inputs.now, since, complete_from,
             drawn={int(num) for num in inputs.slots},
         )
-        return token_quota.QuotaGraph(blocks, inputs.coverage, inputs.now, readings_from, inputs.recording)
+        return token_quota.QuotaGraph(
+            blocks, inputs.coverage, inputs.now, readings_from, inputs.recording, complete_from=complete_from
+        )
 
     def _build_list_payload(
         self,

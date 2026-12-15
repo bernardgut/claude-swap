@@ -201,7 +201,9 @@ class QuotaGraph:
     (``failed`` when an error stopped the read, else Claude Code has no
     transcripts here); ``readings_from`` when the recorded readings begin,
     None when none is; ``recording`` whether usage readings are recorded
-    (``tokens.show``). There are blocks only with both coverage and
+    (``tokens.show``); ``complete_from`` the time from which they were read
+    (``usage_readings.scoped_points``), which a week that starts before it
+    is not counted for. There are blocks only with both coverage and
     readings.
     """
 
@@ -211,6 +213,7 @@ class QuotaGraph:
     readings_from: float | None = None
     recording: bool = True
     failed: bool = False
+    complete_from: float | None = None
 
 
 def weighted(sent: int, received: int, cache_read: int, cache_write: int, weights: Weights = WEIGHTS) -> float:

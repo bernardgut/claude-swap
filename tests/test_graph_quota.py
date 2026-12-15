@@ -73,8 +73,9 @@ def _mockup_block() -> Block:
     ), {"Team": 32 * M, "Ultra": 58 * M})
 
 
-def _graph(*blocks, coverage=None, readings_from=READINGS, recording=True) -> QuotaGraph:
-    return QuotaGraph(tuple(blocks) or (_mockup_block(),), coverage or _coverage(), NOW, readings_from, recording)
+def _graph(*blocks, coverage=None, readings_from=READINGS, recording=True, complete_from=None) -> QuotaGraph:
+    return QuotaGraph(tuple(blocks) or (_mockup_block(),), coverage or _coverage(), NOW, readings_from, recording,
+                      complete_from=complete_from)
 
 
 def _page(graph=None, columns=100, palette=Palette.DARK) -> list[str]:
@@ -233,11 +234,20 @@ class TestLegend:
     @pytest.mark.parametrize("cause, text", [
         (UNREAD, "░ not counted in full: not fully read yet."),
         (UNCUT, "░ not counted in full: no percent from 20 to 99 stood at a whole hour."),
-        (LATE, "░ not counted in full: its readings were not read in time (--weeks N reads fewer)."),
     ])
     def test_each_cause_of_a_week_not_counted(self, cause, text):
         block = Block("Fable", (_row(1, "Team", TEAM, [None, M], M, causes={0: cause}),), {"Team": M})
         assert text in _legend(_page(_graph(block)))
+
+    def test_weeks_whose_readings_were_not_read_name_the_day_the_read_reached_back_to(self):
+        block = Block("Fable", (_row(1, "Team", TEAM, [None, M], M, causes={0: LATE}),), {"Team": M})
+        reached = _utc(2026, 12, 1, 12)
+        assert (
+            f"░ not counted in full: the readings before {_day(reached)} were not read in time (--weeks N reads"
+            " fewer)."
+        ) in _legend(_page(_graph(block, complete_from=reached)))
+        assert "░ not counted in full: the readings were not read in time (--weeks N reads fewer)." in _legend(
+            _page(_graph(block)))
 
     def test_before_the_first_full_read_every_week_not_counted_is_not_fully_read(self):
         block = Block("Fable", (_row(1, "Team", TEAM, [None, M], M, causes={0: BEFORE}),), {"Team": M})

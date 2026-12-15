@@ -18194,6 +18194,8 @@ class TestTokenQuota:
         assert since == pytest.approx(drawn_from - token_series.WEEK_S, abs=1e-6)
         assert until == quota.now and quota.readings_from == first
         assert stop_at == switcher._token_budget_from + switcher_module._QUOTA_READ_UNTIL_S
+        # Read in full: complete from where the read began.
+        assert quota.complete_from == since
         [block] = quota.blocks
         assert block.name == "Fable" and [row.number for row in block.rows] == [1, 2]
         assert all(row.weeks[0].end > drawn_from >= row.weeks[0].start for row in block.rows)
