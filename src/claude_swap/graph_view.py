@@ -19,8 +19,9 @@ Cells
 rounded half up, and at least ``▁`` for anything sent (:func:`height`);
 ``_`` is a window that sent nothing; ``░`` is one ``Series.shown`` does not
 draw with a height: it began before the history, unread transcripts could
-add to it or move it (``token_series.complete``), or it is a 5-hour window
-rebuilt from requests that the recorded readings have not confirmed. ``≈``
+add to it or move it (``token_series.complete``) or keep the rebuild
+unchecked, or it is a 5-hour window rebuilt from requests that the recorded
+readings have not confirmed. ``≈``
 after a row's label says the row draws rebuilt windows. The peak and the
 scale are the whole row's, so a cell reads the same at every width and
 beside every other account. A figure takes at most four characters
@@ -347,7 +348,8 @@ def _cause(row: _Row, window: Window, graph: TokenGraph) -> str:
         return _UNREAD
     if token_series.before_history(window.start, coverage, row.kind == "scoped"):
         return _BEFORE
-    if not window.complete:
+    if not window.complete or not coverage.complete:
+        # While a transcript is unread, the rebuild is not checked yet.
         return _UNREAD
     return _REBUILT
 

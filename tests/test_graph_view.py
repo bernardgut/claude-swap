@@ -369,8 +369,11 @@ class TestLegend:
         rebuilt = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0,))
         account = _account(billing=(1 * M,), seven_day=replace(unread, windows=unread.windows[:1] + tuple(
             replace(w, complete=False) for w in unread.windows[1:])), five_hour=rebuilt)
+        legend = _legend(_page(_graph(account)))
+        assert "░ not fully read yet, or rebuilt from requests, not confirmed by the recorded readings." in legend
+        # While a transcript is unread, the rebuild is not checked yet either.
         legend = _legend(_page(_graph(account, coverage=_coverage(pending_until=NOW - 2 * DAY))))
-        assert ("░ not fully read yet, or rebuilt from requests, not confirmed by the recorded readings. "
+        assert ("░ not fully read yet. "
                 "Still reading this computer's logs: ░ windows may fill in; run again.") in legend
 
     def test_while_no_reading_is_recorded_a_rebuilt_window_names_the_setting(self):

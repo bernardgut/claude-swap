@@ -4299,8 +4299,8 @@ def test_a_stored_reading_s_reset_checks_the_rebuild_but_places_no_window(env):
 
 def test_a_window_rebuilt_since_the_fold_line_is_not_final_until_every_transcript_is_read(env, monkeypatch):
     # An older transcript that cannot be read yet holds a request that opens
-    # the window before the request read. The recorded readings confirm the
-    # rebuild of what was read, but the window rebuilt from it is not final.
+    # the window before the request read. The window rebuilt from what was
+    # read is not final, and the rebuild is checked only after the full read.
     backup, config, project = env
     now, day = float(X + 5 * DAY + 12 * H), X + 4 * DAY
     one = ROSTER.tags()["1"]
@@ -4328,9 +4328,44 @@ def test_a_window_rebuilt_since_the_fold_line_is_not_final_until_every_transcrip
                                five_hour_resets=lambda since, until: recorded)
         ledger.refresh(ROSTER, force=True)
         assert not ledger.coverage().complete
-        assert last(ledger) == (20 * H, 25 * H, 1000, False, True)
+        assert last(ledger) == (20 * H, 25 * H, 1000, False, False)
     ledger.refresh(ROSTER, force=True)
     assert last(ledger) == (18 * H + 1800, 23 * H + 1800, 2000, True, True)
+
+
+@pytest.mark.parametrize("unread, confirmed", [
+    # Opens the fourth window half an hour early, so it ends 30 minutes before its recorded reset.
+    (3 * DAY - 1800, False),
+    # Falls inside the fourth window, which ends at its recorded reset.
+    (3 * DAY + 2 * H, True),
+], ids=["refutes", "agrees"])
+def test_the_rebuild_is_checked_only_once_every_transcript_is_read(env, monkeypatch, unread, confirmed):
+    # What was read alone rebuilds four windows that each end at a recorded
+    # reset; the transcript that cannot be read yet decides whether all do.
+    backup, config, project = env
+    now = float(X + 6 * DAY)
+    one = ROSTER.tags()["1"]
+    records = [record for k in range(4) for record in (_user(X + k * DAY + 180), _reply(X + k * DAY + 181, f"g{k}"))]
+    _write(project / "read.jsonl", records)
+    os.utime(project / "read.jsonl", (X + 3 * DAY + 240, X + 3 * DAY + 240))
+    _write(project / "older.jsonl", [_user(X + unread), _reply(X + unread + 1, "older")])
+    os.utime(project / "older.jsonl", (X + unread + 60, X + unread + 60))
+    recorded = {one: [X + k * DAY + 5 * H for k in range(4)]}
+
+    def verdict(ledger):
+        rows = ledger.history(ROSTER, [one])[one][0]
+        return ledger.five_hour_history({one: rows}, {}, now - 8 * DAY, now)[one][1]
+
+    with monkeypatch.context() as denied:
+        _deny(denied, "older.jsonl")
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now),
+                               five_hour_resets=lambda since, until: recorded)
+        ledger.refresh(ROSTER, force=True)
+        assert not ledger.coverage().complete
+        assert verdict(ledger) is False
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().complete
+    assert verdict(ledger) is confirmed
 
 
 def test_a_rebuilt_running_window_has_no_figure_until_every_transcript_is_read(env, monkeypatch):

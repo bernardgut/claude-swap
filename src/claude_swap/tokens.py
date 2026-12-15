@@ -225,7 +225,10 @@ confirm the rule for it (:func:`rebuild_confirmed`): its requests kept one
 by one, rebuilt into windows without the readings, end within a minute of
 each reset they reach that a recorded reading or the stored usage reading
 gives, at least three times, and the recorded readings go back a week. The
-check is made anew on each call and nothing of it is stored.
+check is made only after a read of every transcript, since a request still
+unread can move the windows rebuilt without it, and so confirm a rebuild
+the full read refutes; until then the rebuilt windows are not confirmed.
+It is made anew on each call and nothing of it is stored.
 
 Reading within a time budget
 ----------------------------
@@ -2524,7 +2527,8 @@ class Ledger:
         stored windows, then those the next folds would store, oldest
         first, each ``(start, end, sent, received, cache read, cache write,
         rebuilt)``; and :func:`rebuild_confirmed` over the windows its raw
-        requests open by themselves, checked against both kinds of reset.
+        requests open by themselves, checked against both kinds of reset
+        once every transcript is read, else False (module docstring).
         """
         recorded: dict = {}
         if self._five_hour_resets is not None:
@@ -2533,7 +2537,11 @@ class Ledger:
             except Exception as e:  # noqa: BLE001 - recorded readings only refine the rebuild
                 _logger.debug("recorded 5-hour resets unreadable: %s", type(e).__name__)
         # The rebuild needs a second pass only where it can be confirmed.
-        check = first_row_at is not None and first_row_at <= now - REBUILD_RECORDED_S
+        check = (
+            first_row_at is not None
+            and first_row_at <= now - REBUILD_RECORDED_S
+            and self.coverage().complete
+        )
         out = {}
         for tag, rows in requests.items():
             resets = recorded.get(tag)

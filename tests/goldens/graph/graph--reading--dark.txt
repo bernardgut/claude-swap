@@ -52,8 +52,7 @@ Tokens this computer sent per window (input + cache): the use, not the limit|
 \x1b[2m│ now: right of it the window still running. Columns: billing periods; weeks\x1b[0m|
 \x1b[2m(each row by its own reset); 5h windows.\x1b[0m|
 \x1b[2mEach row is scaled to its peak. _ nothing sent.\x1b[0m|
-\x1b[2m░ began before the history (Nov 20), or not fully read yet, or rebuilt from\x1b[0m|
-\x1b[2mrequests, not confirmed by the recorded readings.\x1b[0m|
+\x1b[2m░ began before the history (Nov 20), or not fully read yet.\x1b[0m|
 \x1b[2mStill reading this computer's logs: ░ windows may fill in; run again.\x1b[0m|
 \x1b[2mPer-account figures are an estimate: each request is credited from cswap's\x1b[0m|
 \x1b[2mswitch log, and the server's usage reading wins where they disagree.\x1b[0m|
